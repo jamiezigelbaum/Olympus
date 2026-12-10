@@ -110,105 +110,6 @@ function toAccountErrorCode(raw: string | undefined): AccountErrorCode {
     : 'transient';
 }
 
-interface UnitScope {
-  readonly signal: AbortSignal;
-  readonly enter: <T>(fn: () => T) => T;
-  readonly close: () => Promise<void>;
-}
-
-function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
-  return (
-    value !== null &&
-    (typeof value === 'object' || typeof value === 'function') &&
-    typeof (value as { readonly then?: unknown }).then === 'function'
-  );
-}
-
-function createUnitScope(parentSignal: AbortSignal): UnitScope {
-  const controller = new AbortController();
-  let open = true;
-  let active = 0;
-  let drainResolve: (() => void) | null = null;
-  const onParentAbort = (): void => {
-    controller.abort(parentSignal.reason);
-  };
-  if (parentSignal.aborted) {
-    controller.abort(parentSignal.reason);
-  } else {
-    parentSignal.addEventListener('abort', onParentAbort, { once: true });
-  }
-  const finishCall = (): void => {
-    active -= 1;
-    if (!open && active === 0 && drainResolve) {
-      const resolve = drainResolve;
-      drainResolve = null;
-      resolve();
-    }
-  };
-  return {
-    signal: controller.signal,
-    enter<T>(fn: () => T): T {
-      if (!open) throw new Error('Connector context is closed');
-      active += 1;
-      let result: T;
-      try {
-        result = fn();
-      } catch (err) {
-        finishCall();
-        throw err;
-      }
-      if (isPromiseLike(result)) {
-        void Promise.resolve(result).then(finishCall, finishCall);
-      } else {
-        finishCall();
-      }
-      return result;
-    },
-    async close(): Promise<void> {
-      open = false;
-      if (active > 0) {
-        await new Promise<void>((resolve) => {
-          drainResolve = resolve;
-        });
-      }
-      parentSignal.removeEventListener('abort', onParentAbort);
-      if (!controller.signal.aborted) controller.abort();
-    },
-  };
-}
-
-function hasFunctionOwnKey(value: object): boolean {
-  return Reflect.ownKeys(value).some((key) => typeof Reflect.get(value, key) === 'function');
-}
-
-function bindDoors<T extends object>(handle: T, scope: UnitScope): T {
-  const bound: Record<PropertyKey, unknown> = {};
-  for (const key of Reflect.ownKeys(handle)) {
-    const value: unknown = Reflect.get(handle, key);
-    if (typeof value === 'function') {
-      const fn = value as (...args: readonly unknown[]) => unknown;
-      bound[key] = (...args: readonly unknown[]): unknown => {
-        if (key === 'nowMs') return scope.enter(() => Reflect.apply(fn, handle, args));
-        try {
-          return scope.enter(() => Reflect.apply(fn, handle, args));
-        } catch (err) {
-          return Promise.reject(err);
-        }
-      };
-    } else if (
-      value !== null &&
-      typeof value === 'object' &&
-      !(value instanceof AbortSignal) &&
-      hasFunctionOwnKey(value)
-    ) {
-      bound[key] = bindDoors(value, scope);
-    } else {
-      bound[key] = value;
-    }
-  }
-  return Object.freeze(bound) as T;
-}
-
 async function withAccountContext<T>(
   deps: SyncRunnerDeps,
   account: Account,
@@ -218,8 +119,12 @@ async function withAccountContext<T>(
   fn: (ctx: ConnectorContext) => Promise<T>,
   pending = false,
 ): Promise<T> {
-  const scope = createUnitScope(parentSignal);
-  const raw = createConnectorContext({
+  const controller = new AbortController();
+  const onParentAbort = (): void => controller.abort(parentSignal.reason);
+  if (parentSignal.aborted) controller.abort(parentSignal.reason);
+  else parentSignal.addEventListener('abort', onParentAbort, { once: true });
+
+  const ctx = createConnectorContext({
     store: deps.store,
     account,
     descriptor,
@@ -227,7 +132,7 @@ async function withAccountContext<T>(
     pending,
     credentialStore: deps.credentialStore,
     limits: deps.limits,
-    signal: scope.signal,
+    signal: controller.signal,
     nowMs: deps.nowMs,
     readScope: deps.elevatedScope,
     spendGuard: deps.spendGuard,
@@ -241,11 +146,11 @@ async function withAccountContext<T>(
       deps.helperSupervisor?.trackDetached(child);
     },
   });
-  const ctx = bindDoors(raw, scope);
   try {
     return await fn(ctx);
   } finally {
-    await scope.close();
+    parentSignal.removeEventListener('abort', onParentAbort);
+    if (!controller.signal.aborted) controller.abort();
   }
 }
 

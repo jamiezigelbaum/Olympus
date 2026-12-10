@@ -31,36 +31,14 @@ import {
   surfaceTokenPath,
 } from '../../install-defaults.ts';
 
-export const ENGINE_DOWN_MESSAGE =
-  'Olympus engine is not running or unreachable. ' +
-  'Start it with `olympus setup` or check `olympus status`.';
+import {
+  ENGINE_DOWN_MESSAGE,
+  EngineApiError,
+  EngineUnavailableError,
+  assertLoopbackBaseUrl,
+} from '../http-client.ts';
 
-export class EngineUnavailableError extends Error {
-  readonly code: ApiErrorCode = 'engine_unavailable';
-  constructor(cause?: unknown) {
-    super(ENGINE_DOWN_MESSAGE, cause !== undefined ? { cause } : undefined);
-    this.name = 'EngineUnavailableError';
-  }
-}
-
-export class EngineApiError extends Error {
-  readonly code: ApiErrorCode;
-  readonly status: number;
-  readonly detail?: Readonly<Record<string, unknown>>;
-
-  constructor(opts: {
-    readonly code: ApiErrorCode;
-    readonly status: number;
-    readonly message: string;
-    readonly detail?: Readonly<Record<string, unknown>>;
-  }) {
-    super(opts.message);
-    this.name = 'EngineApiError';
-    this.code = opts.code;
-    this.status = opts.status;
-    this.detail = opts.detail;
-  }
-}
+export { ENGINE_DOWN_MESSAGE, EngineApiError, EngineUnavailableError };
 
 export interface EngineSurfaceClientOptions {
   readonly surfaceKind: SurfaceKind;
@@ -172,7 +150,7 @@ export function createEngineSurfaceClient(
 
   const baseUrl =
     options.baseUrl !== undefined
-      ? options.baseUrl.replace(/\/+$/, '')
+      ? assertLoopbackBaseUrl(options.baseUrl.replace(/\/+$/, ''))
       : `http://${options.host ?? ENGINE_DEFAULT_HOST}:${
           resolveInstall(
             { dataDir: options.dataDir ?? '/olympus-unused', port: options.port },

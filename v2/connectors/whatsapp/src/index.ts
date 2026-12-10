@@ -254,3 +254,21 @@ export function createWhatsAppConnector(): M.Connector {
 }
 
 export const whatsappConnector: M.Connector = createWhatsAppConnector();
+
+export function createWhatsAppHelperTable(installBinDir: string) {
+  return Object.freeze({
+    'whatsapp-bridge': Object.freeze({
+      program: `${installBinDir.replace(/\/+$/, '')}/olympus-whatsapp-bridge`,
+      stateDirEnv: 'OLYMPUS_WHATSAPP_STATE_DIR',
+      actions: Object.freeze({
+        pair: Object.freeze({ args: Object.freeze(['--pair-only']), wait: false }),
+        unlink: Object.freeze({ args: Object.freeze(['--unlink']), wait: true }),
+        capture: Object.freeze({
+          args: Object.freeze(['--capture-approved']),
+          wait: false,
+          envFromConfig: Object.freeze({ capture_scope: 'OLYMPUS_WHATSAPP_ALLOWED_CHAT_JIDS' }),
+        }),
+      }),
+    }),
+  });
+}

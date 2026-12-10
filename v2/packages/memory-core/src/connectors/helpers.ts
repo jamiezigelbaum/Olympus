@@ -26,24 +26,6 @@ export type HelperTable = Readonly<Record<string, HelperProgramSpec>>;
 
 export type CaptureHelperStatus = 'running' | 'no_chats_chosen' | 'retrying' | 'parked' | 'stopped';
 
-export function createBuiltinHelperTable(installBinDir: string): HelperTable {
-  return Object.freeze({
-    'whatsapp-bridge': Object.freeze({
-      program: join(installBinDir, 'olympus-whatsapp-bridge'),
-      stateDirEnv: 'OLYMPUS_WHATSAPP_STATE_DIR',
-      actions: Object.freeze({
-        pair: Object.freeze({ args: Object.freeze(['--pair-only']), wait: false }),
-        unlink: Object.freeze({ args: Object.freeze(['--unlink']), wait: true }),
-        capture: Object.freeze({
-          args: Object.freeze(['--capture-approved']),
-          wait: false,
-          envFromConfig: Object.freeze({ capture_scope: 'OLYMPUS_WHATSAPP_ALLOWED_CHAT_JIDS' }),
-        }),
-      }),
-    }),
-  });
-}
-
 function parseConfigObject(configJson: string): Record<string, unknown> {
   try {
     const parsed: unknown = JSON.parse(configJson);

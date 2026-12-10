@@ -7,7 +7,6 @@ import { accountOriginalPath } from '../account-files.ts';
 import { createConnectorHttp } from '../connectors/http.ts';
 import { orderByParent } from '../connectors/ingest.ts';
 import { walkPathUnderDataDir } from '../layout-walk.ts';
-import type { ModelRunResult } from '../contracts/model-provider.ts';
 import type { ItemOriginal, RecordExtractResultInput, ScopedItem } from '../contracts/store.ts';
 import { type OwnedDir, OwnedDirError, openOwnedDir } from '../owned-dir.ts';
 import { EXTRACT_ERROR_CODES, type ExtractErrorCode, type WorkFailureCode } from '../types.ts';
@@ -185,12 +184,7 @@ async function processExtractFile(
   }
   const ext = ctx.extractors.find((e) => e.supports(file.mime_type, file.filename));
   if (ext) {
-    const res = await ctx.supervisor.run(
-      'extract',
-      { item_id: item.id },
-      () => ext.extract({ ...file, item_id: item.id, signal: ctx.signal }),
-      ctx.signal,
-    );
+    const res = await ext.extract({ ...file, item_id: item.id, signal: ctx.signal });
     if (ctx.signal.aborted) return;
     if (res.status === 'ready') {
       await writeExtract(ctx, {
@@ -216,26 +210,18 @@ async function processExtractFile(
   if (item.media_kind === 'audio' || item.media_kind === 'image') {
     // Extract-before-screen exception (P9): media + fixed prompt only; output enters store write only.
     const opts = { signal: ctx.signal, priority: 'background' as const };
-    const res = await ctx.supervisor.run<
-      { readonly item_id: string },
-      ModelRunResult<'transcribe'> | ModelRunResult<'see'>
-    >(
-      'extract',
-      { item_id: item.id },
-      () =>
-        item.media_kind === 'audio'
-          ? ctx.models.run(
-              'transcribe',
-              { audio_path: file.file_path, mime_type: file.mime_type },
-              opts,
-            )
-          : ctx.models.run(
-              'see',
-              { image_path: file.file_path, mime_type: file.mime_type, prompt: FIXED_SEE_PROMPT },
-              opts,
-            ),
-      ctx.signal,
-    );
+    const res =
+      item.media_kind === 'audio'
+        ? await ctx.models.run(
+            'transcribe',
+            { audio_path: file.file_path, mime_type: file.mime_type },
+            opts,
+          )
+        : await ctx.models.run(
+            'see',
+            { image_path: file.file_path, mime_type: file.mime_type, prompt: FIXED_SEE_PROMPT },
+            opts,
+          );
     if (ctx.signal.aborted) return;
     await writeExtract(ctx, {
       item_id: item.id,

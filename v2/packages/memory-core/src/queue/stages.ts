@@ -138,12 +138,7 @@ export async function runJudgeStage(ctx: StageContext): Promise<boolean> {
   if (inputs.length === 0) return false;
   return withStageFlight(ctx, 'judge', inputs.length, async () => {
     try {
-      const res = await ctx.supervisor.run<SortStageItem[], Awaited<ReturnType<SortStage['sort']>>>(
-        'judge',
-        inputs,
-        (batch) => ctx.sortStage.sort(batch, { signal: ctx.signal }),
-        ctx.signal,
-      );
+      const res = await ctx.sortStage.sort(inputs, { signal: ctx.signal });
       const seen = new Set<string>();
       for (const v of res.verdicts) {
         seen.add(v.item_id);
@@ -192,14 +187,7 @@ export async function runEmbedStage(ctx: StageContext): Promise<boolean> {
   if (!version) return false;
   return withStageFlight(ctx, 'embed', items.length, async () => {
     try {
-      const out = await ctx.supervisor.run<
-        PreparedChunkDraft[],
-        {
-          readonly drafts: readonly PreparedChunkDraft[];
-          readonly modelRes: ModelRunResult<'embed'>;
-        }
-      >(
-        'embed',
+      const out = await ctx.supervisor.prepareEmbed(
         {
           items,
           chunkTargetChars: ctx.limits.CHUNK_TARGET_CHARS,

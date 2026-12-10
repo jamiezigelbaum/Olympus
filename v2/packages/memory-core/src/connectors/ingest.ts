@@ -15,6 +15,7 @@ import type { Limits } from '../limits.ts';
 import { resolveIdentityPerson, resolveSenderPeople } from '../people/index.ts';
 import {
   createPrivateReadScope,
+  ParentItemNotFoundError,
   type ExtractStatus,
   type FolderCard,
   type ItemPersonRole,
@@ -351,7 +352,7 @@ export async function commitNormalizedBatch(
           updated += 1;
         }
       } catch (err) {
-        if (err instanceof Error && /parent item not found/i.test(err.message)) {
+        if (err instanceof ParentItemNotFoundError) {
           rejected += 1;
           errors.push({ external_id: item.external_id, message: 'parent_external_id not found' });
           continue;

@@ -1,7 +1,15 @@
 // Core data types, numeric privacy levels, branded ReadScope, schema row types,
-// ItemFilter, the four verbs' inputs/results, async wait shape (R36), and sender format (R42).
 
 // --- Privacy levels (R6, R40, R45) ---
+
+export class ParentItemNotFoundError extends Error {
+  readonly parentItemId: string;
+  constructor(parentItemId: string) {
+    super(`Parent item not found: ${parentItemId}`);
+    this.name = 'ParentItemNotFoundError';
+    this.parentItemId = parentItemId;
+  }
+}
 
 export const LEVEL_PRIVATE = 0 as const;
 export const LEVEL_SECURE = 10 as const;
@@ -52,10 +60,6 @@ export function levelLabel(level: Level): LevelName | 'Reserved' {
 
 // --- Runtime-minted ReadScope (R15, freeze review D, check-boundaries rule 3, L0 Amendment 24) ---
 
-/**
- * The one definition of a unit for the raw Secure limit (Plan 6, rule 5): a chat or thread,
- * else the item itself. Pure.
- */
 export function secureUnitKey(row: {
   readonly id: string;
   readonly conversation_id: string | null;
@@ -67,12 +71,6 @@ export function secureUnitKey(row: {
 
 declare const READ_SCOPE_BRAND: unique symbol;
 
-/**
- * Immutable read-only view over a private copy of allowed Secure unit keys on a minted
- * `ReadScope` (L0 Amendment 24). Intentionally a small frozen object (`has`, `size`, iteration)
- * rather than a `Set` instance so callers holding a scope cannot widen membership via
- * `Set.prototype.add.call(...)` or type casts.
- */
 export interface ReadonlySecureUnits extends Iterable<string> {
   readonly size: number;
   has(unit: string): boolean;
@@ -98,30 +96,16 @@ export interface ReadScope {
   readonly maxLevel: ReadableLevel;
   readonly callerId: string;
   readonly reason?: string;
-  /**
-   * Present only on a scope minted for a caller under the raw Secure limit (L0 Amendment 24).
-   * A row above Private is returned with its content only if `secureUnitKey(row)` is in the view.
-   * Every other row above Private is returned exactly as a Private scope returns it.
-   * Absent: the scope's `maxLevel` alone decides, as before.
-   */
   readonly secureUnits?: ReadonlySecureUnits;
-  /**
-   * Present only on a scope minted by `createMetadataReadScope` (L0 Amendment 30). Under it the
-   * store returns no content for any row. `maxLevel` is Private and `secureUnits` is absent.
-   */
   readonly metadataOnly?: true;
 }
 
-/** Module-private registry of minted ReadScopes so plain/spread objects are rejected at runtime. */
 const MINTED_READ_SCOPES = new WeakSet<object>();
 
 function isReadableLevel(level: unknown): level is ReadableLevel {
   return level === LEVEL_PRIVATE || level === LEVEL_SECURE || level === LEVEL_RESERVED_LOCAL;
 }
 
-/**
- * Constructs a Private-only (level 0) ReadScope. Any caller may construct one.
- */
 export function createPrivateReadScope(callerId: string): ReadScope {
   if (!callerId.trim()) {
     throw new Error('ReadScope requires a non-empty callerId');
@@ -134,7 +118,6 @@ export function createPrivateReadScope(callerId: string): ReadScope {
   return scope;
 }
 
-/** A scope that reads no content. Any caller may make one: it reads less than a Private scope. */
 export function createMetadataReadScope(callerId: string): ReadScope {
   if (!callerId.trim()) {
     throw new Error('ReadScope requires a non-empty callerId');
@@ -148,14 +131,6 @@ export function createMetadataReadScope(callerId: string): ReadScope {
   return scope;
 }
 
-/**
- * Sole constructor for a ReadScope with maxLevel > 0.
- * Enforced by check-boundaries rule 3: only `olympus/src/gate/**` (plus tests/conformance) may call this.
- * Secret (30) is never readable and is rejected at runtime.
- * With `secureUnits` present (L0 Amendment 24), `maxLevel` must be `LEVEL_SECURE`; the units are
- * copied into a private set exposed only through a frozen `ReadonlySecureUnits` view, and the
- * scope is frozen. An empty set is allowed.
- */
 export function createElevatedReadScope(params: {
   readonly maxLevel: ReadableLevel;
   readonly callerId: string;
@@ -194,10 +169,6 @@ export function createElevatedReadScope(params: {
   return scope;
 }
 
-/**
- * Returns true iff `value` was minted by `createPrivateReadScope`, `createMetadataReadScope`,
- * or `createElevatedReadScope` and is < Secret with valid `secureUnits` / `metadataOnly` fields.
- */
 export function isMintedReadScope(value: unknown): value is ReadScope {
   if (typeof value !== 'object' || value === null) {
     return false;
@@ -228,10 +199,6 @@ export function isMintedReadScope(value: unknown): value is ReadScope {
   return true;
 }
 
-/**
- * Runtime boundary guard called first by every scoped Store method (freeze review D).
- * Rejects unminted plain objects, spread copies, and any scope attempting level 30.
- */
 export function assertMintedReadScope(scope: ReadScope): void {
   if (!isMintedReadScope(scope)) {
     throw new Error('Unminted or invalid ReadScope rejected');
@@ -305,17 +272,12 @@ export interface Person {
 }
 
 export type IdentityKind = 'phone' | 'email' | 'handle' | 'provider_id' | (string & {});
-/** The identity kinds that are the same wherever they are seen (L0 Amendment 25). Closed. */
 export const STRONG_IDENTITY_KINDS = ['email', 'phone'] as const;
 export type StrongIdentityKind = (typeof STRONG_IDENTITY_KINDS)[number];
 export function isStrongIdentityKind(kind: string): kind is StrongIdentityKind {
   return (STRONG_IDENTITY_KINDS as readonly string[]).includes(kind);
 }
 export type IdentityNameSource = 'contact' | 'profile' | 'raw';
-/**
- * The standing of a name's source, lowest first (L0 Amendment 39). Written once here; the store
- * compares by it and no other file keeps its own order.
- */
 export const IDENTITY_NAME_SOURCE_ORDER: readonly IdentityNameSource[] = [
   'raw',
   'profile',
@@ -345,27 +307,8 @@ export interface PeopleExclusion {
 export type MediaKind = 'text' | 'audio' | 'image' | 'document' | 'bookmark' | 'email' | 'video';
 
 export type MessageKind = 'message' | 'reaction' | 'edit' | 'system';
-/**
- * `deleted` is removal: the item's text is ended (L0 Amendment 42, ruling B). A removed item is not
- * Secret; the level column never says removal. A removed row holds what a Secret row holds and has no
- * level of its own (as a row never judged). A write that delivers a removed item again is a first
- * write of it (the screen on what it carries, the rules in force, otherwise pending); a rule he set on
- * that item still applies. A Secret item that its source removes stays as it is.
- */
 export type ItemStatus = 'live' | 'superseded' | 'deleted';
 
-/**
- * The store holds nobody's words outside an item's content (L0 Amendment 42, ruling C). Three columns
- * hold a code from a closed list, each written once here. The store refuses a value that is not an own
- * key of its list, before anything is written. The queue, their one writer at run time, maps what it
- * was handed to a code and drops the string: not stored, not logged, not returned. The migrator's
- * writer also writes `extract_error`, mapped from what v1 stored, never carried. Each list's last
- * member is "anything else". A code added later is a one-line amendment.
- */
-/**
- * The list holds the reasons an item has no text (L0 Amendment 47 part 3). An item read in part is
- * `ready` with `extract_partial` true and no `extract_error`; there is no code for a partial read.
- */
 export const EXTRACT_ERROR_CODES = {
   no_file: 'the item names no file to read',
   too_large: 'the file is above EXTRACT_MAX_FILE_BYTES',
@@ -403,11 +346,6 @@ export const ACCOUNT_ERROR_CODES = {
 } as const;
 export type AccountErrorCode = keyof typeof ACCOUNT_ERROR_CODES;
 
-/**
- * Why an identity links its person (L0 Amendment 42, `rulings-1537.md` section 10). Closed. The people
- * code builds `shared_<kind>` only from a strong kind, otherwise `explicit_link` or `self`. The store
- * refuses a value outside the list.
- */
 export const LINK_REASON_CODES = {
   self: 'the identity stands for its own person',
   shared_email: 'the same email was seen',
@@ -424,24 +362,13 @@ export interface Item {
   readonly source: string;
   readonly part: string;
   readonly external_id: string;
-  /**
-   * Parts of an item only (attachments, embedded files); never a reaction or an edit
-   * (L0 Amendment 7). A reaction points at its target via a reply edge (`edges`), which may
-   * name a message not in the store.
-   */
   readonly parent_item_id: string | null;
   readonly conversation_id: string | null;
   readonly media_kind: MediaKind;
-  /** Stored kind (`'edit'` is input-only on `UpsertItemInput`, never stored; Amendment 7). */
   readonly message_kind: MessageKind;
   readonly title: string | null;
   readonly sender_identity_id: string | null;
   readonly is_from_me: boolean;
-  /**
-   * Original author when supplied by the source, or `FORWARDED_ORIGIN_UNKNOWN` when the source
-   * reports only a forward flag (L0 Amendment 7). The sender is the forwarder; the origin is
-   * never guessed. The one shared message formatter prints "forwarded" for it.
-   */
   readonly forwarded_from: string | null;
   readonly quoted_author: string | null;
   readonly canonical_url: string | null;
@@ -552,12 +479,6 @@ export interface WorkFailure {
 
 export type ChangeActor = 'owner_agent' | 'owner_dashboard' | 'owner_cli';
 
-/**
- * One owner change, kept for undo.
- * For a change to a rule, `target_kind` is `owner_rule` and `target_id` is the rule's id
- * (Amendment 46 part 6b).
- * The rule's own target is in `after_json`, or in `before_json` for a removal.
- */
 export interface Change {
   readonly id: string;
   readonly actor: ChangeActor;
@@ -593,11 +514,8 @@ export interface ItemFilter {
   folder?: string;
   person?: string;
   author?: string;
-  /** Answered from `items.is_from_me` (freeze review section L). */
   from_me?: boolean;
-  /** Matches live, non-Secret child items whose `parent_item_id` equals this item id (L0 Amendment 4). */
   parent_item_id?: string;
-  /** When true, matches items with at least one live, non-Secret child; when false, matches items with none (L0 Amendment 4). */
   has_attachment?: boolean;
   media_kind?: MediaKind | MediaKind[];
   date_field?: 'authored_at' | 'saved_at';
@@ -613,11 +531,6 @@ export interface ResolvedSender {
   readonly is_from_me: boolean;
   readonly display_name: string;
   readonly name_source: IdentityNameSource | 'owner' | 'fallback';
-  /**
-   * Original author when supplied by the source, or `FORWARDED_ORIGIN_UNKNOWN` when the source
-   * reports only a forward flag (L0 Amendment 7). The one shared message formatter prints
-   * "forwarded" for `FORWARDED_ORIGIN_UNKNOWN`.
-   */
   readonly forwarded_from?: string | null;
   readonly quoted_author?: string | null;
 }
@@ -638,5 +551,4 @@ export interface FormattedMessage {
     | 'send_not_confirmed';
 }
 
-// Re-export the four verbs' inputs and results from verb-types.ts (freeze review section J).
 export type * from './verb-types.ts';

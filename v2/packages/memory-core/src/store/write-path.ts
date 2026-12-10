@@ -20,6 +20,7 @@ import {
   EXTRACT_ERROR_CODES,
   LEVEL_SECRET,
   LEVEL_SECURE,
+  ParentItemNotFoundError,
   type ExtractStatus,
   type ItemStatus,
   type Level,
@@ -265,7 +266,7 @@ function writeItemContent(
           )
           .get<ParentRow>(parentItemId)
       : undefined;
-  if (!isExt && parentItemId && !parent) throw new Error(`Parent item not found: ${parentItemId}`);
+  if (!isExt && parentItemId && !parent) throw new ParentItemNotFoundError(parentItemId);
 
   const exInh =
     !isExt && effectiveEx && parent

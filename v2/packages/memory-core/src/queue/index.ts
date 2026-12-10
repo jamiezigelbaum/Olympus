@@ -1,11 +1,8 @@
 // Derived background queue (Plan 3.2, 9, R9, P12, P14, P21, Amendments 2, 6, 8, 9, 16, 20).
 // No jobs table, single writer, worker-thread pure work, unified scheduler, quiet idle, frozen surface.
 
-import {
-  createBuiltinHelperTable,
-  createHelperSupervisor,
-  type HelperTable,
-} from '../connectors/helpers.ts';
+import { createHelperSupervisor, type HelperTable } from '../connectors/helpers.ts';
+export type { HelperTable };
 import { createSpendGuard } from '../connectors/spend.ts';
 import { validateSourceLocalDescriptors } from '../connectors/validate.ts';
 import type { Connector } from '../contracts/connector.ts';
@@ -79,8 +76,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   for (const c of deps.connectors ?? []) connectorsBySource.set(c.descriptor.sourceId, c);
 
   const supervisor = createWorkerSupervisor();
-  const helpers =
-    deps.helpers ?? (deps.installBinDir ? createBuiltinHelperTable(deps.installBinDir) : undefined);
+  const helpers = deps.helpers;
   validateSourceLocalDescriptors(deps.connectorRegistry.descriptors, helpers);
   if (deps.connectors) {
     validateSourceLocalDescriptors(
@@ -399,22 +395,26 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
 
     async status() {
       const now = nowMs();
-      const failures = await deps.store.listWorkFailures({ limit: deps.limits.LIST_MAX_LIMIT });
+      const [cov, failures, screenPending, embedPending] = await Promise.all([
+        deps.store.getCoverageStats(deps.elevatedScope),
+        deps.store.listWorkFailures({ limit: deps.limits.LIST_MAX_LIMIT }),
+        deps.store.nextPendingWork('screen', { limit: deps.limits.STORE_PAGE_ROWS, now_ms: now }),
+        deps.store.nextPendingWork('embed', { limit: deps.limits.STORE_PAGE_ROWS, now_ms: now }),
+      ]);
+      const pendingByStage: Record<WorkStage, number> = {
+        extract: cov.pending_extract_count,
+        screen: screenPending.length,
+        judge: cov.pending_judge_count,
+        embed: embedPending.length,
+      };
       const stages = {} as Record<WorkStage, QueueStageCounts>;
       let totalPending = 0;
-      let totalParked = 0;
       for (const stage of STAGES) {
-        const pending = (
-          await deps.store.nextPendingWork(stage, {
-            limit: deps.limits.LIST_MAX_LIMIT,
-            now_ms: now,
-          })
-        ).length;
+        const pending = pendingByStage[stage];
         const retrying = failures.filter((f) => f.stage === stage && !f.parked).length;
         const parked = failures.filter((f) => f.stage === stage && f.parked).length;
         stages[stage] = { pending, in_flight: stageInFlight[stage], retrying, parked };
         totalPending += pending;
-        totalParked += parked;
       }
       return {
         state,
@@ -422,7 +422,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
         in_flight_writes: Math.max(0, inFlight.size - (wakeResolve !== null ? 1 : 0)),
         active_syncs: activeSyncs,
         total_pending: totalPending,
-        total_parked: totalParked,
+        total_parked: cov.parked_failure_count,
         preempted_count: preemptedCount,
         journal_clear_owed_since: journalClearOwedSince,
       };

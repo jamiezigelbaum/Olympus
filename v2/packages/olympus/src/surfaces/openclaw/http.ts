@@ -5,12 +5,19 @@ import {
   type ApiErrorCode,
   type StatusResponse,
 } from '../../engine/api-types.ts';
-import { ENGINE_DEFAULT_HOST, ENGINE_DEFAULT_PORT, ENV_PORT } from '../../install-defaults.ts';
+import { ENV_PORT } from '../../install-defaults.ts';
+import {
+  EngineApiError,
+  EngineUnavailableError as BaseEngineUnavailableError,
+  assertLoopbackBaseUrl,
+  assertNotReservedPort,
+  resolveLoopbackBaseUrl,
+} from '../http-client.ts';
 import type { OpenClawTransportOptions } from './types.ts';
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+export { EngineApiError, assertLoopbackBaseUrl, resolveLoopbackBaseUrl };
+
 const DIGITS_ONLY_RE = /^[0-9]+$/;
-const REFUSED_RESERVED_PORT = 28090; // number-ok: reserved v1 tunnel port refused on L5a
 
 const REQUIRED_SURFACE_LIMITS: readonly LimitName[] = [
   'SURFACE_WAIT_BUDGET_MS',
@@ -85,75 +92,10 @@ export function formatDecisionFailureNotice(failure: FailedApprovalDecision): st
   );
 }
 
-export class EngineUnavailableError extends Error {
-  readonly code = 'engine_unavailable' as const;
+export class EngineUnavailableError extends BaseEngineUnavailableError {
   constructor(message = ENGINE_UNAVAILABLE_MESSAGE) {
-    super(message);
-    this.name = 'EngineUnavailableError';
+    super(undefined, message);
   }
-}
-
-export class EngineApiError extends Error {
-  readonly code: ApiErrorCode;
-  readonly httpStatus: number;
-
-  constructor(params: {
-    readonly code: ApiErrorCode;
-    readonly status: number;
-    readonly message: string;
-  }) {
-    super(params.message);
-    this.name = 'EngineApiError';
-    this.code = params.code;
-    this.httpStatus = params.status;
-  }
-}
-
-function assertNotReservedPort(port: number, setting: string): void {
-  if (port === REFUSED_RESERVED_PORT) {
-    throw new Error(
-      `Refused ${setting}: port ${REFUSED_RESERVED_PORT} is reserved and cannot be used for the Olympus 2.0 engine.`,
-    );
-  }
-}
-
-/** Validates and normalises an engine base URL to a strict loopback HTTP origin (R27). */
-export function assertLoopbackBaseUrl(rawUrl: string): string {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new EngineApiError({
-      code: 'forbidden',
-      status: 400,
-      message: 'Olympus engine baseUrl must be a loopback HTTP URL.',
-    });
-  }
-  const rootPathOnly = parsed.pathname === '/' || parsed.pathname === '';
-  if (
-    parsed.protocol !== 'http:' ||
-    !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()) ||
-    parsed.username.length > 0 ||
-    parsed.password.length > 0 ||
-    parsed.search.length > 0 ||
-    parsed.hash.length > 0 ||
-    !rootPathOnly
-  ) {
-    throw new EngineApiError({
-      code: 'forbidden',
-      status: 400,
-      message: 'Olympus engine baseUrl must be a loopback HTTP origin.',
-    });
-  }
-  if (parsed.port.length > 0) {
-    assertNotReservedPort(Number(parsed.port), 'baseUrl port');
-  }
-  return parsed.origin;
-}
-
-export function resolveLoopbackBaseUrl(explicit?: string): string {
-  if (explicit !== undefined) return assertLoopbackBaseUrl(explicit.trim());
-  return assertLoopbackBaseUrl(`http://${ENGINE_DEFAULT_HOST}:${ENGINE_DEFAULT_PORT}`);
 }
 
 /** Builds a frozen Limits object from StatusResponse.limits without touching DEFAULT_LIMITS. */

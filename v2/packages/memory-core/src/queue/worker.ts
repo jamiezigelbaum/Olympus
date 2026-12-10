@@ -2,7 +2,6 @@
 
 import { createHash } from 'node:crypto';
 import { parentPort } from 'node:worker_threads';
-import type { SortStageItem } from '../contracts/sort-stage.ts';
 import type { ChunkMemberInput } from '../contracts/store.ts';
 import type { MediaKind } from '../types.ts';
 
@@ -37,14 +36,10 @@ export interface PreparedChunkDraft {
   readonly members: readonly ChunkMemberInput[];
 }
 
-export type WorkerRequest =
-  | { readonly id: number; readonly stage: 'judge'; readonly payload: readonly SortStageItem[] }
-  | { readonly id: number; readonly stage: 'embed'; readonly payload: WorkerEmbedPayload }
-  | {
-      readonly id: number;
-      readonly stage: 'extract';
-      readonly payload: { readonly item_id: string };
-    };
+export interface WorkerRequest {
+  readonly id: number;
+  readonly payload: WorkerEmbedPayload;
+}
 
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
 
@@ -133,8 +128,7 @@ function prepareEmbed(p: WorkerEmbedPayload): PreparedChunkDraft[] {
 
 parentPort?.on('message', (req: WorkerRequest) => {
   try {
-    const prepared = req.stage === 'embed' ? prepareEmbed(req.payload) : req.payload;
-    parentPort?.postMessage({ id: req.id, ok: true, prepared });
+    parentPort?.postMessage({ id: req.id, ok: true, prepared: prepareEmbed(req.payload) });
   } catch (err) {
     parentPort?.postMessage({
       id: req.id,

@@ -1,7 +1,7 @@
 // Supervised Bun worker thread pool for background stages (Plan 3.2, M0 test 1b lock).
 
 import { Worker } from 'node:worker_threads';
-import type { WorkerRequest } from './worker.ts';
+import type { PreparedChunkDraft, WorkerEmbedPayload } from './worker.ts';
 
 export class WorkerDiedError extends Error {
   constructor(message = 'Queue worker exited mid-stage') {
@@ -21,10 +21,9 @@ interface ManagedWorker {
 }
 
 export interface WorkerSupervisor {
-  run<P, T>(
-    stage: WorkerRequest['stage'],
-    payload: WorkerRequest['payload'],
-    hostCall: (prepared: P) => Promise<T>,
+  prepareEmbed<T>(
+    payload: WorkerEmbedPayload,
+    hostCall: (drafts: readonly PreparedChunkDraft[]) => Promise<T>,
     signal?: AbortSignal,
   ): Promise<T>;
   getRestartCount(): number;
@@ -69,18 +68,20 @@ export function createWorkerSupervisor(): WorkerSupervisor {
   }
 
   return {
-    async run<P, T>(
-      stage: WorkerRequest['stage'],
-      payload: WorkerRequest['payload'],
-      hostCall: (p: P) => Promise<T>,
+    async prepareEmbed<T>(
+      payload: WorkerEmbedPayload,
+      hostCall: (drafts: readonly PreparedChunkDraft[]) => Promise<T>,
       signal?: AbortSignal,
     ): Promise<T> {
       const m = ensureWorker();
       const id = nextId++;
-      const prepared = await new Promise<P>((resolve, reject) => {
+      const prepared = await new Promise<readonly PreparedChunkDraft[]>((resolve, reject) => {
         if (!m.alive) return reject(new WorkerDiedError());
-        m.pending.set(id, { resolve: (v) => resolve(v as P), reject });
-        m.worker.postMessage({ id, stage, payload });
+        m.pending.set(id, {
+          resolve: (v) => resolve(v as readonly PreparedChunkDraft[]),
+          reject,
+        });
+        m.worker.postMessage({ id, payload });
       });
       if (!m.alive) throw new WorkerDiedError();
       return new Promise<T>((resolve, reject) => {

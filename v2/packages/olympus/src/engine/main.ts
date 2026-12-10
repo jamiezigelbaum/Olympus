@@ -2,7 +2,7 @@
 
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { whatsappConnector } from '@olympus/connector-whatsapp';
+import { createWhatsAppHelperTable, whatsappConnector } from '@olympus/connector-whatsapp';
 import { xConnector } from '@olympus/connector-x';
 import { createExtractRunner } from '@olympus/extract';
 import { createCredentialStore, holdDataFolder } from '@olympus/lifecycle';
@@ -220,7 +220,13 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
     },
 
     queue: {
-      createQueue: (queueDeps) => createQueue(queueDeps),
+      createQueue: (queueDeps) => {
+        const binDir = queueDeps.installBinDir ?? join(options.dataDir, 'bin');
+        return createQueue({
+          ...queueDeps,
+          helpers: createWhatsAppHelperTable(binDir),
+        });
+      },
       deps: {
         dataDir: options.dataDir,
         installBinDir: options.installBinDir ?? join(options.dataDir, 'bin'),
