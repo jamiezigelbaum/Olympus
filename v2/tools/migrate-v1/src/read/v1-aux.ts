@@ -263,13 +263,16 @@ export function openV1ExtractionReader(
   const errCol = col('last_error_kind') ? 'last_error_kind' : 'NULL';
   const extKindCol = col('extractor_kind') ? 'extractor_kind' : 'NULL';
   const hasAnyJob = hasJobs && Boolean(db.get('SELECT 1 FROM extraction_jobs LIMIT 1'));
-  const jobSql =
+  const jobSqlPrefix =
     `SELECT job_id, status, ${col('policy_decision') ? 'policy_decision' : 'NULL'} AS policy_decision, ` +
-    `${errCol} AS err, ${extKindCol} AS extractor_kind ` +
-    `FROM extraction_jobs WHERE provider = ? AND provider_item_id = ?` +
-    `${hasAccountScope ? " AND COALESCE(account_scope, '') = ?" : ''}` +
+    `${errCol} AS err, ${extKindCol} AS extractor_kind FROM extraction_jobs WHERE `;
+  const jobSqlSuffix =
     `${hasSourceVersion ? " AND COALESCE(source_version, '') = ?" : ''} ` +
     `ORDER BY ${hasUpdatedAt ? "COALESCE(updated_at, '') DESC, " : ''}rowid DESC LIMIT 1`;
+  // Bare `account_scope = ?` keeps SQLite on idx_extraction_jobs_identity(provider, account_scope, provider_item_id).
+  const jobSqlWithAccount = `${jobSqlPrefix}provider = ? AND account_scope = ? AND provider_item_id = ?${jobSqlSuffix}`;
+  const jobSqlEmptyAccount = `${jobSqlPrefix}provider = ? AND (account_scope = '' OR account_scope IS NULL) AND provider_item_id = ?${jobSqlSuffix}`;
+  const jobSqlNoAccount = `${jobSqlPrefix}provider = ? AND provider_item_id = ?${jobSqlSuffix}`;
 
   const provHasJob = new Map<string, boolean>();
   const hasProv = (prov: string) => {
@@ -283,8 +286,18 @@ export function openV1ExtractionReader(
   return {
     lookupItem(key) {
       if (!hasAnyJob || !hasProv(key.provider)) return null;
-      const params: unknown[] = [key.provider, key.providerItemId];
-      if (hasAccountScope) params.push(key.account);
+      let sql: string;
+      const params: unknown[] = [];
+      if (!hasAccountScope) {
+        sql = jobSqlNoAccount;
+        params.push(key.provider, key.providerItemId);
+      } else if (key.account !== '') {
+        sql = jobSqlWithAccount;
+        params.push(key.provider, key.account, key.providerItemId);
+      } else {
+        sql = jobSqlEmptyAccount;
+        params.push(key.provider, key.providerItemId);
+      }
       if (hasSourceVersion) params.push(key.sourceVersion);
       const win = db.get<{
         job_id: string;
@@ -292,7 +305,7 @@ export function openV1ExtractionReader(
         policy_decision: string | null;
         err: string | null;
         extractor_kind: string | null;
-      }>(jobSql, ...params);
+      }>(sql, ...params);
       if (!win) return null;
       const art = hasArts
         ? db.get<{ cnt: number; has_ocr: number; is_cut: number }>(ART_FACT_SQL, win.job_id)
