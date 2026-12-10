@@ -4,12 +4,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
 import {
-  type ApprovedLimitRaises,
   type CallerContext,
   type LimitName,
   mergeLimitsOverrides,
   type ModelRouter,
-  parseLimitsYaml,
   type Queue,
   type QueueStageCounts,
   type ResolvedLimits,
@@ -32,7 +30,8 @@ import type {
 } from './api-types.ts';
 import { logEngineEvent, summarizeUnexpectedError } from './log.ts';
 import {
-  LIMITS_SCHEMA,
+  formatLimitsHolder,
+  LIMITS_HOLDER,
   type PolicyStore,
   readHolderFile,
   readLimitsHolder,
@@ -86,86 +85,6 @@ function tapDecision(
   if (tap === 'check') return needsTap ? prompt : { status: 'no_tap_needed' };
   if (needsTap && tap === 'none') return prompt;
   return null;
-}
-
-function requestedValuesFromResolved(resolved: ResolvedLimits): Record<LimitName, number> {
-  const values: Record<string, number> = { ...resolved.values };
-  for (const detail of resolved.unapprovedRaiseDetails) {
-    values[detail.name] = detail.requested;
-  }
-  return values as Record<LimitName, number>;
-}
-
-function editSingleLimitRow(
-  existingText: string | null,
-  name: LimitName,
-  value: number,
-  limitsPath: string,
-): string {
-  if (existingText === null || existingText.length === 0) {
-    return `${name}: ${value}\n`;
-  }
-  const lines = existingText.match(/[^\n]*\n|[^\n]+/g) ?? [];
-  const lineRe = new RegExp(
-    `^([ \\t]*)${name}[ \\t]*:[ \\t]*([^\\r\\n]*?)([ \\t]+#[^\\r\\n]*)?(\\r?\\n?)$`,
-  );
-  let matchIdx = -1;
-  for (let i = 0; i < lines.length; i += 1) {
-    if (lineRe.test(lines[i]!)) {
-      if (matchIdx !== -1) {
-        throw new EngineApiError(
-          'bad_request',
-          `Cannot update ${name} in ${limitsPath}: multiple matching rows found`,
-        );
-      }
-      matchIdx = i;
-    }
-  }
-  if (matchIdx >= 0) {
-    const match = lineRe.exec(lines[matchIdx]!)!;
-    const [, indent = '', , trailingComment = '', eol = ''] = match;
-    const nextLines = [...lines];
-    nextLines[matchIdx] = `${indent}${name}: ${value}${trailingComment}${eol}`;
-    return nextLines.join('');
-  }
-  const eol = existingText.includes('\r\n') ? '\r\n' : '\n';
-  const prefix = existingText.endsWith('\n') ? existingText : `${existingText}${eol}`;
-  return `${prefix}${name}: ${value}${eol}`;
-}
-
-function prepareLimitsYamlUpdate(
-  existingText: string | null,
-  beforeResolved: ResolvedLimits,
-  approvedRaises: ApprovedLimitRaises,
-  name: LimitName,
-  value: number,
-  limitsPath: string,
-): string {
-  const nextText = editSingleLimitRow(existingText, name, value, limitsPath);
-  let afterResolved: ResolvedLimits;
-  try {
-    afterResolved = parseLimitsYaml(nextText, approvedRaises);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    throw new EngineApiError(
-      'bad_request',
-      `Cannot update ${name} in ${limitsPath} with a single-line edit: ${detail}`,
-      undefined,
-      { cause: err },
-    );
-  }
-  const beforeRequested = requestedValuesFromResolved(beforeResolved);
-  const afterRequested = requestedValuesFromResolved(afterResolved);
-  for (const entry of beforeResolved.entries) {
-    const expected = entry.name === name ? value : beforeRequested[entry.name];
-    if (afterRequested[entry.name] !== expected) {
-      throw new EngineApiError(
-        'bad_request',
-        `Cannot update ${name} in ${limitsPath} without altering other rows`,
-      );
-    }
-  }
-  return nextText;
 }
 
 export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): ManageExecutor {
@@ -281,11 +200,7 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
       const outcome = await deps.policy.transact<ManageExecution>(
         async (currentPolicy, writePolicy) => {
           let latestPolicy = currentPolicy;
-          const loadedLimits = await readHolderFile<Partial<Record<LimitName, number>>>(
-            'limits',
-            limitsPath,
-            LIMITS_SCHEMA,
-          );
+          const loadedLimits = await readHolderFile(LIMITS_HOLDER, limitsPath);
           if (loadedLimits.kind === 'damaged') {
             throw new EngineApiError(
               'bad_request',
@@ -294,9 +209,9 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
               { cause: loadedLimits.error },
             );
           }
-          const existingText = loadedLimits.kind === 'ok' ? loadedLimits.rawText : null;
+          const currentOverrides = loadedLimits.kind === 'ok' ? loadedLimits.value : {};
           const persisted = mergeLimitsOverrides(
-            loadedLimits.kind === 'ok' ? loadedLimits.value : undefined,
+            loadedLimits.kind === 'ok' ? currentOverrides : undefined,
             latestPolicy.approved_limit_raises,
           );
           const entry = persisted.entries.find((e) => e.name === known.name)!;
@@ -310,22 +225,14 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
           });
           if (gated) return { write: false, result: gated };
 
-          const beforeRequested = requestedValuesFromResolved(persisted);
-          const fileValue = beforeRequested[entry.name];
+          const fileValue = currentOverrides[entry.name] ?? entry.defaultValue;
           const currentApproval = latestPolicy.approved_limit_raises[entry.name];
           const effectiveApproval = Math.max(currentApproval ?? 0, entry.defaultValue);
           const policyBinds = needsTap && fileValue > effectiveApproval;
-          const nextYamlText =
-            fileValue !== value
-              ? prepareLimitsYamlUpdate(
-                  existingText,
-                  persisted,
-                  latestPolicy.approved_limit_raises,
-                  entry.name,
-                  value,
-                  limitsPath,
-                )
-              : null;
+          const nextOverrides: Partial<Record<LimitName, number>> = { ...currentOverrides };
+          if (value === entry.defaultValue) delete nextOverrides[entry.name];
+          else nextOverrides[entry.name] = value;
+          const nextYamlText = fileValue !== value ? formatLimitsHolder(nextOverrides) : null;
           const writeLimitsFile =
             nextYamlText !== null ? () => writeFileAtomic(limitsPath, nextYamlText) : null;
           const writeApproval =

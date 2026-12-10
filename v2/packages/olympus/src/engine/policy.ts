@@ -11,6 +11,7 @@ import {
   type LimitName,
   mergeLimitsOverrides,
   OWNER_TAP_TO_RAISE_LIMITS,
+  parseLimitsYaml,
   type ResolvedLimits,
 } from '@olympus/memory-core';
 import type { EnginePolicy, PolicyReader, SecureSendMode } from '../contracts.ts';
@@ -77,8 +78,24 @@ export class DamagedHolderError extends Error {
 
 export type HolderReadResult<T> =
   | { readonly kind: 'absent' }
-  | { readonly kind: 'ok'; readonly value: T; readonly rawText: string }
+  | { readonly kind: 'ok'; readonly value: T }
   | { readonly kind: 'damaged'; readonly error: DamagedHolderError };
+
+export interface HolderFormat<T> {
+  readonly holder: HolderName;
+  readonly schema: Schema;
+  readonly parse: (text: string) => unknown;
+  readonly format: (value: T) => string;
+}
+
+export type LimitOverrides = Readonly<Partial<Record<LimitName, number>>>;
+
+const sortRecord = <V>(rec: Readonly<Record<string, V>>): Record<string, V> =>
+  Object.fromEntries(
+    Object.entries(rec)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+  );
 
 export const NON_EMPTY_STR: Schema = { type: 'string', minLength: 1, pattern: '\\S' };
 export const HEX_STR: Schema = { type: 'string', pattern: '^([0-9a-fA-F]{2})+$' };
@@ -107,60 +124,43 @@ export function validatorFor(schema: Schema): Validator {
   return validator;
 }
 
-type BunYamlGlobal = { readonly Bun?: { readonly YAML?: { parse(text: string): unknown } } };
-
-const isPlainMapping = (v: unknown): v is Record<string, unknown> => {
-  if (typeof v !== 'object' || v === null) return false;
-  const proto: unknown = Object.getPrototypeOf(v);
-  return proto === Object.prototype || proto === null;
-};
-
-function parseHolderText(holder: HolderName, rawText: string): unknown {
-  if (holder !== 'limits') return JSON.parse(rawText);
-  const lines = rawText.split('\n');
-  if (lines.every((line) => line.trim() === '' || line.trim().startsWith('#'))) return {};
-  const yamlParser = (globalThis as BunYamlGlobal).Bun?.YAML;
-  if (!yamlParser) throw new Error('YAML parser unavailable');
-  return yamlParser.parse(rawText);
-}
-
-/** Single holder reader for policy.json, unlock.json, and limits.yaml (Fourteenth step). */
+/** Single holder reader: regular file, schema-valid, and byte-equal to its writer (Fifteenth step). */
 export async function readHolderFile<T>(
-  holder: HolderName,
+  spec: HolderFormat<T>,
   filePath: string,
-  schema: Schema,
 ): Promise<HolderReadResult<T>> {
   const damaged = (err: unknown): HolderReadResult<T> => ({
     kind: 'damaged',
     error: new DamagedHolderError(
-      holder,
+      spec.holder,
       filePath,
       err instanceof Error ? err.message : String(err),
       err instanceof Error ? err : undefined,
     ),
   });
   try {
-    const info = await lstat(filePath);
-    if (!info.isFile()) return damaged('not a regular file');
+    if (!(await lstat(filePath)).isFile()) return damaged('not a regular file');
   } catch (err) {
     if ((err as { code?: unknown } | null)?.code === 'ENOENT') return { kind: 'absent' };
     return damaged(err);
   }
   try {
     const handle = await open(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-    let rawText: string;
+    let rawBytes: Buffer;
     try {
       if (!(await handle.stat()).isFile()) return damaged('not a regular file');
-      rawText = await handle.readFile({ encoding: 'utf8' });
+      rawBytes = await handle.readFile();
     } finally {
       await handle.close();
     }
-    if (rawText.trim().length === 0) return damaged('empty file');
-    const parsed = parseHolderText(holder, rawText);
-    if (!isPlainMapping(parsed)) return damaged('root must be a mapping');
-    const res = validatorFor(schema).validate(parsed);
+    const parsed = spec.parse(rawBytes.toString('utf8'));
+    const res = validatorFor(spec.schema).validate(parsed);
     if (!res.valid) return damaged(res.errors[0]?.error ?? 'invalid shape');
-    return { kind: 'ok', value: parsed as T, rawText };
+    const value = parsed as T;
+    if (!rawBytes.equals(Buffer.from(spec.format(value), 'utf8'))) {
+      return damaged('does not match writer format');
+    }
+    return { kind: 'ok', value };
   } catch (err) {
     return damaged(err);
   }
@@ -174,15 +174,36 @@ export const LIMITS_SCHEMA: Schema = {
   ),
 };
 
+export function requestedOverridesFromResolved(
+  resolved: ResolvedLimits,
+): Partial<Record<LimitName, number>> {
+  const out: Partial<Record<LimitName, number>> = { ...resolved.overrides };
+  for (const detail of resolved.unapprovedRaiseDetails) {
+    out[detail.name] = detail.requested;
+  }
+  return out;
+}
+
+export function formatLimitsHolder(overrides: LimitOverrides): string {
+  const rows = (Object.entries(overrides) as [LimitName, number | undefined][])
+    .filter((entry): entry is [LimitName, number] => entry[1] !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([name, value]) => `${name}: ${value}\n`);
+  return rows.length === 0 ? '{}\n' : rows.join('');
+}
+
+export const LIMITS_HOLDER: HolderFormat<LimitOverrides> = {
+  holder: 'limits',
+  schema: LIMITS_SCHEMA,
+  parse: (text) => requestedOverridesFromResolved(parseLimitsYaml(text)),
+  format: formatLimitsHolder,
+};
+
 export async function readLimitsHolder(
   dataDir: string,
   approvedRaises: ApprovedLimitRaises,
 ): Promise<ResolvedLimits> {
-  const res = await readHolderFile<Partial<Record<LimitName, number>>>(
-    'limits',
-    join(dataDir, 'limits.yaml'),
-    LIMITS_SCHEMA,
-  );
+  const res = await readHolderFile(LIMITS_HOLDER, join(dataDir, 'limits.yaml'));
   if (res.kind === 'damaged') throw res.error;
   return mergeLimitsOverrides(res.kind === 'ok' ? res.value : undefined, approvedRaises);
 }
@@ -310,11 +331,31 @@ const POLICY_SCHEMA: Schema = strictObj({
   updated_at: { type: 'number' },
 });
 
+export function formatPolicyHolder(policy: EnginePolicy): string {
+  const canonical: EnginePolicy = {
+    version: policy.version,
+    policy_prompt: policy.policy_prompt,
+    secure_send_mode: policy.secure_send_mode,
+    owner_direct_send_target: policy.owner_direct_send_target,
+    spending_caps_microusd: sortRecord(policy.spending_caps_microusd),
+    approved_limit_raises: sortRecord(policy.approved_limit_raises),
+    updated_at: policy.updated_at,
+  };
+  return `${JSON.stringify(canonical, null, 2)}\n`;
+}
+
+const POLICY_HOLDER: HolderFormat<EnginePolicy> = {
+  holder: 'policy',
+  schema: POLICY_SCHEMA,
+  parse: JSON.parse,
+  format: formatPolicyHolder,
+};
+
 const freezePolicy = (obj: EnginePolicy): EnginePolicy =>
   Object.freeze({
     ...obj,
-    spending_caps_microusd: Object.freeze({ ...obj.spending_caps_microusd }),
-    approved_limit_raises: Object.freeze({ ...obj.approved_limit_raises }),
+    spending_caps_microusd: Object.freeze(sortRecord(obj.spending_caps_microusd)),
+    approved_limit_raises: Object.freeze(sortRecord(obj.approved_limit_raises)),
   });
 
 function applyPatch(
@@ -355,13 +396,13 @@ export async function createPolicyStore(
 ): Promise<PolicyStore> {
   const filePath = join(dataDir, 'policy.json');
   const serialize = createSerialQueue();
-  const loaded = await readHolderFile<EnginePolicy>('policy', filePath, POLICY_SCHEMA);
+  const loaded = await readHolderFile(POLICY_HOLDER, filePath);
   if (loaded.kind === 'damaged') throw loaded.error;
   let current = loaded.kind === 'ok' ? freezePolicy(loaded.value) : defaultPolicy(nowMs());
 
   const writePolicy: PolicyWriter = async (patch) => {
     const next = applyPatch(current, patch, nowMs(), filePath);
-    await writeFileAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`);
+    await writeFileAtomic(filePath, formatPolicyHolder(next));
     current = next;
     return next;
   };

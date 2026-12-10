@@ -21,6 +21,7 @@ import type { HoldDataFolder } from './deps.ts';
 import {
   createSerialQueue,
   HEX_STR,
+  type HolderFormat,
   NON_EMPTY_STR,
   readHolderFile,
   safeEq,
@@ -230,6 +231,50 @@ const UNLOCK_STATE_SCHEMA: Schema = strictObj({
   },
 });
 
+function formatUnlockHolder(state: DiskState): string {
+  const canonical: DiskState = {
+    version: state.version,
+    passkeys: state.passkeys.map((p) => ({
+      credential_id: p.credential_id,
+      rp_id: p.rp_id,
+      public_key: p.public_key,
+      counter: p.counter,
+      label: p.label,
+      created_at: p.created_at,
+      last_used_at: p.last_used_at,
+    })),
+    phrase: state.phrase
+      ? {
+          salt_b64u: state.phrase.salt_b64u,
+          hash_b64u: state.phrase.hash_b64u,
+          created_at: state.phrase.created_at,
+        }
+      : null,
+    sessions: state.sessions.map((s) => ({
+      id_hash: s.id_hash,
+      method: s.method,
+      created_at: s.created_at,
+      expires_at: s.expires_at,
+      last_touch_at: s.last_touch_at,
+      fresh_touch_expires_at: s.fresh_touch_expires_at,
+    })),
+    links: state.links.map((l) => ({
+      token_hash: l.token_hash,
+      target_path: l.target_path,
+      requires_fresh_touch: l.requires_fresh_touch,
+      expires_at: l.expires_at,
+    })),
+  };
+  return `${JSON.stringify(canonical, null, 2)}\n`;
+}
+
+const UNLOCK_HOLDER: HolderFormat<DiskState> = {
+  holder: 'unlock',
+  schema: UNLOCK_STATE_SCHEMA,
+  parse: JSON.parse,
+  format: formatUnlockHolder,
+};
+
 const derivePhrase = (phrase: string, salt: Buffer): Promise<Buffer> =>
   new Promise((res, rej) => {
     scrypt(
@@ -283,13 +328,13 @@ export async function createUnlockManager(opts: {
   const challenges = new Map<string, PendingChallenge>();
   let state: DiskState = { version: 1, passkeys: [], phrase: null, sessions: [], links: [] };
 
-  const loaded = await readHolderFile<DiskState>('unlock', filePath, UNLOCK_STATE_SCHEMA);
+  const loaded = await readHolderFile(UNLOCK_HOLDER, filePath);
   if (loaded.kind === 'damaged') throw loaded.error;
   if (loaded.kind === 'ok') state = loaded.value;
 
   const serialize = createSerialQueue();
   const persistState = async (next: DiskState): Promise<void> => {
-    await writeFileAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`);
+    await writeFileAtomic(filePath, formatUnlockHolder(next));
     state = next;
   };
   const claimed = (): boolean => state.passkeys.length > 0 || state.phrase !== null;
@@ -650,7 +695,7 @@ export async function resetEngineUnlock(
     throw err;
   }
   const filePath = join(dataDir, 'unlock.json');
-  const loaded = await readHolderFile<DiskState>('unlock', filePath, UNLOCK_STATE_SCHEMA);
+  const loaded = await readHolderFile(UNLOCK_HOLDER, filePath);
   const prev = loaded.kind === 'ok' ? loaded.value : null;
   try {
     await unlink(filePath);
