@@ -13,9 +13,9 @@ import {
 } from './types.ts';
 
 const PACKAGE_CEILINGS: Readonly<Record<string, number>> = {
-  // Working ceiling: measured 18,848 at lane L11's merge (9 Dec), rounded up to the next 500 as ruled
-  // (rulings-1227); final ceilings are Gate 1's, with Jamie.
-  'packages/memory-core': 19_000,
+  // Working ceiling (Amendment 61, 9 Dec 23:39Z): moved before lanes L10, L1 and L11's rounds merge,
+  // so no round stops on a number already ruled; final ceilings are Gate 1's, with Jamie.
+  'packages/memory-core': 21_500,
   // Working ceiling for Milestone 1, as for the core (Amendment 46 part 6c); final ceilings are
   // Gate 1's, with Jamie.
   'packages/olympus': 15_000,
