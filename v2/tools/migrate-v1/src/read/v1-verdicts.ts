@@ -175,6 +175,7 @@ export function queryPagedVerdicts(
   convSources: readonly ConvKeySource[],
   pSubj: string | null,
   hashes: readonly string[],
+  precomputedConvs?: Iterable<string>,
 ): { readonly snifferFacts: readonly SnifferFact[]; readonly windowFacts: readonly WindowFact[] } {
   const snifferFacts: SnifferFact[] = [];
   const windowFacts: WindowFact[] = [];
@@ -205,6 +206,7 @@ export function queryPagedVerdicts(
   const pushConv = (ck: string) => pushSubj(v1SubjectKey(kp[0], kp[1], ck, kp[2]));
   if (pSubj !== null) pushSubj(pSubj);
   for (const c of copies) pushConv(c.row.conv);
+  if (precomputedConvs) for (const ck of precomputedConvs) pushConv(ck);
   for (const src of convSources)
     for (const ckPage of streamDistinctConvKeys(src, kp)) for (const ck of ckPage) pushConv(ck);
   flush();
