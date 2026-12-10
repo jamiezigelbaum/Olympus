@@ -36,10 +36,30 @@ const isStr = (v: unknown): v is string => typeof v === 'string' && v.trim().len
 const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v);
 const inSet = (v: unknown, s: ReadonlySet<string>): boolean => typeof v === 'string' && s.has(v);
 
+function checkStrArray(
+  val: unknown,
+  id: string,
+  label: string,
+  maxItems: number,
+  err: BatchValidationError[],
+): val is readonly string[] {
+  if (!Array.isArray(val)) {
+    err.push({ external_id: id, message: `${label} must be an array of non-empty strings` });
+    return false;
+  }
+  if (val.length > maxItems) {
+    err.push({ external_id: id, message: `${label} exceeds PUSH_BATCH_MAX_ITEMS` });
+    return false;
+  }
+  if (val.some((v) => !isStr(v))) {
+    err.push({ external_id: id, message: `${label} must be an array of non-empty strings` });
+    return false;
+  }
+  return true;
+}
+
 function checkIdentity(raw: unknown, id: string, field: string, err: BatchValidationError[]): void {
-  const add = (m: string): void => {
-    err.push({ external_id: id, message: `${field}${m}` });
-  };
+  const add = (m: string): void => void err.push({ external_id: id, message: `${field}${m}` });
   if (!isObj(raw)) return add(' must be an object');
   if (!isStr(raw.kind)) add('.kind must be a non-empty string');
   if (!isStr(raw.value_norm)) add('.value_norm must be a non-empty string');
@@ -51,6 +71,19 @@ function checkIdentity(raw: unknown, id: string, field: string, err: BatchValida
     add('.link_reason invalid');
 }
 
+function checkIdentityArray(
+  val: unknown,
+  id: string,
+  label: string,
+  maxItems: number,
+  err: BatchValidationError[],
+): void {
+  if (!Array.isArray(val)) err.push({ external_id: id, message: `${label} must be an array` });
+  else if (val.length > maxItems)
+    err.push({ external_id: id, message: `${label} exceeds PUSH_BATCH_MAX_ITEMS` });
+  else val.forEach((x, i) => checkIdentity(x, id, `${label}[${i}]`, err));
+}
+
 function checkItem(
   raw: unknown,
   idx: number,
@@ -60,14 +93,9 @@ function checkItem(
   err: BatchValidationError[],
 ): void {
   const fb = `items[${idx}]`;
-  if (!isObj(raw)) {
-    err.push({ external_id: fb, message: 'item must be an object' });
-    return;
-  }
+  if (!isObj(raw)) return void err.push({ external_id: fb, message: 'item must be an object' });
   const id = isStr(raw.external_id) ? raw.external_id : fb;
-  const add = (message: string): void => {
-    err.push({ external_id: id, message });
-  };
+  const add = (message: string): void => void err.push({ external_id: id, message });
   if (!isStr(raw.external_id)) add('external_id must be a non-empty string');
   if (!isStr(raw.part)) add('part must be a non-empty string');
   if (!inSet(raw.media_kind, MEDIA)) add('media_kind is invalid');
@@ -90,15 +118,7 @@ function checkItem(
     add('saved_at_estimated must be a boolean');
   }
   for (const f of ['folder_external_ids', 'reply_to_external_ids'] as const) {
-    if (raw[f] !== undefined) {
-      if (!Array.isArray(raw[f])) {
-        add(`${f} must be an array of non-empty strings`);
-      } else if (raw[f].length > maxItems) {
-        add(`${f} exceeds PUSH_BATCH_MAX_ITEMS`);
-      } else if (raw[f].some((v: unknown) => !isStr(v))) {
-        add(`${f} must be an array of non-empty strings`);
-      }
-    }
+    if (raw[f] !== undefined) checkStrArray(raw[f], id, f, maxItems, err);
   }
   if (raw.sender != null) {
     if (!isObj(raw.sender)) add('sender must be an object or null');
@@ -110,20 +130,11 @@ function checkItem(
       if (raw.sender.quoted_author != null && typeof raw.sender.quoted_author !== 'string') {
         add('sender.quoted_author must be a string or null');
       }
-      if (!Array.isArray(raw.sender.identities)) add('sender.identities must be an array');
-      else if (raw.sender.identities.length > maxItems) {
-        add('sender.identities exceeds PUSH_BATCH_MAX_ITEMS');
-      } else {
-        raw.sender.identities.forEach((x, i) =>
-          checkIdentity(x, id, `sender.identities[${i}]`, err),
-        );
-      }
+      checkIdentityArray(raw.sender.identities, id, 'sender.identities', maxItems, err);
     }
   }
   if (raw.recipients !== undefined) {
-    if (!Array.isArray(raw.recipients)) add('recipients must be an array');
-    else if (raw.recipients.length > maxItems) add('recipients exceeds PUSH_BATCH_MAX_ITEMS');
-    else raw.recipients.forEach((x, i) => checkIdentity(x, id, `recipients[${i}]`, err));
+    checkIdentityArray(raw.recipients, id, 'recipients', maxItems, err);
   }
   if (raw.attachment_ref !== undefined) {
     const a = raw.attachment_ref;
@@ -134,18 +145,16 @@ function checkItem(
         add('attachment_ref.url invalid');
       }
       if (a.local_path !== undefined) {
-        if (mode === 'push') {
-          add('attachment_ref.local_path is not allowed on pushed batches');
-        } else if (!isStr(a.local_path)) {
-          add('attachment_ref.local_path invalid');
-        } else if (localSpec) {
+        if (mode === 'push') add('attachment_ref.local_path is not allowed on pushed batches');
+        else if (!isStr(a.local_path)) add('attachment_ref.local_path invalid');
+        else if (!localSpec) {
+          add('attachment_ref.local_path is not allowed for sources without local');
+        } else {
           const pathErr = checkLocalRelPath(a.local_path, false);
           if (pathErr !== null) add(`attachment_ref.local_path invalid: ${pathErr}`);
           else if (!localRelInside(a.local_path, localSpec.handover)) {
             add('attachment_ref.local_path must lie inside handover');
           }
-        } else {
-          add('attachment_ref.local_path is not allowed for sources without local');
         }
       }
       if (a.filename !== undefined && typeof a.filename !== 'string') {
@@ -208,6 +217,7 @@ export function validateNormalizedBatch(
   const checkList = (
     val: unknown,
     name: string,
+    idKey: string,
     fn: (entry: Record<string, unknown>, id: string) => void,
   ): void => {
     if (val === undefined) return;
@@ -220,154 +230,78 @@ export function validateNormalizedBatch(
       return;
     }
     val.forEach((row, i) => {
-      const id = isObj(row) && isStr(row.external_id) ? row.external_id : `${name}[${i}]`;
+      const id = isObj(row) && isStr(row[idKey]) ? (row[idKey] as string) : `${name}[${i}]`;
       if (!isObj(row)) err.push({ external_id: id, message: `${name} entry must be an object` });
       else fn(row, id);
     });
   };
-  checkList(raw.conversations, 'conversations', (c, cid) => {
-    if (!isStr(c.external_id))
-      err.push({ external_id: cid, message: 'conversations.external_id invalid' });
-    if (c.alias_external_ids !== undefined) {
-      if (!Array.isArray(c.alias_external_ids)) {
-        err.push({
-          external_id: cid,
-          message: 'conversations.alias_external_ids must be an array of non-empty strings',
-        });
-      } else if (c.alias_external_ids.length > maxItems) {
-        err.push({
-          external_id: cid,
-          message: 'conversations.alias_external_ids exceeds PUSH_BATCH_MAX_ITEMS',
-        });
-      } else {
-        const seen = new Set<string>();
-        for (const alias of c.alias_external_ids) {
-          if (!isStr(alias)) {
-            err.push({
-              external_id: cid,
-              message: 'conversations.alias_external_ids must be an array of non-empty strings',
-            });
-            break;
-          }
-          if (alias === c.external_id) {
-            err.push({
-              external_id: cid,
-              message: 'conversations.alias_external_ids must not include external_id',
-            });
-            break;
-          }
-          if (seen.has(alias)) {
-            err.push({
-              external_id: cid,
-              message: 'conversations.alias_external_ids must not contain duplicates',
-            });
-            break;
-          }
-          seen.add(alias);
+  checkList(raw.conversations, 'conversations', 'external_id', (c, cid) => {
+    const add = (m: string): void => void err.push({ external_id: cid, message: m });
+    if (!isStr(c.external_id)) add('conversations.external_id invalid');
+    if (
+      c.alias_external_ids !== undefined &&
+      checkStrArray(c.alias_external_ids, cid, 'conversations.alias_external_ids', maxItems, err)
+    ) {
+      const seen = new Set<string>();
+      for (const alias of c.alias_external_ids) {
+        if (alias === c.external_id) {
+          add('conversations.alias_external_ids must not include external_id');
+          break;
         }
+        if (seen.has(alias)) {
+          add('conversations.alias_external_ids must not contain duplicates');
+          break;
+        }
+        seen.add(alias);
       }
     }
     if (c.parent_external_id != null && typeof c.parent_external_id !== 'string') {
-      err.push({
-        external_id: cid,
-        message: 'conversations.parent_external_id must be a string or null',
-      });
+      add('conversations.parent_external_id must be a string or null');
     }
-    if (!inSet(c.kind, CONV_KIND))
-      err.push({ external_id: cid, message: 'conversations.kind invalid' });
-    if (typeof c.title !== 'string')
-      err.push({ external_id: cid, message: 'conversations.title invalid' });
+    if (!inSet(c.kind, CONV_KIND)) add('conversations.kind invalid');
+    if (typeof c.title !== 'string') add('conversations.title invalid');
     if (c.last_item_at != null && !isInt(c.last_item_at)) {
-      err.push({
-        external_id: cid,
-        message: 'conversations.last_item_at must be an integer or null',
-      });
+      add('conversations.last_item_at must be an integer or null');
     }
     if (c.participants !== undefined) {
-      if (!Array.isArray(c.participants))
-        err.push({ external_id: cid, message: 'participants must be an array' });
-      else if (c.participants.length > maxItems) {
-        err.push({ external_id: cid, message: 'participants exceeds PUSH_BATCH_MAX_ITEMS' });
-      } else c.participants.forEach((p, j) => checkIdentity(p, cid, `participants[${j}]`, err));
+      checkIdentityArray(c.participants, cid, 'participants', maxItems, err);
     }
     if (c.metadata !== undefined && !isObj(c.metadata)) {
-      err.push({ external_id: cid, message: 'conversations.metadata must be an object' });
+      add('conversations.metadata must be an object');
     }
   });
-  checkList(raw.folders, 'folders', (f, fid) => {
-    if (!isStr(f.external_id))
-      err.push({ external_id: fid, message: 'folders.external_id invalid' });
-    if (!inSet(f.grouping_kind, GROUP_KIND))
-      err.push({ external_id: fid, message: 'folders.grouping_kind invalid' });
-    if (!isStr(f.name)) err.push({ external_id: fid, message: 'folders.name invalid' });
+  checkList(raw.folders, 'folders', 'external_id', (f, fid) => {
+    const add = (m: string): void => void err.push({ external_id: fid, message: m });
+    if (!isStr(f.external_id)) add('folders.external_id invalid');
+    if (!inSet(f.grouping_kind, GROUP_KIND)) add('folders.grouping_kind invalid');
+    if (!isStr(f.name)) add('folders.name invalid');
     if (f.parent_external_id != null && typeof f.parent_external_id !== 'string') {
-      err.push({
-        external_id: fid,
-        message: 'folders.parent_external_id must be a string or null',
-      });
+      add('folders.parent_external_id must be a string or null');
     }
     if (f.path != null && typeof f.path !== 'string') {
-      err.push({ external_id: fid, message: 'folders.path must be a string or null' });
+      add('folders.path must be a string or null');
     }
-    if (f.metadata !== undefined && !isObj(f.metadata)) {
-      err.push({ external_id: fid, message: 'folders.metadata must be an object' });
-    }
+    if (f.metadata !== undefined && !isObj(f.metadata)) add('folders.metadata must be an object');
   });
-  if (raw.folder_members !== undefined) {
-    if (!Array.isArray(raw.folder_members)) {
-      err.push({ external_id: 'batch', message: 'folder_members must be an array' });
-    } else if (raw.folder_members.length > maxItems) {
-      err.push({ external_id: 'batch', message: 'folder_members exceeds PUSH_BATCH_MAX_ITEMS' });
-    } else {
-      raw.folder_members.forEach((entry, i) => {
-        const fid =
-          isObj(entry) && isStr(entry.folder_external_id)
-            ? entry.folder_external_id
-            : `folder_members[${i}]`;
-        if (!isObj(entry)) {
-          err.push({ external_id: fid, message: 'folder_members entry must be an object' });
-          return;
-        }
-        if (!isStr(entry.folder_external_id)) {
-          err.push({ external_id: fid, message: 'folder_members.folder_external_id invalid' });
-        }
-        if (!isStr(entry.part)) {
-          err.push({ external_id: fid, message: 'folder_members.part invalid' });
-        }
-        if (!isStr(entry.listing)) {
-          err.push({ external_id: fid, message: 'folder_members.listing invalid' });
-        }
-        if (typeof entry.last !== 'boolean') {
-          err.push({ external_id: fid, message: 'folder_members.last must be a boolean' });
-        }
-        if (!Array.isArray(entry.item_external_ids)) {
-          err.push({
-            external_id: fid,
-            message: 'folder_members.item_external_ids must be an array of non-empty strings',
-          });
-        } else if (entry.item_external_ids.length > maxItems) {
-          err.push({
-            external_id: fid,
-            message: 'folder_members.item_external_ids exceeds PUSH_BATCH_MAX_ITEMS',
-          });
-        } else if (entry.item_external_ids.some((v: unknown) => !isStr(v))) {
-          err.push({
-            external_id: fid,
-            message: 'folder_members.item_external_ids must be an array of non-empty strings',
-          });
-        }
-      });
-    }
-  }
+  checkList(raw.folder_members, 'folder_members', 'folder_external_id', (entry, fid) => {
+    const add = (m: string): void => void err.push({ external_id: fid, message: m });
+    if (!isStr(entry.folder_external_id)) add('folder_members.folder_external_id invalid');
+    if (!isStr(entry.part)) add('folder_members.part invalid');
+    if (!isStr(entry.listing)) add('folder_members.listing invalid');
+    if (typeof entry.last !== 'boolean') add('folder_members.last must be a boolean');
+    checkStrArray(entry.item_external_ids, fid, 'folder_members.item_external_ids', maxItems, err);
+  });
   if (!itemsOversized) {
     raw.items.forEach((item, idx) =>
       checkItem(item, idx, options.mode, options.localSpec, maxItems, err),
     );
   }
-  if (raw.cursor !== undefined && !isObj(raw.cursor))
+  if (raw.cursor !== undefined && !isObj(raw.cursor)) {
     err.push({ external_id: 'batch', message: 'cursor must be an object' });
-  if (raw.done !== undefined && typeof raw.done !== 'boolean')
+  }
+  if (raw.done !== undefined && typeof raw.done !== 'boolean') {
     err.push({ external_id: 'batch', message: 'done must be a boolean' });
+  }
   return err.length > 0
     ? { ok: false, errors: err }
     : { ok: true, batch: raw as unknown as NormalizedBatch };
