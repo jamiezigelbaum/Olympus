@@ -1,262 +1,248 @@
-// Custom-session sign-in lifecycle (begin, complete, validate, revoke) routed strictly through
-// Queue.withConnector (Lane L16, Amendments 46 part 5, 51). Builds no ConnectorLocal or session store.
+// Custom-session sign-in adapter (begin, finish, revoke) routed strictly through Queue.withConnector
+// and Queue.withPendingConnector (Lane L16, Amendments 46 part 5, 51, 57). Delegates lifecycle state,
+// end, and commit to SignInLifecycle.
 
-import { randomUUID } from 'node:crypto';
 import {
   isCustomSessionContext,
   type Account,
   type AuthBeginResult,
+  type AuthSessionState,
+  type Connector,
+  type ConnectorContext,
+  type CredentialRecord,
   type CustomSessionAuth,
   type CustomSessionContext,
-  type Queue,
+  type CustomSessionStore,
   type SourceDescriptor,
+  type Store,
 } from '@olympus/memory-core';
 import { EngineApiError } from '../contracts.ts';
 import type { SignInStep } from '../engine/api-types.ts';
-import { restoreCredentials, snapshotCredentials } from './oauth.ts';
-import type { AccountLock, SourceOperationsDeps } from './types.ts';
-
-const UNPAIRED_CONFIG = '{"unpaired":true}';
-
-interface PendingPairing {
-  readonly accountId: string;
-  readonly sessionId: string;
-  readonly step: SignInStep;
-  readonly expiresAt: number;
-  cancelled: boolean;
-}
+import type { SourceOperationsDeps } from './executor.ts';
+import {
+  activateAccount,
+  applyCredentialWrites,
+  clearSessionKeys,
+  snapshotCredentials,
+  toTypedError,
+  type SignInLifecycle,
+  type SignInRecord,
+  type StagedWrite,
+} from './sign-in.ts';
 
 export interface SessionStepOutcome {
   readonly summary: string;
   readonly signIn?: SignInStep;
 }
 
-function toStep(begun: AuthBeginResult): SignInStep | undefined {
-  return (begun.kind === 'qr' || begun.kind === 'code') && begun.data
-    ? { kind: 'show_code', form: begun.kind, code: begun.data }
-    : undefined;
+const safePart = (value: string): string => value.replace(/[^A-Za-z0-9_-]/g, '_');
+
+async function nextAccountId(store: Store, sourceId: string, partId: string): Promise<string> {
+  const accounts = await store.listAccounts({ source: sourceId });
+  const taken = new Set(accounts.map((a) => a.id));
+  const prefix = `acct_${safePart(sourceId)}_${safePart(partId)}_`;
+  let index = accounts.length + 1;
+  while (taken.has(`${prefix}${index}`)) index += 1;
+  return `${prefix}${index}`;
 }
 
-async function runSession<T>(
-  queue: Pick<Queue, 'withConnector'>,
+const toStep = (begun: AuthBeginResult): SignInStep | undefined =>
+  (begun.kind === 'qr' || begun.kind === 'code') && begun.data
+    ? { kind: 'show_code', form: begun.kind, code: begun.data }
+    : undefined;
+
+function createStagingSessionStore(
+  previous: ReadonlyMap<string, CredentialRecord | null>,
   accountId: string,
-  fn: (sessionAuth: CustomSessionAuth, ctx: CustomSessionContext) => Promise<T>,
-): Promise<T> {
-  return queue.withConnector(accountId, async (connector, ctx) => {
-    if (!connector.session || !isCustomSessionContext(ctx)) {
-      throw new EngineApiError('bad_request', 'Connector has no custom session sign-in handler.');
-    }
-    return fn(connector.session, ctx);
-  });
+): { store: CustomSessionStore; writes: StagedWrite[] } {
+  const prefix = `${accountId}.session.`;
+  const state = new Map<string, string>();
+  for (const [k, rec] of previous) {
+    if (rec && k.startsWith(prefix)) state.set(k.slice(prefix.length), rec.secret);
+  }
+  const writes: StagedWrite[] = [];
+  return {
+    writes,
+    store: {
+      get: async (key) => state.get(key) ?? null,
+      set: async (key, value) => {
+        state.set(key, value);
+        writes.push({ key: `${prefix}${key}`, secret: value, metadata: { account_id: accountId } });
+      },
+      delete: async (key) => {
+        const existed = state.delete(key);
+        writes.push({ key: `${prefix}${key}`, secret: null });
+        return existed;
+      },
+      keys: async () => [...state.keys()],
+    },
+  };
+}
+
+async function completeAndValidate(
+  auth: CustomSessionAuth,
+  ctx: CustomSessionContext,
+  sessionId: string,
+): Promise<{ status: 'ok' | 'needs_owner' | 'auth_expired'; state: AuthSessionState }> {
+  const completed = await auth.complete(ctx, { sessionId });
+  if (completed.status !== 'ok') return { status: completed.status, state: completed };
+  const validated = await auth.validate(ctx);
+  return { status: validated.status, state: validated.status === 'ok' ? completed : validated };
 }
 
 export function createSessionCoordinator(
-  deps: SourceOperationsDeps & { readonly withAccountLock: AccountLock },
+  deps: SourceOperationsDeps & { readonly lifecycle: SignInLifecycle },
 ) {
-  const pendingByKey = new Map<string, PendingPairing>();
-  const keyOf = (sourceId: string, accountId: string): string => `${sourceId}\0${accountId}`;
-  const prune = (now: number): void => {
-    for (const [key, entry] of pendingByKey) {
-      if (now >= entry.expiresAt || entry.cancelled) pendingByKey.delete(key);
-    }
+  const { lifecycle } = deps;
+
+  const runSession = <T>(
+    accountId: string,
+    pending: { source: string; part: string } | null,
+    fn: (auth: CustomSessionAuth, ctx: CustomSessionContext) => Promise<T>,
+  ): Promise<T> => {
+    const run = (c: Connector, ctx: ConnectorContext): Promise<T> => {
+      if (!c.session || !isCustomSessionContext(ctx)) {
+        throw new EngineApiError('bad_request', 'Connector has no custom session sign-in handler.');
+      }
+      return fn(c.session, ctx);
+    };
+    return pending
+      ? deps.queue.withPendingConnector(pending.source, pending.part, accountId, run)
+      : deps.queue.withConnector(accountId, run);
   };
 
-  async function resolvePairingAccount(
-    descriptor: SourceDescriptor,
-    existingAccount?: Account,
-  ): Promise<Account> {
-    if (existingAccount) return existingAccount;
-    const paused = await deps.store.listAccounts({
-      source: descriptor.sourceId,
-      status: 'paused',
-    });
-    const reusable = paused.find((a) => a.config_json === UNPAIRED_CONFIG);
-    if (reusable) return reusable;
-    const accountId = `acct_${randomUUID()}`;
-    return deps.store.upsertAccount({
-      id: accountId,
-      source: descriptor.sourceId,
-      part: descriptor.parts[0]?.partId ?? 'default',
-      external_account_id: accountId,
-      display_name: descriptor.displayName,
-      status: 'paused',
-      config_json: UNPAIRED_CONFIG,
-    });
-  }
-
   return {
-    hasPending(sourceId: string, accountId: string): boolean {
-      prune(deps.nowMs());
-      return pendingByKey.has(keyOf(sourceId, accountId));
-    },
-
     async begin(
+      record: SignInRecord,
       descriptor: SourceDescriptor,
       existingAccount?: Account,
     ): Promise<SessionStepOutcome> {
-      const now = deps.nowMs();
-      prune(now);
-      const target = await resolvePairingAccount(descriptor, existingAccount);
-      const begun = await runSession(deps.queue, target.id, (sessionAuth, ctx) =>
-        sessionAuth.begin(ctx),
-      );
-      const key = keyOf(descriptor.sourceId, target.id);
-      const prior = pendingByKey.get(key);
-      if (prior) {
-        prior.cancelled = true;
-        pendingByKey.delete(key);
+      const partId = existingAccount?.part ?? descriptor.parts[0]?.partId ?? 'default';
+      const cancelled = {
+        summary: `Sign-in for ${descriptor.displayName} was cancelled or expired.`,
+      };
+      const accountId = existingAccount
+        ? existingAccount.id
+        : await nextAccountId(deps.store, descriptor.sourceId, partId);
+      if (!(await lifecycle.ensureLive(record))) return cancelled;
+      if (!existingAccount) {
+        await clearSessionKeys(deps.credentialStore, accountId);
+        if (!(await lifecycle.ensureLive(record))) return cancelled;
       }
+
+      const pending = existingAccount ? null : { source: descriptor.sourceId, part: partId };
+      const begun = await runSession(accountId, pending, (auth, ctx) => auth.begin(ctx));
+      if (!(await lifecycle.ensureLive(record))) return cancelled;
+
       const step = toStep(begun);
-      if (step) {
-        pendingByKey.set(key, {
-          accountId: target.id,
-          sessionId: begun.sessionId,
-          step,
-          expiresAt: now + deps.limits.APPROVAL_EXPIRY_MS,
-          cancelled: false,
-        });
+      if (!step) {
+        await lifecycle.end(record);
+        return { summary: begun.prompt || `Pairing for ${descriptor.displayName} did not start.` };
       }
+      record.payload = {
+        kind: 'custom_session',
+        partId,
+        accountId,
+        sessionId: begun.sessionId,
+        step,
+      };
       return {
         summary: begun.prompt || `Follow the pairing step for ${descriptor.displayName}.`,
-        ...(step ? { signIn: step } : {}),
+        signIn: step,
       };
     },
 
-    async complete(
+    async finish(
       descriptor: SourceDescriptor,
-      existingAccount: Account,
+      record: SignInRecord,
     ): Promise<SessionStepOutcome | null> {
-      const key = keyOf(descriptor.sourceId, existingAccount.id);
-      return deps.withAccountLock(existingAccount.id, async () => {
-        prune(deps.nowMs());
-        const pending = pendingByKey.get(key);
-        if (!pending) return null;
+      if (record.payload?.kind !== 'custom_session') return null;
+      const { accountId, partId, sessionId, step } = record.payload;
+      return lifecycle.withSourceLock(descriptor.sourceId, async () => {
+        if (!(await lifecycle.ensureLive(record))) return null;
+        try {
+          const isReconnect = Boolean(record.existingAccountId);
+          const sessionPrefix = `${accountId}.session.`;
+          const current = isReconnect ? await deps.store.getAccount(accountId) : null;
+          if (isReconnect && (!current || current.source !== descriptor.sourceId)) {
+            await lifecycle.end(record);
+            return null;
+          }
+          const previousCreds = isReconnect
+            ? await snapshotCredentials(
+                deps.credentialStore,
+                await deps.credentialStore.listKeys(sessionPrefix),
+              )
+            : null;
+          if (!isReconnect)
+            record.undo.push(() => clearSessionKeys(deps.credentialStore, accountId));
+          if (!(await lifecycle.ensureLive(record))) return null;
 
-        const sessionPrefix = `${existingAccount.id}.session.`;
-        const previousCreds = await snapshotCredentials(
-          deps.credentialStore,
-          await deps.credentialStore.listKeys(sessionPrefix),
-        );
-        const rollbackCreds = async (): Promise<void> =>
-          restoreCredentials(deps.credentialStore, previousCreds, [
-            ...previousCreds.keys(),
-            ...(await deps.credentialStore.listKeys(sessionPrefix)),
-          ]);
-        const abandon = async (): Promise<void> => {
-          pendingByKey.delete(key);
-          await rollbackCreds();
-        };
-
-        const run = () =>
-          runSession(deps.queue, pending.accountId, async (sessionAuth, ctx) => {
-            const completed = await sessionAuth.complete(ctx, { sessionId: pending.sessionId });
-            if (completed.status !== 'ok') return { phase: 'complete' as const, result: completed };
-            const validated = await sessionAuth.validate(ctx);
-            return { phase: 'validate' as const, completed, result: validated };
+          const pending = isReconnect ? null : { source: descriptor.sourceId, part: partId };
+          return await runSession(accountId, pending, async (auth, ctx) => {
+            const staged = previousCreds
+              ? createStagingSessionStore(previousCreds, accountId)
+              : null;
+            const outcome = await completeAndValidate(
+              auth,
+              staged ? { ...ctx, sessionStore: staged.store } : ctx,
+              sessionId,
+            );
+            if (outcome.status === 'needs_owner') {
+              if (!isReconnect) {
+                await clearSessionKeys(deps.credentialStore, accountId);
+                record.undo.pop();
+              }
+              if (!(await lifecycle.ensureLive(record))) return null;
+              return {
+                summary:
+                  outcome.state.message ?? `Waiting for pairing on ${descriptor.displayName}.`,
+                signIn: step,
+              };
+            }
+            if (outcome.status !== 'ok') {
+              await lifecycle.end(record);
+              return {
+                summary: `Sign-in for ${descriptor.displayName} expired. Reconnect to try again.`,
+              };
+            }
+            const committed = await lifecycle.commit(record, async () => {
+              if (staged && previousCreds) {
+                await applyCredentialWrites(
+                  record,
+                  deps.credentialStore,
+                  previousCreds,
+                  staged.writes,
+                  sessionPrefix,
+                );
+              }
+              await activateAccount(record, deps.store, current, {
+                id: accountId,
+                source: descriptor.sourceId,
+                part: current?.part ?? partId,
+                externalId:
+                  current?.external_account_id ?? outcome.state.external_account_id ?? accountId,
+                displayName:
+                  outcome.state.display_name ?? current?.display_name ?? descriptor.displayName,
+              });
+            });
+            return committed
+              ? { summary: `Connected ${descriptor.displayName}.`, signIn: { kind: 'done' } }
+              : null;
           });
-
-        let outcome: Awaited<ReturnType<typeof run>>;
-        try {
-          outcome = await run();
         } catch (err) {
-          await rollbackCreds();
-          throw err;
+          await lifecycle.end(record);
+          throw toTypedError(err, 'Could not complete source sign-in.');
         }
-
-        if (outcome.result.status === 'needs_owner') {
-          await rollbackCreds();
-          return {
-            summary: outcome.result.message ?? `Waiting for pairing on ${descriptor.displayName}.`,
-            signIn: pending.step,
-          };
-        }
-        if (pending.cancelled || deps.nowMs() >= pending.expiresAt) {
-          await abandon();
-          return null;
-        }
-        if (outcome.phase !== 'validate' || outcome.result.status !== 'ok') {
-          await abandon();
-          return {
-            summary: `Sign-in for ${descriptor.displayName} expired. Reconnect to try again.`,
-          };
-        }
-
-        const current = await deps.store.getAccount(existingAccount.id);
-        if (!current) {
-          await abandon();
-          return null;
-        }
-
-        const nextDisplayName = outcome.completed.display_name ?? current.display_name;
-        const nextConfig = current.config_json === UNPAIRED_CONFIG ? '{}' : current.config_json;
-        const needsName = nextDisplayName !== current.display_name;
-        const needsHealth =
-          current.consecutive_failures !== 0 ||
-          current.last_error !== null ||
-          current.next_attempt_at !== null;
-        const baseAccount = {
-          id: current.id,
-          source: current.source,
-          part: current.part,
-          external_account_id: current.external_account_id,
-        };
-        let upserted = false;
-        try {
-          if (needsName) {
-            await deps.store.upsertAccount({
-              ...baseAccount,
-              display_name: nextDisplayName,
-              status: 'active',
-              config_json: nextConfig,
-            });
-            upserted = true;
-          }
-          if (!needsName || needsHealth) {
-            await deps.store.updateAccountHealth(current.id, {
-              status: 'active',
-              config_json: nextConfig,
-              consecutive_failures: 0,
-              last_error: null,
-              next_attempt_at: null,
-            });
-          }
-        } catch (err) {
-          if (upserted) {
-            await deps.store
-              .upsertAccount({
-                ...baseAccount,
-                display_name: current.display_name,
-                status: current.status,
-                cursor_json: current.cursor_json,
-                config_json: current.config_json,
-              })
-              .catch(() => undefined);
-          }
-          await rollbackCreds();
-          throw err;
-        }
-
-        pendingByKey.delete(key);
-        return { summary: `Connected ${descriptor.displayName}.`, signIn: { kind: 'done' } };
       });
     },
 
     async revoke(accountId: string) {
-      this.cancelForAccount(accountId);
       try {
-        await runSession(deps.queue, accountId, (sessionAuth, ctx) => sessionAuth.revoke(ctx));
+        await runSession(accountId, null, (auth, ctx) => auth.revoke(ctx));
         return { ok: true as const };
       } catch {
         return { ok: false as const, reason: 'helper_failed' as const };
-      }
-    },
-
-    cancelForAccount(accountId: string): void {
-      for (const [key, entry] of pendingByKey) {
-        if (entry.accountId === accountId) {
-          entry.cancelled = true;
-          pendingByKey.delete(key);
-        }
       }
     },
   };

@@ -359,6 +359,8 @@ async function withHarness(
       credentialStore: credentials.store,
       queue: {
         withConnector: (accountId, fn) => realQueue.withConnector(accountId, fn),
+        withPendingConnector: (source, part, accountId, fn) =>
+          realQueue.withPendingConnector(source, part, accountId, fn),
         async requestFreshness(filter, options) {
           queueCalls.push({ filter, force: options?.force });
           return nextFreshness;

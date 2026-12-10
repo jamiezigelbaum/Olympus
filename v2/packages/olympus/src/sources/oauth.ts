@@ -1,19 +1,19 @@
-// OAuth2 sign-in lifecycle, app registration storage, open/callback doors, and revocation
-// (Lane L16, Amendments 21, 44, 46, 51). Delegates protocol exchange and revocation to memory-core's
-// shared oauth seam; credentials live only in CredentialStore.
+// OAuth2 sign-in protocol adapter, app registration storage, open/callback doors, and revocation
+// (Lane L16, Amendments 21, 44, 46, 51, 57). Delegates lifecycle state, end, and commit to SignInLifecycle.
 
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
 import {
   checkConnectorUrl,
-  type Account,
-  type CredentialMetadata,
-  type CredentialRecord,
   type CredentialStore,
   type SourceAuthSpec,
   type SourceDescriptor,
 } from '@olympus/memory-core';
-import { beginOAuth2, completeOAuth2, revokeOAuth2 } from '@olympus/memory-core/connectors/oauth';
+import {
+  beginOAuth2,
+  completeOAuth2,
+  revokeOAuth2,
+  type OAuth2RevocationResult,
+} from '@olympus/memory-core/connectors/oauth';
 import {
   EngineApiError,
   type SignInCallbackInput,
@@ -22,38 +22,23 @@ import {
   type SignInOpenOutcome,
 } from '../contracts.ts';
 import type { SignInSecretRequest, SignInStep } from '../engine/api-types.ts';
-import type { AccountLock, SourceOperationsDeps } from './types.ts';
+import type { SourceOperationsDeps } from './executor.ts';
+import {
+  activateAccount,
+  applyCredentialWrites,
+  snapshotCredentials,
+  type SignInLifecycle,
+  type SignInPayload,
+  type SignInRecord,
+  type StagedWrite,
+} from './sign-in.ts';
 
 export type OAuth2Spec = Extract<SourceAuthSpec, { readonly kind: 'oauth2' }>;
+type OAuthPayload = Extract<SignInPayload, { readonly kind: 'oauth2' }>;
 
-const appClientIdKey = (sourceId: string): string => `source.${sourceId}.oauth.client_id`;
-const appClientSecretKey = (sourceId: string): string => `source.${sourceId}.oauth.client_secret`;
-const targetKeyOf = (sourceId: string, accountId?: string): string =>
-  accountId ? `acct:${accountId}` : `src:${sourceId}`;
-
+const appKey = (sourceId: string, field: 'client_id' | 'client_secret'): string =>
+  `source.${sourceId}.oauth.${field}`;
 const TOKEN_BYTES = 32; // number-ok: 256-bit random open-token and browser cookie entropy
-
-interface PendingOAuthSignIn {
-  readonly sourceId: string;
-  readonly accountId?: string;
-  readonly wasConnected: boolean;
-  readonly openToken: string;
-  readonly state: string;
-  readonly authorizeUrl: string;
-  readonly redirectUri: string;
-  readonly codeVerifier?: string;
-  readonly clientId: string;
-  readonly clientSecret?: string;
-  readonly expiresAt: number;
-  cookieValue: string | null;
-  cancelled: boolean;
-}
-
-interface StagedWrite {
-  readonly key: string;
-  readonly secret: string;
-  readonly metadata?: CredentialMetadata;
-}
 
 function equalSecrets(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
@@ -61,67 +46,29 @@ function equalSecrets(a: string, b: string): boolean {
   return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
 }
 
-export async function snapshotCredentials(
-  store: CredentialStore,
-  keys: Iterable<string>,
-): Promise<Map<string, CredentialRecord | null>> {
-  const snap = new Map<string, CredentialRecord | null>();
-  for (const key of keys) {
-    if (!snap.has(key)) snap.set(key, await store.get(key));
-  }
-  return snap;
-}
-
-export async function restoreCredentials(
-  store: CredentialStore,
-  previous: ReadonlyMap<string, CredentialRecord | null>,
-  keys: Iterable<string>,
-): Promise<void> {
-  for (const key of new Set(keys)) {
-    const prev = previous.get(key) ?? null;
-    const curr = await store.get(key).catch(() => null);
-    const same =
-      prev === null
-        ? curr === null
-        : curr !== null &&
-          curr.secret === prev.secret &&
-          isDeepStrictEqual(curr.metadata, prev.metadata);
-    if (same) continue;
-    try {
-      if (prev) await store.set(key, prev.secret, prev.metadata);
-      else await store.delete(key);
-    } catch {
-      // Best-effort restore of remaining keys.
-    }
-  }
-}
-
-function createStagingCredentialStore(): {
-  readonly store: CredentialStore;
-  readonly writes: StagedWrite[];
-} {
+function createStagingStore(): { store: CredentialStore; writes: StagedWrite[] } {
   const writes: StagedWrite[] = [];
-  const store: CredentialStore = {
-    get: async () => null,
-    set: async (key, secret, metadata) => {
-      writes.push({ key, secret, metadata });
+  return {
+    writes,
+    store: {
+      get: async () => null,
+      set: async (key, secret, metadata) => {
+        writes.push({ key, secret, metadata });
+      },
+      delete: async () => false,
+      listKeys: async () => [],
+      withRefreshLock: (_id, fn) => fn(),
     },
-    delete: async () => false,
-    listKeys: async () => [],
-    withRefreshLock: (_accountId, fn) => fn(),
   };
-  return { store, writes };
 }
 
 export function createOAuthCoordinator(
   deps: SourceOperationsDeps & {
     readonly getDescriptor: (sourceId: string) => SourceDescriptor | undefined;
-    readonly withAccountLock: AccountLock;
+    readonly lifecycle: SignInLifecycle;
   },
 ) {
-  const pendingByOpenToken = new Map<string, PendingOAuthSignIn>();
-  const pendingByState = new Map<string, PendingOAuthSignIn>();
-  const inFlightByTarget = new Map<string, Set<PendingOAuthSignIn>>();
+  const { lifecycle } = deps;
 
   const engineUrl = (routePath: string): URL => {
     const base = new URL(deps.dashboardBaseUrl);
@@ -134,66 +81,41 @@ export function createOAuthCoordinator(
     return base;
   };
 
-  const dropPending = (entry: PendingOAuthSignIn): void => {
-    pendingByState.delete(entry.state);
-    pendingByOpenToken.delete(entry.openToken);
-  };
-
-  const prune = (now: number): void => {
-    for (const entry of pendingByState.values()) {
-      if (now >= entry.expiresAt || entry.cancelled) dropPending(entry);
-    }
-  };
-
-  const cancelTarget = (targetKey: string): void => {
-    for (const entry of pendingByState.values()) {
-      if (targetKeyOf(entry.sourceId, entry.accountId) === targetKey) {
-        entry.cancelled = true;
-        dropPending(entry);
-      }
-    }
-    for (const entry of inFlightByTarget.get(targetKey) ?? []) entry.cancelled = true;
-  };
-
-  const trackInFlight = (entry: PendingOAuthSignIn): (() => void) => {
-    const key = targetKeyOf(entry.sourceId, entry.accountId);
-    const bucket = inFlightByTarget.get(key) ?? new Set<PendingOAuthSignIn>();
-    inFlightByTarget.set(key, bucket);
-    bucket.add(entry);
-    return () => {
-      bucket.delete(entry);
-      if (bucket.size === 0) inFlightByTarget.delete(key);
-    };
+  const findOAuth = (
+    match: (payload: OAuthPayload) => boolean,
+  ): { record: SignInRecord; payload: OAuthPayload } | null => {
+    const record = lifecycle.findLive((r) => r.payload?.kind === 'oauth2' && match(r.payload));
+    return record?.payload?.kind === 'oauth2' ? { record, payload: record.payload } : null;
   };
 
   return {
     async begin(
+      record: SignInRecord,
       descriptor: SourceDescriptor,
       auth: OAuth2Spec,
-      existingAccount?: Account,
-    ): Promise<SignInStep> {
-      const clientId =
-        (await deps.credentialStore.get(appClientIdKey(descriptor.sourceId)))?.secret?.trim() ?? '';
-      const clientSecret = (await deps.credentialStore.get(appClientSecretKey(descriptor.sourceId)))
-        ?.secret;
+    ): Promise<SignInStep | null> {
+      const idRec = await deps.credentialStore.get(appKey(descriptor.sourceId, 'client_id'));
+      const secretRec = await deps.credentialStore.get(
+        appKey(descriptor.sourceId, 'client_secret'),
+      );
+      if (!(await lifecycle.ensureLive(record))) return null;
+      const clientId = idRec?.secret.trim() ?? '';
+      const clientSecret = secretRec?.secret;
       if (!clientId || (auth.clientAuth !== 'none' && !clientSecret)) {
+        await lifecycle.end(record);
         return { kind: 'owner_step', step: 'app_registration_at_terminal' };
       }
       if (!checkConnectorUrl(descriptor.http, auth.authUrl).ok) {
         throw new EngineApiError('bad_request', 'Source sign-in host is not declared.');
       }
 
-      const now = deps.nowMs();
-      prune(now);
       const redirectUri = engineUrl(deps.signInCallbackPath).toString();
       const begun = await beginOAuth2(auth, { redirectUri, clientId, limits: deps.limits });
-      const openToken = randomBytes(TOKEN_BYTES).toString('base64url');
-      cancelTarget(targetKeyOf(descriptor.sourceId, existingAccount?.id));
+      if (!(await lifecycle.ensureLive(record))) return null;
 
-      const entry: PendingOAuthSignIn = {
-        sourceId: descriptor.sourceId,
-        accountId: existingAccount?.id,
-        wasConnected: existingAccount ? existingAccount.status !== 'paused' : false,
+      const openToken = randomBytes(TOKEN_BYTES).toString('base64url');
+      record.payload = {
+        kind: 'oauth2',
         openToken,
         state: begun.state,
         authorizeUrl: begun.authorizeUrl,
@@ -201,117 +123,107 @@ export function createOAuthCoordinator(
         codeVerifier: begun.codeVerifier,
         clientId: begun.clientId || clientId,
         clientSecret: begun.clientSecret ?? clientSecret,
-        expiresAt: now + deps.limits.APPROVAL_EXPIRY_MS,
         cookieValue: null,
-        cancelled: false,
       };
-      pendingByOpenToken.set(openToken, entry);
-      pendingByState.set(entry.state, entry);
-
       const openUrl = engineUrl(deps.signInOpenPath);
       openUrl.searchParams.set('token', openToken);
       return { kind: 'open_address', address: openUrl.toString() };
     },
 
     async openSignIn(input: SignInOpenInput): Promise<SignInOpenOutcome> {
-      prune(deps.nowMs());
-      const entry = typeof input.token === 'string' ? pendingByOpenToken.get(input.token) : null;
-      if (!entry) return { kind: 'refused' };
-      pendingByOpenToken.delete(input.token);
-      const cookieValue = randomBytes(TOKEN_BYTES).toString('base64url');
-      entry.cookieValue = cookieValue;
+      const token = typeof input.token === 'string' ? input.token : '';
+      const hit = token ? findOAuth((p) => p.openToken === token) : null;
+      if (!hit) return { kind: 'refused' };
+      hit.payload.openToken = null;
+      hit.payload.cookieValue = randomBytes(TOKEN_BYTES).toString('base64url');
       return {
         kind: 'redirect',
-        location: entry.authorizeUrl,
-        cookie_value: cookieValue,
-        expires_at: entry.expiresAt,
+        location: hit.payload.authorizeUrl,
+        cookie_value: hit.payload.cookieValue,
+        expires_at: hit.record.endsAt,
       };
     },
 
     async completeCallback(input: SignInCallbackInput): Promise<SignInCallbackOutcome> {
-      prune(deps.nowMs());
-      const entry = typeof input.state === 'string' ? pendingByState.get(input.state) : null;
-      if (!entry) return 'refused';
+      const state = typeof input.state === 'string' ? input.state : '';
+      const hit = state ? findOAuth((p) => p.state === state) : null;
+      if (!hit) return 'refused';
+      const { record, payload } = hit;
       if (
         typeof input.cookie !== 'string' ||
         !input.cookie ||
-        !entry.cookieValue ||
-        !equalSecrets(input.cookie, entry.cookieValue)
+        !payload.cookieValue ||
+        !equalSecrets(input.cookie, payload.cookieValue)
       ) {
         return 'refused';
       }
 
-      dropPending(entry);
-      if (input.error !== undefined || !input.code) return 'refused';
-
-      const descriptor = deps.getDescriptor(entry.sourceId);
-      if (!descriptor || descriptor.auth.kind !== 'oauth2') return 'refused';
-      if (!checkConnectorUrl(descriptor.http, descriptor.auth.tokenUrl).ok) return 'refused';
-
-      const loadTarget = async (): Promise<Account | null | 'missing'> => {
-        if (!entry.accountId) return null;
-        const acct = await deps.store.getAccount(entry.accountId);
-        return acct && acct.source === entry.sourceId ? acct : 'missing';
+      payload.state = null;
+      payload.openToken = null;
+      const refuse = async (): Promise<'refused'> => {
+        await lifecycle.end(record);
+        return 'refused';
       };
-      if ((await loadTarget()) === 'missing') return 'refused';
 
-      const accountId = entry.accountId ?? `acct_${randomUUID()}`;
-      const staging = createStagingCredentialStore();
-      const untrack = trackInFlight(entry);
+      const descriptor = deps.getDescriptor(record.sourceId);
+      if (
+        input.error !== undefined ||
+        !input.code ||
+        !descriptor ||
+        descriptor.auth.kind !== 'oauth2' ||
+        !checkConnectorUrl(descriptor.http, descriptor.auth.tokenUrl).ok ||
+        !(await lifecycle.ensureLive(record))
+      ) {
+        return refuse();
+      }
+
+      const accountId = record.existingAccountId ?? `acct_${randomUUID()}`;
+      const staging = createStagingStore();
       try {
         await completeOAuth2(descriptor.auth, staging.store, accountId, {
           code: input.code,
-          redirectUri: entry.redirectUri,
-          codeVerifier: entry.codeVerifier,
-          clientId: entry.clientId,
-          clientSecret: entry.clientSecret,
+          redirectUri: payload.redirectUri,
+          codeVerifier: payload.codeVerifier,
+          clientId: payload.clientId,
+          clientSecret: payload.clientSecret,
           provenance: 'byo',
           limits: deps.limits,
           nowMs: deps.nowMs,
         });
       } catch {
-        return 'refused';
-      } finally {
-        untrack();
+        return refuse();
       }
-      if (staging.writes.length === 0) return 'refused';
+      if (staging.writes.length === 0) return refuse();
 
-      return deps.withAccountLock(accountId, async () => {
-        if (entry.cancelled || deps.nowMs() >= entry.expiresAt) return 'refused';
-        const current = await loadTarget();
-        if (current === 'missing') return 'refused';
-        if (entry.wasConnected && current?.status === 'paused') return 'refused';
-
-        return deps.credentialStore.withRefreshLock(accountId, async () => {
-          const keys = staging.writes.map((w) => w.key);
-          const previous = await snapshotCredentials(deps.credentialStore, keys);
-          try {
-            for (const write of staging.writes) {
-              await deps.credentialStore.set(write.key, write.secret, write.metadata);
-            }
-            if (current) {
-              await deps.store.updateAccountHealth(current.id, {
-                status: 'active',
-                consecutive_failures: 0,
-                last_error: null,
-                next_attempt_at: null,
-              });
-            } else {
-              await deps.store.upsertAccount({
-                id: accountId,
-                source: entry.sourceId,
-                part: descriptor.parts[0]?.partId ?? 'default',
-                external_account_id: accountId,
-                display_name: descriptor.displayName,
-                status: 'active',
-              });
-            }
-            return 'done';
-          } catch {
-            await restoreCredentials(deps.credentialStore, previous, keys);
-            return 'refused';
+      return lifecycle.withSourceLock(record.sourceId, async () => {
+        try {
+          if (!(await lifecycle.ensureLive(record))) return 'refused';
+          const current = record.existingAccountId
+            ? await deps.store.getAccount(record.existingAccountId)
+            : null;
+          if (record.existingAccountId && (!current || current.source !== record.sourceId)) {
+            return refuse();
           }
-        });
+          const committed = await deps.credentialStore.withRefreshLock(accountId, async () => {
+            const previous = await snapshotCredentials(
+              deps.credentialStore,
+              staging.writes.map((w) => w.key),
+            );
+            return lifecycle.commit(record, async () => {
+              await applyCredentialWrites(record, deps.credentialStore, previous, staging.writes);
+              await activateAccount(record, deps.store, current, {
+                id: accountId,
+                source: record.sourceId,
+                part: descriptor.parts[0]?.partId ?? 'default',
+                externalId: accountId,
+                displayName: current?.display_name ?? descriptor.displayName,
+              });
+            });
+          });
+          return committed ? 'done' : 'refused';
+        } catch {
+          return refuse();
+        }
       });
     },
 
@@ -334,28 +246,27 @@ export function createOAuthCoordinator(
       if (descriptor.auth.clientAuth !== 'none' && !clientSecret) {
         throw new EngineApiError('bad_request', 'Client secret is required for this source.');
       }
-      await deps.credentialStore.set(appClientIdKey(source), clientId, { client_id: clientId });
+      await deps.credentialStore.set(appKey(source, 'client_id'), clientId, {
+        client_id: clientId,
+      });
+      const secretKey = appKey(source, 'client_secret');
       if (clientSecret) {
-        await deps.credentialStore.set(appClientSecretKey(source), clientSecret, {
-          client_id: clientId,
-        });
+        await deps.credentialStore.set(secretKey, clientSecret, { client_id: clientId });
       } else {
-        await deps.credentialStore.delete(appClientSecretKey(source));
+        await deps.credentialStore.delete(secretKey);
       }
     },
 
-    async revoke(descriptor: SourceDescriptor, auth: OAuth2Spec, accountId: string): Promise<void> {
+    revoke(
+      descriptor: SourceDescriptor,
+      auth: OAuth2Spec,
+      accountId: string,
+    ): Promise<OAuth2RevocationResult> {
       const effectiveAuth: OAuth2Spec =
         auth.revocationUrl && !checkConnectorUrl(descriptor.http, auth.revocationUrl).ok
           ? { ...auth, revocationUrl: undefined }
           : auth;
-      await revokeOAuth2(effectiveAuth, deps.credentialStore, accountId, deps.limits).catch(
-        () => undefined,
-      );
-    },
-
-    cancelForAccount(accountId: string): void {
-      cancelTarget(targetKeyOf('', accountId));
+      return revokeOAuth2(effectiveAuth, deps.credentialStore, accountId, deps.limits);
     },
   };
 }
