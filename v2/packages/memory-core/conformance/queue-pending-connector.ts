@@ -148,16 +148,17 @@ export function registerQueuePendingConnectorConformance(helpers: Helpers): void
 
   test('A57: pending HTTP sends no sign-in header to a declared signed origin', async () => {
     await withPendingFixture(async (queue, _store, _dir, credentials) => {
-      await credentials.set(`${pendingId}.oauth.access_token`, 'synthetic-pending-token', {
+      const token = 'synthetic-pending-token';
+      await credentials.set(`${pendingId}.oauth.access_token`, token, {
         account_id: pendingId,
       });
       const url = `${signedOrigin}/fixture`;
-      const calls: { url: string; authorization: string | null }[] = [];
+      const calls: { url: string; headers: Headers; body: string }[] = [];
       const originalFetch = globalThis.fetch;
       globalThis.fetch = Object.assign(
         async (input: string | URL | Request, init?: RequestInit) => {
           const request = new Request(input, init);
-          calls.push({ url: request.url, authorization: request.headers.get('authorization') });
+          calls.push({ url: request.url, headers: request.headers, body: await request.text() });
           return new Response('fixture response');
         },
         { preconnect: () => {} },
@@ -166,7 +167,16 @@ export function registerQueuePendingConnectorConformance(helpers: Helpers): void
         await queue.withPendingConnector(source, part, pendingId, async (_connector, ctx) => {
           expect((await ctx.http({ method: 'GET', url })).outcome).toBe('ok');
         });
-        expect(calls).toEqual([{ url, authorization: null }]);
+        expect(calls.map((call) => call.url)).toEqual([url]);
+        for (const call of calls) {
+          expect(call.url).not.toContain(token);
+          expect(call.headers.get('authorization')).toBeNull();
+          for (const [name, value] of call.headers) {
+            expect(name).not.toContain(token);
+            expect(value).not.toContain(token);
+          }
+          expect(call.body).not.toContain(token);
+        }
       } finally {
         globalThis.fetch = originalFetch;
       }
