@@ -32,6 +32,7 @@ import { originalKindFromRaw, parseJsonObject } from './helpers.ts';
 import {
   applyItemChunks,
   computeBodyHash,
+  endedReceipt,
   resolveWriteTier,
   type DbItemRow,
 } from './write-helpers.ts';
@@ -86,20 +87,10 @@ export function writeEditExisting(
       status: ex.status === 'superseded' ? 'superseded' : 'live',
       now,
     });
-    return {
-      item_id: ex.id,
-      tier: LEVEL_SECRET,
-      tier_source: resolved.tierSource,
-      saved_at: ex.saved_at,
-      body_hash: null,
-      screened_hash: null,
-      secret_detected: resolved.secretDetected,
-      created: false,
-      body_changed: false,
-      chunks_replaced: false,
-      purged_derived: true,
-      original: null,
-    };
+    return endedReceipt(ex.id, LEVEL_SECRET, resolved.tierSource, ex.saved_at, {
+      secretDetected: resolved.secretDetected,
+      purgedDerived: true,
+    });
   }
 
   const nextOriginalJson =

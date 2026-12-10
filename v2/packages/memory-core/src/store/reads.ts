@@ -98,6 +98,20 @@ function slicePage<T>(
   return { items, last: hasMore ? items[items.length - 1] : undefined };
 }
 
+function countCapped(
+  db: SqliteDatabase,
+  limits: Limits,
+  subquerySql: string,
+  stmtName: string,
+  params: readonly SqlParam[],
+): number {
+  return Number(
+    db
+      .prepare(`SELECT COUNT(*) AS cnt FROM (${subquerySql} LIMIT ?)`, stmtName)
+      .get<{ cnt: number }>(...params, limits.TOTAL_MATCHING_CAP + 1)?.cnt ?? 0,
+  );
+}
+
 function hydrate(
   db: SqliteDatabase,
   rows: readonly Record<string, unknown>[],
@@ -174,13 +188,12 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       const built = buildItemFilterSql(query.filter, 'i');
       const base = ["i.status = 'live'", 'i.tier != ?', ...built.clauses];
       const baseP: SqlParam[] = [LEVEL_SECRET, ...built.params];
-      const cnt = Number(
-        db
-          .prepare(
-            `SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM items i WHERE ${base.join(' AND ')} LIMIT ?)`,
-            'read_list_cnt',
-          )
-          .get<{ cnt: number }>(...baseP, limits.TOTAL_MATCHING_CAP + 1)?.cnt ?? 0,
+      const cnt = countCapped(
+        db,
+        limits,
+        `SELECT 1 FROM items i WHERE ${base.join(' AND ')}`,
+        'read_list_cnt',
+        baseP,
       );
       const sortExpr =
         sort === 'newest_saved' ? 'i.saved_at' : 'COALESCE(i.authored_at, i.saved_at)';
@@ -249,13 +262,13 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
         }
       }
       const baseWhere = baseC.length > 0 ? `WHERE ${baseC.join(' AND ')}` : '';
-      const cntRow = db
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM conversations c JOIN accounts a ON a.id = c.account_id ${baseWhere} LIMIT ?)`,
-          'read_list_convs_cnt',
-        )
-        .get<{ cnt: number }>(...baseP, limits.TOTAL_MATCHING_CAP + 1);
-      const cnt = Number(cntRow?.cnt ?? 0);
+      const cnt = countCapped(
+        db,
+        limits,
+        `SELECT 1 FROM conversations c JOIN accounts a ON a.id = c.account_id ${baseWhere}`,
+        'read_list_convs_cnt',
+        baseP,
+      );
 
       const pageC = [...baseC];
       const pageP: SqlParam[] = [...baseP];
@@ -334,18 +347,12 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
           'FROM folders fld JOIN accounts a ON a.id = fld.account_id ' +
           'JOIN item_folders ifd ON ifd.folder_id = fld.id JOIN items i ON i.id = ifd.item_id';
         const baseW = ["i.status = 'live'", 'i.tier != ?', ...ib.clauses, ...baseC].join(' AND ');
-        cnt = Number(
-          db
-            .prepare(
-              `SELECT COUNT(*) AS cnt FROM (SELECT 1 ${joinSql} WHERE ${baseW} GROUP BY fld.id LIMIT ?)`,
-              'read_list_folders_filtered_cnt',
-            )
-            .get<{ cnt: number }>(
-              LEVEL_SECRET,
-              ...ib.params,
-              ...baseP,
-              limits.TOTAL_MATCHING_CAP + 1,
-            )?.cnt ?? 0,
+        cnt = countCapped(
+          db,
+          limits,
+          `SELECT 1 ${joinSql} WHERE ${baseW} GROUP BY fld.id`,
+          'read_list_folders_filtered_cnt',
+          [LEVEL_SECRET, ...ib.params, ...baseP],
         );
         const pageW = ["i.status = 'live'", 'i.tier != ?', ...ib.clauses, ...pageC].join(' AND ');
         rows = db
@@ -357,13 +364,12 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
           .all<FolderCardRow>(bounded + 1, LEVEL_SECRET, ...ib.params, ...pageP, bounded + 1);
       } else {
         const baseWhere = baseC.length > 0 ? `WHERE ${baseC.join(' AND ')}` : '';
-        cnt = Number(
-          db
-            .prepare(
-              `SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM folders fld JOIN accounts a ON a.id = fld.account_id ${baseWhere} LIMIT ?)`,
-              'read_list_folders_cnt',
-            )
-            .get<{ cnt: number }>(...baseP, limits.TOTAL_MATCHING_CAP + 1)?.cnt ?? 0,
+        cnt = countCapped(
+          db,
+          limits,
+          `SELECT 1 FROM folders fld JOIN accounts a ON a.id = fld.account_id ${baseWhere}`,
+          'read_list_folders_cnt',
+          baseP,
         );
         const pageWhere = pageC.length > 0 ? `WHERE ${pageC.join(' AND ')}` : '';
         rows = db

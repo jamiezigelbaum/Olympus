@@ -188,6 +188,29 @@ function edgeSideCte(side: 'src' | 'dst', ph: string): string {
     AND src.tier != ? AND dst.tier != ?`;
 }
 
+function projectChunkHit(
+  scope: ReadScope,
+  tierRaw: unknown,
+  protectedMembersRaw: unknown,
+  r: {
+    readonly start_char: unknown;
+    readonly end_char: unknown;
+    readonly heading: unknown;
+    readonly snippet: unknown;
+  },
+) {
+  const tier = Number(tierRaw) as Level;
+  const withheld = isContentWithheld(scope, tier, parseProtectedMembers(protectedMembersRaw));
+  return {
+    start_char: Number(r.start_char),
+    end_char: Number(r.end_char),
+    heading: withheld || r.heading === null ? null : String(r.heading),
+    tier,
+    content_withheld: withheld,
+    snippet: withheld || r.snippet === null ? null : String(r.snippet),
+  };
+}
+
 function toCandidateKind(entityKind: string): DisambiguationCandidate['kind'] {
   if (entityKind === 'conversation' || entityKind === 'folder' || entityKind === 'item') {
     return entityKind;
@@ -263,25 +286,17 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
 
       const hasMore = rows.length > limit;
       const slice = hasMore ? rows.slice(0, limit) : rows;
-      const hits: StoreFtsHit[] = slice.map((r) => {
-        const tier = Number(r.tier) as Level;
-        const withheld = isContentWithheld(
-          scope,
-          tier,
-          parseProtectedMembers(r.protected_members_json),
-        );
-        return {
-          item_id: String(r.item_id),
-          chunk_id: String(r.chunk_id),
-          rank: -Number(r.bm25_score),
-          start_char: Number(r.start_char),
-          end_char: Number(r.end_char),
-          heading: withheld || r.heading === null ? null : String(r.heading),
-          tier,
-          content_withheld: withheld,
-          snippet: withheld || r.snippet === null ? null : String(r.snippet),
-        };
-      });
+      const hits: StoreFtsHit[] = slice.map((r) => ({
+        item_id: String(r.item_id),
+        chunk_id: String(r.chunk_id),
+        rank: -Number(r.bm25_score),
+        ...projectChunkHit(scope, r.tier, r.protected_members_json, {
+          start_char: r.start_char,
+          end_char: r.end_char,
+          heading: r.heading,
+          snippet: r.snippet,
+        }),
+      }));
       const last = hasMore ? slice[slice.length - 1] : undefined;
       if (!last) return { hits };
       const nextCursor =
@@ -336,24 +351,13 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
 
       const hits: StoreVectorHit[] = [];
       for (const hit of ranked) {
-        const meta = levelByChunk.get(hit.chunk_id);
-        if (!meta || meta.is_live !== 1 || Number(meta.effective_tier) === LEVEL_SECRET) continue;
-        const tier = Number(meta.effective_tier) as Level;
-        const withheld = isContentWithheld(
-          scope,
-          tier,
-          parseProtectedMembers(meta.protected_members_json),
-        );
+        const row = levelByChunk.get(hit.chunk_id);
+        if (!row || row.is_live !== 1 || Number(row.effective_tier) === LEVEL_SECRET) continue;
         hits.push({
           item_id: hit.item_id,
           chunk_id: hit.chunk_id,
           score: hit.score,
-          start_char: Number(meta.start_char),
-          end_char: Number(meta.end_char),
-          heading: withheld || meta.heading === null ? null : String(meta.heading),
-          tier,
-          content_withheld: withheld,
-          snippet: withheld || meta.snippet === null ? null : String(meta.snippet),
+          ...projectChunkHit(scope, row.effective_tier, row.protected_members_json, row),
         });
       }
       return { hits };

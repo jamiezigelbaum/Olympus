@@ -34,6 +34,7 @@ import type { SingleItemRuleInput } from './rule-resolver.ts';
 import {
   applyItemChunks,
   computeBodyHash,
+  endedReceipt,
   propagateParentChanges,
   resolveChildFields,
   resolveNextOriginalJson,
@@ -90,29 +91,6 @@ const INSERT_SKELETON_SQL =
   'message_kind, sender_identity_id, authored_at, saved_at, saved_at_estimated, updated_at, ' +
   'superseded_by, extract_status' +
   ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'skipped')";
-
-function endedReceipt(
-  itemId: string,
-  tier: Level,
-  tierSource: TierSource,
-  savedAt: number,
-  flags: { secretDetected?: boolean; created?: boolean; purgedDerived?: boolean } = {},
-): UpsertItemResult {
-  return {
-    item_id: itemId,
-    tier,
-    tier_source: tierSource,
-    saved_at: savedAt,
-    body_hash: null,
-    screened_hash: null,
-    secret_detected: flags.secretDetected ?? false,
-    created: flags.created ?? false,
-    body_changed: false,
-    chunks_replaced: false,
-    purged_derived: flags.purgedDerived ?? false,
-    original: null,
-  };
-}
 
 interface ItemRelationsInput {
   readonly db: SqliteDatabase;

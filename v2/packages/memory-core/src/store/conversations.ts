@@ -6,7 +6,7 @@ import type { UpsertConversationInput } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
 import type { Conversation } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
-import { mergeTargetRules, recomputeConversationSubtree } from './rules.ts';
+import { itemDescendantsCte, mergeTargetRules, recomputeTarget } from './rules.ts';
 
 export interface ResolvedConversation {
   readonly conversation: Conversation;
@@ -44,22 +44,11 @@ export function resolveConversationByExternalId(
   return { conversation, viaAlias: Number(_via_alias) === 1 };
 }
 
-function mergeConversationRules(
-  db: SqliteDatabase,
-  stayId: string,
-  goId: string,
-  now: number,
-): void {
-  mergeTargetRules(db, 'conversation', stayId, goId, now);
-}
-
-const MOVED_ITEMS_CTE =
-  'WITH RECURSIVE moved(id) AS (' +
-  'SELECT id FROM items WHERE conversation_id = ? ' +
-  'UNION ' +
-  'SELECT i.id FROM items i ' +
-  'JOIN moved m ON i.parent_item_id = m.id ' +
-  'JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_conv = 1)';
+const MOVED_ITEMS_CTE = itemDescendantsCte(
+  'moved',
+  'SELECT id FROM items WHERE conversation_id = ?',
+  { follow: 'follows_conv' },
+);
 
 /**
  * Sole function that moves a conversation's items (and following descendants) to another
@@ -105,7 +94,7 @@ function joinConversationInto(
     'conv_join_reparent',
   ).run(stay.id, go.id, stay.id);
 
-  mergeConversationRules(db, stay.id, go.id, now);
+  mergeTargetRules(db, 'conversation', stay.id, go.id, now);
   moveItemsToConversation(db, stay.id, go.id, now);
 
   let nextLastItemAt = stay.last_item_at;
@@ -235,7 +224,7 @@ export function applyUpsertConversation(
     const parentChanged =
       primary !== null && !primary.viaAlias && prevParentId !== stay.parent_conversation_id;
     if (joined.length > 0 || parentChanged) {
-      recomputeConversationSubtree(db, limits, stay.id, now);
+      recomputeTarget(db, limits, 'conversation', stay.id, now);
     }
 
     if (aliases.length > 0) {

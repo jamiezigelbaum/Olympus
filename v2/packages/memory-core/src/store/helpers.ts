@@ -113,7 +113,7 @@ export function validateChunkOffsets(
   }
 }
 
-export function parseStringArrayJson(raw: unknown): string[] {
+function parseStringArrayJson(raw: unknown): string[] {
   if (typeof raw !== 'string' || raw.length === 0 || raw === '[]') return [];
   try {
     const parsed = JSON.parse(raw) as unknown;

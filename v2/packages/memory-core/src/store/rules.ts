@@ -29,12 +29,24 @@ export interface RuleChangeSpec {
 
 const FOLDER_KINDS = "('folder','label','tag','notebook')";
 
-/** Cycle-safe recursive subtree query answering "which items descend from this item". */
-export const ITEM_SUBTREE_CTE =
-  'WITH RECURSIVE item_sub(id) AS (' +
-  'SELECT id FROM items WHERE id = ? ' +
-  'UNION ' +
-  'SELECT i.id FROM items i JOIN item_sub s ON i.parent_item_id = s.id)';
+/** Builds a cycle-safe recursive item-descendant CTE (optionally filtered by `child_inheritance`). */
+export function itemDescendantsCte(
+  name: string,
+  seedSql: string,
+  opts: { readonly follow?: 'follows_conv' | 'follows_folders'; readonly withRoot?: boolean } = {},
+): string {
+  const cols = opts.withRoot ? '(id, root_id)' : '(id)';
+  const sel = opts.withRoot ? 'i.id, s.root_id' : 'i.id';
+  const followJoin = opts.follow
+    ? ` JOIN child_inheritance ci ON ci.item_id = i.id AND ci.${opts.follow} = 1`
+    : '';
+  return (
+    `WITH RECURSIVE ${name}${cols} AS (${seedSql} ` +
+    `UNION SELECT ${sel} FROM items i JOIN ${name} s ON i.parent_item_id = s.id${followJoin})`
+  );
+}
+
+export const ITEM_SUBTREE_CTE = itemDescendantsCte('item_sub', 'SELECT id FROM items WHERE id = ?');
 
 function activeSubtreeSql(table: 'folders' | 'conversations'): string {
   const pCol = table === 'folders' ? 'parent_folder_id' : 'parent_conversation_id';
@@ -161,15 +173,6 @@ const FOLDER_SUBTREE_CTE =
   'UNION ' +
   'SELECT f.id FROM folders f JOIN folder_sub s ON f.parent_folder_id = s.id)';
 
-export function recomputeConversationSubtree(
-  db: SqliteDatabase,
-  limits: Limits,
-  conversationId: string,
-  now: number,
-): number {
-  return recomputeTarget(db, limits, 'conversation', conversationId, now);
-}
-
 export function recomputeFolderSubtree(
   db: SqliteDatabase,
   limits: Limits,
@@ -185,33 +188,58 @@ export function recomputeFolderSubtree(
   );
 }
 
-export function upsertRuleRow(
+function writeRuleRow(
   db: SqliteDatabase,
-  input: UpsertOwnerRuleInput,
+  input: Omit<OwnerRule, 'updated_at'>,
   now: number,
   stmtName: string,
+  replaceId: boolean,
 ): OwnerRule {
   return db
     .prepare(
       `INSERT INTO owner_rules(id, target_kind, target_id, rule_kind, tier, value_json,
          source_origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(target_kind, target_id, rule_kind) DO UPDATE SET
-         tier = excluded.tier, value_json = excluded.value_json,
+         ${replaceId ? 'id = excluded.id, ' : ''}tier = excluded.tier, value_json = excluded.value_json,
          source_origin = excluded.source_origin, updated_at = excluded.updated_at
        RETURNING *`,
       stmtName,
     )
     .get<OwnerRule>(
-      input.id ?? randomUUID(),
+      input.id,
       input.target_kind,
       input.target_id,
       input.rule_kind,
-      input.tier ?? null,
-      input.value_json ?? '{}',
+      input.tier,
+      input.value_json,
       input.source_origin,
-      now,
+      input.created_at,
       now,
     )!;
+}
+
+export function upsertRuleRow(
+  db: SqliteDatabase,
+  input: UpsertOwnerRuleInput,
+  now: number,
+  stmtName: string,
+): OwnerRule {
+  return writeRuleRow(
+    db,
+    {
+      id: input.id ?? randomUUID(),
+      target_kind: input.target_kind,
+      target_id: input.target_id,
+      rule_kind: input.rule_kind,
+      tier: input.tier ?? null,
+      value_json: input.value_json ?? '{}',
+      source_origin: input.source_origin,
+      created_at: now,
+    },
+    now,
+    stmtName,
+    false,
+  );
 }
 
 export function restoreRuleRow(
@@ -220,27 +248,7 @@ export function restoreRuleRow(
   now: number,
   stmtName: string,
 ): OwnerRule {
-  return db
-    .prepare(
-      `INSERT INTO owner_rules(id, target_kind, target_id, rule_kind, tier, value_json,
-         source_origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(target_kind, target_id, rule_kind) DO UPDATE SET
-         id = excluded.id, tier = excluded.tier, value_json = excluded.value_json,
-         source_origin = excluded.source_origin, updated_at = excluded.updated_at
-       RETURNING *`,
-      stmtName,
-    )
-    .get<OwnerRule>(
-      rule.id,
-      rule.target_kind,
-      rule.target_id,
-      rule.rule_kind,
-      rule.tier,
-      rule.value_json,
-      rule.source_origin,
-      rule.created_at,
-      now,
-    )!;
+  return writeRuleRow(db, rule, now, stmtName, true);
 }
 
 export function execUpsertRule(
@@ -475,21 +483,17 @@ export function applyUndoOwnerRuleChange(
   })();
 }
 
-const FM_FOLLOWING_DESC_CTE =
-  'WITH RECURSIVE fm_sub(id, root_id) AS (' +
-  'SELECT i.id, t.item_id FROM items i ' +
-  'JOIN _fm_touched t ON i.parent_item_id = t.item_id ' +
-  'JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_folders = 1 ' +
-  'UNION ' +
-  'SELECT i.id, s.root_id FROM items i ' +
-  'JOIN fm_sub s ON i.parent_item_id = s.id ' +
-  'JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_folders = 1)';
+const FM_FOLLOWING_DESC_CTE = itemDescendantsCte(
+  'fm_sub',
+  'SELECT i.id, t.item_id FROM items i JOIN _fm_touched t ON i.parent_item_id = t.item_id ' +
+    'JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_folders = 1',
+  { follow: 'follows_folders', withRoot: true },
+);
 
-const FM_ALL_DESC_CTE =
-  'WITH RECURSIVE fm_desc(id) AS (' +
-  'SELECT i.id FROM items i JOIN _fm_touched t ON i.parent_item_id = t.item_id ' +
-  'UNION ' +
-  'SELECT i.id FROM items i JOIN fm_desc d ON i.parent_item_id = d.id)';
+const FM_ALL_DESC_CTE = itemDescendantsCte(
+  'fm_desc',
+  'SELECT i.id FROM items i JOIN _fm_touched t ON i.parent_item_id = t.item_id',
+);
 
 /** Folder membership door (L0 Amendment 38): stamp per pair, set-remove on `last`, recompute levels. */
 export function applyFolderMembersTx(

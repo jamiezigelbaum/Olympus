@@ -9,6 +9,7 @@ import type {
   RecordExtractResultInput,
   UpsertChunkInput,
   UpsertItemInput,
+  UpsertItemResult,
 } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
 import {
@@ -34,7 +35,30 @@ import {
   type ResolvedItemRow,
   type SingleItemRuleInput,
 } from './rule-resolver.ts';
-import { execUpsertRule, recomputeByWhere } from './rules.ts';
+import { execUpsertRule, itemDescendantsCte, recomputeByWhere } from './rules.ts';
+
+export function endedReceipt(
+  itemId: string,
+  tier: Level,
+  tierSource: TierSource,
+  savedAt: number,
+  flags: { secretDetected?: boolean; created?: boolean; purgedDerived?: boolean } = {},
+): UpsertItemResult {
+  return {
+    item_id: itemId,
+    tier,
+    tier_source: tierSource,
+    saved_at: savedAt,
+    body_hash: null,
+    screened_hash: null,
+    secret_detected: flags.secretDetected ?? false,
+    created: flags.created ?? false,
+    body_changed: false,
+    chunks_replaced: false,
+    purged_derived: flags.purgedDerived ?? false,
+    original: null,
+  };
+}
 
 export function computeBodyHash(
   inputHash: string | null | undefined,
@@ -206,31 +230,22 @@ export function resolveChildFields(
   };
 }
 
-const FOLLOWING_CONV_CTE =
-  'WITH RECURSIVE conv_sub(id) AS (' +
-  'SELECT i.id FROM items i ' +
-  'JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_conv = 1 ' +
-  'WHERE i.parent_item_id = ? ' +
-  'UNION ' +
-  'SELECT i.id FROM items i ' +
-  'JOIN conv_sub s ON i.parent_item_id = s.id ' +
-  'JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_conv = 1)';
+const FOLLOWING_CONV_CTE = itemDescendantsCte(
+  'conv_sub',
+  'SELECT i.id FROM items i JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_conv = 1 WHERE i.parent_item_id = ?',
+  { follow: 'follows_conv' },
+);
 
-const FOLLOWING_FOLDERS_CTE =
-  'WITH RECURSIVE fld_sub(id) AS (' +
-  'SELECT i.id FROM items i ' +
-  'JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_folders = 1 ' +
-  'WHERE i.parent_item_id = ? ' +
-  'UNION ' +
-  'SELECT i.id FROM items i ' +
-  'JOIN fld_sub s ON i.parent_item_id = s.id ' +
-  'JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_folders = 1)';
+const FOLLOWING_FOLDERS_CTE = itemDescendantsCte(
+  'fld_sub',
+  'SELECT i.id FROM items i JOIN child_inheritance ci ON ci.item_id = i.id AND ci.follows_folders = 1 WHERE i.parent_item_id = ?',
+  { follow: 'follows_folders' },
+);
 
-const STRICT_DESCENDANTS_CTE =
-  'WITH RECURSIVE item_desc(id) AS (' +
-  'SELECT id FROM items WHERE parent_item_id = ? ' +
-  'UNION ' +
-  'SELECT i.id FROM items i JOIN item_desc s ON i.parent_item_id = s.id)';
+const STRICT_DESCENDANTS_CTE = itemDescendantsCte(
+  'item_desc',
+  'SELECT id FROM items WHERE parent_item_id = ?',
+);
 
 export function propagateParentChanges(
   db: SqliteDatabase,
