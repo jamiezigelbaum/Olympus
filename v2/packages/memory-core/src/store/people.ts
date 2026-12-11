@@ -6,6 +6,7 @@ import type { Limits } from '../limits.ts';
 import {
   IDENTITY_NAME_SOURCE_ORDER,
   LINK_REASON_CODES,
+  STRONG_IDENTITY_KINDS,
   isStrongIdentityKind,
   type Identity,
   type IdentityNameSource,
@@ -31,20 +32,21 @@ function refreshPersonDisplayName(db: SqliteDatabase, personId: string, now: num
   db.prepare(REFRESH_PERSON_NAME_SQL, 'person_refresh_name').run(now, personId);
 }
 
+const STRONG_KINDS_SQL = STRONG_IDENTITY_KINDS.map((k) => `'${k.replace(/'/g, "''")}'`).join(', ');
+const FIND_STRONG_IDENTITY_SQL = `SELECT * FROM identities WHERE kind IN (${STRONG_KINDS_SQL}) AND kind = ? AND value_norm = ?`;
+const FIND_WEAK_IDENTITY_SQL = `SELECT * FROM identities WHERE kind NOT IN (${STRONG_KINDS_SQL}) AND source = ? AND kind = ? AND value_norm = ?`;
+
 export function findIdentityRowByKey(
   db: SqliteDatabase,
   key: IdentityKey,
 ): Record<string, unknown> | undefined {
   if (isStrongIdentityKind(key.kind)) {
     return db
-      .prepare('SELECT * FROM identities WHERE kind = ? AND value_norm = ?', 'id_find_strong')
+      .prepare(FIND_STRONG_IDENTITY_SQL, 'id_find_strong')
       .get<Record<string, unknown>>(key.kind, key.value_norm);
   }
   return db
-    .prepare(
-      'SELECT * FROM identities WHERE source = ? AND kind = ? AND value_norm = ?',
-      'id_find_weak',
-    )
+    .prepare(FIND_WEAK_IDENTITY_SQL, 'id_find_weak')
     .get<Record<string, unknown>>(key.source, key.kind, key.value_norm);
 }
 
