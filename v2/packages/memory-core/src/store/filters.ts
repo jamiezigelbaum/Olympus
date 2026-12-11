@@ -75,6 +75,39 @@ export function folderMatchPredicate(folder: string, alias = 'fld'): SqlPredicat
   };
 }
 
+/**
+ * Matches items in the target folder OR any descendant folder — walking both
+ * explicit `parent_folder_id` trees and slash-delimited path hierarchies
+ * (e.g. `/2 Areas/Work` -> `/2 Areas/Work/Planning/...`) within the same account.
+ * Uses exact binary range bounds (`>= prefix/' AND < prefix'0'`) on the indexed
+ * `LOWER(COALESCE(NULLIF(path, ''), name))` expression to avoid LIKE wildcard bugs
+ * (such as `_inbox`) and sibling prefix collisions (`/Work` vs `/Work2`).
+ */
+function folderSubtreeItemPredicate(folder: string, itemAlias: string): SqlPredicate {
+  const rootPred = folderMatchPredicate(folder, 'fld');
+  const normExpr = (a: string): string => `LOWER(COALESCE(NULLIF(${a}.path, ''), ${a}.name))`;
+  return {
+    clause:
+      `${itemAlias}.id IN (` +
+      `WITH RECURSIVE root_f(id, account_id, pfx, pfx_hi) AS (` +
+      `SELECT fld.id, fld.account_id, ` +
+      `CASE WHEN COALESCE(NULLIF(fld.path, ''), fld.name) LIKE '/%' ` +
+      `THEN LOWER(rtrim(COALESCE(NULLIF(fld.path, ''), fld.name), '/')) || '/' ELSE NULL END, ` +
+      `CASE WHEN COALESCE(NULLIF(fld.path, ''), fld.name) LIKE '/%' ` +
+      `THEN LOWER(rtrim(COALESCE(NULLIF(fld.path, ''), fld.name), '/')) || '0' ELSE NULL END ` +
+      `FROM folders fld WHERE ${rootPred.clause}), ` +
+      `folder_sub(id) AS (` +
+      `SELECT id FROM root_f ` +
+      `UNION ` +
+      `SELECT c.id FROM folders c JOIN root_f r ON c.account_id = r.account_id ` +
+      `WHERE r.pfx IS NOT NULL AND ${normExpr('c')} >= r.pfx AND ${normExpr('c')} < r.pfx_hi ` +
+      `UNION ` +
+      `SELECT c.id FROM folders c JOIN folder_sub s ON c.parent_folder_id = s.id) ` +
+      `SELECT ifd.item_id FROM item_folders ifd WHERE ifd.folder_id IN (SELECT id FROM folder_sub))`,
+    params: rootPred.params,
+  };
+}
+
 export function conversationQueryPredicate(rawQuery: string, alias = 'cq'): SqlPredicate | null {
   const q = rawQuery.trim();
   if (!q) return null;
@@ -130,13 +163,15 @@ function buildContainerFilterSql(
   }
 
   if (filter.folder !== undefined) {
-    const pred = folderMatchPredicate(filter.folder, 'fld');
-    clauses.push(
-      target === 'item'
-        ? `EXISTS (SELECT 1 FROM item_folders ifd JOIN folders fld ON fld.id = ifd.folder_id WHERE ifd.item_id = ${alias}.id AND ${pred.clause})`
-        : `EXISTS (SELECT 1 FROM folders fld WHERE fld.account_id = ${alias}.id AND ${pred.clause})`,
-    );
-    params.push(...pred.params);
+    if (target === 'item') {
+      const pred = folderSubtreeItemPredicate(filter.folder, alias);
+      clauses.push(pred.clause);
+      params.push(...pred.params);
+    } else {
+      const pred = folderMatchPredicate(filter.folder, 'fld');
+      clauses.push(`EXISTS (SELECT 1 FROM folders fld WHERE fld.account_id = ${alias}.id AND ${pred.clause})`);
+      params.push(...pred.params);
+    }
   }
 
   if (filter.parent_item_id !== undefined) {

@@ -195,25 +195,36 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
         'read_list_cnt',
         baseP,
       );
-      const sortExpr =
-        sort === 'newest_saved' ? 'i.saved_at' : 'COALESCE(i.authored_at, i.saved_at)';
+      const authoredSort = sort !== 'newest_saved';
+      const sortExpr = authoredSort ? 'COALESCE(i.authored_at, i.saved_at)' : 'i.saved_at';
       const asc = sort === 'oldest_authored';
       const dir = asc ? 'ASC' : 'DESC';
       const op = asc ? '>' : '<';
+      const orderBy = authoredSort
+        ? `(i.authored_at IS NULL) ASC, ${sortExpr} ${dir}, i.id ${dir}`
+        : `${sortExpr} ${dir}, i.id ${dir}`;
       const s = scopedSelect(scope);
       const pageC = [...base];
       const pageP: SqlParam[] = [...s.head, ...baseP];
       if (query.cursor) {
-        const cur = decodeCursor<{ s?: string; k?: number; id?: string }>(query.cursor);
+        const cur = decodeCursor<{ s?: string; n?: number; k?: number; id?: string }>(query.cursor);
         if (cur.s !== sort || typeof cur.k !== 'number' || typeof cur.id !== 'string') {
           throw new Error('Invalid listItems cursor');
         }
-        pageC.push(`(${sortExpr} ${op} ? OR (${sortExpr} = ? AND i.id ${op} ?))`);
-        pageP.push(cur.k, cur.k, cur.id);
+        if (authoredSort) {
+          const curNull = cur.n === 1 ? 1 : 0;
+          pageC.push(
+            `((i.authored_at IS NULL) > ? OR ((i.authored_at IS NULL) = ? AND (${sortExpr} ${op} ? OR (${sortExpr} = ? AND i.id ${op} ?))))`,
+          );
+          pageP.push(curNull, curNull, cur.k, cur.k, cur.id);
+        } else {
+          pageC.push(`(${sortExpr} ${op} ? OR (${sortExpr} = ? AND i.id ${op} ?))`);
+          pageP.push(cur.k, cur.k, cur.id);
+        }
       }
       const rows = db
         .prepare(
-          `${s.sql} WHERE ${pageC.join(' AND ')} ORDER BY ${sortExpr} ${dir}, i.id ${dir} LIMIT ?`,
+          `${s.sql} WHERE ${pageC.join(' AND ')} ORDER BY ${orderBy} LIMIT ?`,
           `read_list_items${s.suffix}`,
         )
         .all<Record<string, unknown>>(limit + 1, ...pageP, limit + 1);
@@ -226,7 +237,8 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
         next_cursor: last
           ? encodeCursor({
               s: sort,
-              k: sort === 'newest_saved' ? last.saved_at : (last.authored_at ?? last.saved_at),
+              ...(authoredSort ? { n: last.authored_at === null ? 1 : 0 } : {}),
+              k: authoredSort ? (last.authored_at ?? last.saved_at) : last.saved_at,
               id: last.id,
             })
           : null,
