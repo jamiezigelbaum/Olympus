@@ -335,6 +335,8 @@ export interface StoreVectorQuery {
   readonly vector: Float32Array;
   readonly limit: number;
   readonly filter?: ItemFilter;
+  readonly signal?: AbortSignal;
+  readonly maxDurationMs?: number;
 }
 
 export interface StoreVectorHit {
@@ -351,6 +353,7 @@ export interface StoreVectorHit {
 
 export interface StoreVectorResult {
   readonly hits: readonly StoreVectorHit[];
+  readonly truncated?: boolean;
 }
 
 export interface ScopedEdge {

@@ -315,13 +315,18 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
           .prepare('SELECT index_version FROM embed_active_version WHERE id = 1', 'embed_ver_get')
           .get<{ index_version: string | null }>()?.index_version ?? null;
       if (activeVersion === null) return { hits: [] };
-      const ranked = await scanVectorsPaged(db, limits, {
+      const scan = await scanVectorsPaged(db, limits, {
         vector: query.vector,
         limit: query.limit,
         activeVersion,
         filter: query.filter,
+        signal: query.signal,
+        maxDurationMs: query.maxDurationMs,
       });
-      if (ranked.length === 0) return { hits: [] };
+      const ranked = scan.hits;
+      if (ranked.length === 0) {
+        return { hits: [], ...(scan.truncated ? { truncated: true } : {}) };
+      }
 
       const chunkIds = ranked.map((h) => h.chunk_id);
       const meta = Boolean(scope.metadataOnly);
@@ -360,7 +365,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
           ...projectChunkHit(scope, row.effective_tier, row.protected_members_json, row),
         });
       }
-      return { hits };
+      return { hits, ...(scan.truncated ? { truncated: true } : {}) };
     },
 
     async searchTitles(scope: ReadScope, query: StoreTitleQuery): Promise<StoreTitleResult> {

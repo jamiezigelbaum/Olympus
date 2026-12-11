@@ -8,7 +8,7 @@ export { encodeDropboxApiArg, TEXT_INLINE_MAX_BYTES } from './normalize.ts';
 const PART = 'files';
 const API_BASE = 'https://api.dropboxapi.com/2';
 const CONTENT_BASE = 'https://content.dropboxapi.com/2';
-const DEFAULT_PAGE_SIZE = 200;
+const DEFAULT_PAGE_SIZE = 2_000;
 const LIST_MAX_LIMIT = 2_000;
 
 export const DROPBOX_SOURCE_DESCRIPTOR: Core.SourceDescriptor =
@@ -131,13 +131,15 @@ export function createDropboxConnector(options: DropboxConnectorOptions = {}): C
     }
     const maxExtractBytes = ctx.limits.EXTRACT_MAX_FILE_BYTES;
     const maxBatch = Math.max(1, ctx.limits.PUSH_BATCH_MAX_ITEMS);
-    const listLimit = Math.max(1, Math.min(pageSize, maxBatch));
+    const listLimit = Math.max(1, Math.min(pageSize, LIST_MAX_LIMIT));
     let [total, skipped] = [0, 0];
     try {
-      let dropboxCursor = N.str((await ctx.getCursor()).dropbox_cursor);
-      const isBootstrap = !dropboxCursor;
+      const savedCursor = await ctx.getCursor();
+      let dropboxCursor = N.str(savedCursor.dropbox_cursor);
+      let bootstrapDone = savedCursor.bootstrap_done === true;
       let didReset = false;
       for (;;) {
+        const isBootstrap = !bootstrapDone;
         const body = dropboxCursor
           ? JSON.stringify({ cursor: dropboxCursor })
           : JSON.stringify({ path: '', recursive: true, include_deleted: true, limit: listLimit });
@@ -146,6 +148,7 @@ export function createDropboxConnector(options: DropboxConnectorOptions = {}): C
         if (dropboxCursor && isCursorReset(res) && !didReset) {
           didReset = true;
           dropboxCursor = undefined;
+          bootstrapDone = false;
           continue;
         }
         if (res.outcome !== 'ok') throw { [FAIL]: res } as FailBox;
@@ -193,18 +196,31 @@ export function createDropboxConnector(options: DropboxConnectorOptions = {}): C
         for (let i = 0; i + maxBatch < folderList.length; i += maxBatch) {
           await ctx.emit({ folders: folderList.slice(i, i + maxBatch), items: [], done: false });
         }
-        const rem =
+        const remFolders =
           folderList.length > maxBatch
             ? folderList.slice(folderList.length - (folderList.length % maxBatch || maxBatch))
             : folderList;
+        const nextBootstrapDone = bootstrapDone || !page.hasMore;
+        for (let i = 0; i + maxBatch < items.length; i += maxBatch) {
+          await ctx.emit({
+            ...(i === 0 && remFolders.length > 0 ? { folders: remFolders } : {}),
+            items: items.slice(i, i + maxBatch),
+            done: false,
+          });
+        }
+        const remItems =
+          items.length > maxBatch
+            ? items.slice(items.length - (items.length % maxBatch || maxBatch))
+            : items;
         await ctx.emit({
-          ...(rem.length > 0 ? { folders: rem } : {}),
-          items,
-          cursor: { dropbox_cursor: page.cursor },
+          ...(items.length <= maxBatch && remFolders.length > 0 ? { folders: remFolders } : {}),
+          items: remItems,
+          cursor: { dropbox_cursor: page.cursor, bootstrap_done: nextBootstrapDone },
           done: !page.hasMore,
         });
         total += items.length;
         dropboxCursor = page.cursor;
+        bootstrapDone = nextBootstrapDone;
         if (!page.hasMore) break;
       }
       return {

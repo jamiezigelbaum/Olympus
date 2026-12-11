@@ -113,6 +113,11 @@ interface FilteredVectorPageRow {
   readonly embedding: unknown;
 }
 
+export interface VectorScanOutcome {
+  readonly hits: readonly RankedVectorHit[];
+  readonly truncated: boolean;
+}
+
 export async function scanVectorsPaged(
   db: SqliteDatabase,
   limits: Limits,
@@ -121,13 +126,29 @@ export async function scanVectorsPaged(
     readonly limit: number;
     readonly activeVersion: string;
     readonly filter?: ItemFilter;
+    readonly signal?: AbortSignal;
+    readonly maxDurationMs?: number;
   },
-): Promise<readonly RankedVectorHit[]> {
-  if (params.limit <= 0) return [];
+): Promise<VectorScanOutcome> {
+  if (params.limit <= 0) return { hits: [], truncated: false };
   const pageLimit = Math.max(1, limits.STORE_PAGE_ROWS);
   const built = buildItemFilterSql(params.filter, 'i');
   const qNorm = l2Norm(params.vector);
   const heap: RankedVectorHit[] = [];
+  const deadline =
+    params.maxDurationMs !== undefined ? Date.now() + Math.max(0, params.maxDurationMs) : null;
+  let truncated = false;
+  const shouldStop = (): boolean => {
+    if (params.signal?.aborted) {
+      truncated = true;
+      return true;
+    }
+    if (deadline !== null && Date.now() >= deadline) {
+      truncated = true;
+      return true;
+    }
+    return false;
+  };
 
   const scoreAndPush = (chunkId: string, itemId: string, embedding: unknown): void => {
     const bytes = toUint8Array(embedding);
@@ -164,6 +185,7 @@ export async function scanVectorsPaged(
     let lastChunkIdx = -1;
     let lastChunkRowid = 0;
     for (;;) {
+      if (shouldStop()) break;
       const rows = filtStmt.all<FilteredVectorPageRow>(
         pageLimit,
         LEVEL_SECRET,
@@ -191,7 +213,7 @@ export async function scanVectorsPaged(
     heap.sort((a, b) =>
       b.score !== a.score ? b.score - a.score : a.chunk_id.localeCompare(b.chunk_id),
     );
-    return heap;
+    return { hits: heap, truncated };
   }
 
   const eligible = [
@@ -236,6 +258,7 @@ export async function scanVectorsPaged(
   let lastRowid = 0;
 
   for (;;) {
+    if (shouldStop()) break;
     const rows = stmt.all<VectorPageRow>(
       pageLimit,
       params.activeVersion,
@@ -258,5 +281,5 @@ export async function scanVectorsPaged(
   heap.sort((a, b) =>
     b.score !== a.score ? b.score - a.score : a.chunk_id.localeCompare(b.chunk_id),
   );
-  return heap;
+  return { hits: heap, truncated };
 }

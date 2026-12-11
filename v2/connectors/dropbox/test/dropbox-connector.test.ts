@@ -346,7 +346,10 @@ describe('Dropbox live connector', () => {
     expect(res1.items_emitted).toBe(1);
     expect(run1.emittedBatches).toHaveLength(1);
     expect(run1.emittedBatches[0]!.done).toBe(false);
-    expect(await run1.ctx.getCursor()).toEqual({ dropbox_cursor: 'cur-p1' });
+    expect(await run1.ctx.getCursor()).toEqual({
+      dropbox_cursor: 'cur-p1',
+      bootstrap_done: false,
+    });
     // Root-level file omits folder_external_ids.
     expect(run1.emittedBatches[0]!.items[0]!.folder_external_ids).toBeUndefined();
 
@@ -363,7 +366,10 @@ describe('Dropbox live connector', () => {
     expect(res2.items_emitted).toBe(1);
     expect(new URL(run2.httpCalls[0]!.url).pathname).toBe('/2/files/list_folder/continue');
     expect(run2.emittedBatches[0]!.done).toBe(true);
-    expect(await run2.ctx.getCursor()).toEqual({ dropbox_cursor: 'cur-p2' });
+    expect(await run2.ctx.getCursor()).toEqual({
+      dropbox_cursor: 'cur-p2',
+      bootstrap_done: true,
+    });
   });
 
   test('folder-only entries emit strictly as NormalizedFolder (never items) with ancestor synthesis', async () => {
@@ -687,7 +693,10 @@ describe('Dropbox live connector', () => {
         '/2/files/list_folder',
         '/2/files/download',
       ]);
-      expect(await handle.ctx.getCursor()).toEqual({ dropbox_cursor: 'cur-fresh' });
+      expect(await handle.ctx.getCursor()).toEqual({
+        dropbox_cursor: 'cur-fresh',
+        bootstrap_done: true,
+      });
     }
 
     // Non-reset 409 (e.g., path/not_found) propagates item_bad without retrying.
