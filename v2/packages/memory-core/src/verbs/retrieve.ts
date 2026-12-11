@@ -111,15 +111,13 @@ export async function retrieveCandidates(
       .filter((t) => t.length > 2)
       .slice(0, deps.limits.LIST_DEFAULT_LIMIT);
     if (terms.length > 1) {
-      const extra = await Promise.all(
-        terms.map(async (term) =>
-          Promise.all([
-            deps.store.searchFts(scope, { query: term, filter, limit: ftsLim }),
-            deps.store.searchTitles(scope, { query: term, filter, limit: ftsLim }),
-          ]),
-        ),
-      );
-      for (const [f, t] of extra) {
+      const yieldTick = () => new Promise<void>((r) => setTimeout(r, 0));
+      for (const term of terms) {
+        if (signal?.aborted) break;
+        await yieldTick();
+        const f = await deps.store.searchFts(scope, { query: term, filter, limit: ftsLim });
+        await yieldTick();
+        const t = await deps.store.searchTitles(scope, { query: term, filter, limit: ftsLim });
         ftsHits.push(...f.hits);
         titleHits.push(...t.hits);
       }
