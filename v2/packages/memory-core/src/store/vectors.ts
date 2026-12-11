@@ -101,7 +101,7 @@ function pushTopK(heap: RankedVectorHit[], limit: number, candidate: RankedVecto
 
 const yieldTurn = (): Promise<void> =>
   new Promise((resolve) => {
-    setImmediate(resolve);
+    setTimeout(resolve, 0);
   });
 
 interface FilteredVectorPageRow {
@@ -216,7 +216,7 @@ export async function scanVectorsPaged(
      bounds AS (
        SELECT MAX(_rowid) AS max_rowid, COUNT(*) AS page_count FROM page
      ),
-     checked AS (
+     checked AS MATERIALIZED (
        SELECT p._rowid, p.chunk_id, p.item_id, (${eligible}) AS ok
        FROM page p
        LEFT JOIN items i ON i.id = p.item_id
