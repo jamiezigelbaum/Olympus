@@ -12,6 +12,16 @@
       "olympus_manage"
     ]
   },
+  "configContracts": {
+    "secretInputs": {
+      "paths": [
+        {
+          "path": "bearerToken",
+          "expected": "string"
+        }
+      ]
+    }
+  },
   "skills": [
     "."
   ],
