@@ -30,9 +30,39 @@
         "description": "Loopback port of the local Olympus engine."
       },
       "bearerToken": {
-        "type": "string",
-        "description": "Registered bearer token for this OpenClaw surface."
+        "description": "Registered bearer token for this OpenClaw surface: either a literal string or a SecretRef resolved by OpenClaw.",
+        "anyOf": [
+          {
+            "type": "string",
+            "minLength": 1
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "source": {
+                "type": "string",
+                "enum": ["env", "file", "exec"]
+              },
+              "provider": {
+                "type": "string",
+                "minLength": 1
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": ["source", "provider", "id"]
+          }
+        ]
       }
+    }
+  },
+  "uiHints": {
+    "bearerToken": {
+      "label": "Olympus Engine Bearer Token",
+      "sensitive": true
     }
   }
 }
