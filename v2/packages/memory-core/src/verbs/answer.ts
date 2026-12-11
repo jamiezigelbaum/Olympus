@@ -47,6 +47,19 @@ type AnswerSelection =
       readonly conversationId?: string;
     };
 
+function hasScopedConstraint(filter: ItemFilter | undefined): boolean {
+  if (!filter) return false;
+  return (
+    filter.after !== undefined ||
+    filter.before !== undefined ||
+    filter.folder !== undefined ||
+    filter.person !== undefined ||
+    filter.author !== undefined ||
+    filter.from_me !== undefined ||
+    filter.parent_item_id !== undefined
+  );
+}
+
 const toCands = (items: readonly ScopedItem[]): RetrievedCandidate[] =>
   items.map((it) => ({
     item_id: it.id,
@@ -88,6 +101,19 @@ async function readSelection(
       await deps.store.getConversationWindow(scope, selection.conversationId, lim),
       covStats,
     );
+  }
+  // When a scoped filter (time window, folder, person, author, parent) already narrows
+  // the matching set to <= LIST_MAX_LIMIT items, read them directly instead of running
+  // a full-corpus FTS5/vector search over generic summary prompts ("summarize my inbox").
+  if (hasScopedConstraint(selection.filter)) {
+    const listed = await deps.store.listItems(scope, {
+      filter: selection.filter,
+      sort: 'newest_authored',
+      limit: deps.limits.LIST_MAX_LIMIT,
+    });
+    if (listed.next_cursor === null) {
+      return fromRows(listed.items, covStats);
+    }
   }
   const ret = await retrieveCandidates(scope, input.question, selection.filter, deps, signal, {
     fallbackTerms: true,
@@ -138,12 +164,27 @@ export async function executeAnswer(
   );
 
   const active = deps.models.getActiveModel('answer');
-  let remaining = active?.context_window
+  const initialBudget = active?.context_window
     ? Math.max(
         deps.limits.CHUNK_TARGET_CHARS,
         Math.max(1, active.context_window - deps.limits.ANSWER_CONTEXT_RESERVE_TOKENS) * 2,
       )
     : deps.limits.TOOL_RESULT_VERBATIM_MAX_CHARS;
+  let remaining = initialBudget;
+  const readableCount = ordered.reduce((n, c) => {
+    const item = itemsById.get(c.item_id);
+    if (!item || c.content_withheld || item.content_withheld || item.names_only) return n;
+    return (c.chunk_text ?? item.body_text) ? n + 1 : n;
+  }, 0);
+  const totalRawChars = ordered.reduce((n, c) => {
+    const item = itemsById.get(c.item_id);
+    if (!item || c.content_withheld || item.content_withheld || item.names_only) return n;
+    return n + (c.chunk_text ?? item.body_text ?? '').length;
+  }, 0);
+  const fairItemCap =
+    !input.deep_read && readableCount > 1 && totalRawChars > initialBudget
+      ? Math.max(deps.limits.CHUNK_TARGET_CHARS, Math.floor(initialBudget / readableCount))
+      : null;
 
   const evidence: AnswerEvidenceChunk[] = [];
   const sentSpansByItem = new Map<string, { readonly start: number; readonly end: number }[]>();
@@ -244,8 +285,9 @@ export async function executeAnswer(
       }
       if (deepTruncated) break;
     } else if (c.chunk_text ?? item.body_text) {
-      if (!pushChunk(item, c.chunk_text ? c.start_char : 0, (c.chunk_text ?? item.body_text)!))
-        break;
+      const raw = (c.chunk_text ?? item.body_text)!;
+      const capped = fairItemCap !== null && raw.length > fairItemCap ? raw.slice(0, fairItemCap) : raw;
+      if (!pushChunk(item, c.chunk_text ? c.start_char : 0, capped)) break;
     }
   }
 
