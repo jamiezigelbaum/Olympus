@@ -9,7 +9,11 @@ import { createLocalFilesHelperTable, localFilesConnector } from '@olympus/conne
 import { createTelegramHelperTable, telegramConnector } from '@olympus/connector-telegram';
 import { createWhatsAppHelperTable, whatsappConnector } from '@olympus/connector-whatsapp';
 import { xConnector } from '@olympus/connector-x';
-import { createExtractRunner } from '@olympus/extract';
+import {
+  createBuiltInDocumentReaders,
+  createExtractRunner,
+  createPdfExtractor,
+} from '@olympus/extract';
 import { createCredentialStore, holdDataFolder } from '@olympus/lifecycle';
 import {
   createConnectorRegistry,
@@ -257,11 +261,17 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
         installBinDir: options.installBinDir ?? join(options.dataDir, 'bin'),
         connectors,
         extractors: (extractDeps) => [
+          createPdfExtractor({
+            limits: extractDeps.limits,
+            scratchRoot: extractDeps.dataDir,
+            searchPath,
+          }),
           createExtractRunner({
             limits: extractDeps.limits,
             scratchRoot: extractDeps.dataDir,
             searchPath,
             models: extractDeps.models,
+            readers: createBuiltInDocumentReaders(),
           }),
         ],
       },

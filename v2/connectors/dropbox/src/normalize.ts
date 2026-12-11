@@ -6,7 +6,7 @@ export const TEXT_INLINE_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB inline plain-text
 
 const extSet = (s: string): ReadonlySet<string> => new Set(s.split(' '));
 const TEXT_EXTS = extSet(
-  '.md .txt .json .csv .tsv .yaml .yml .xml .html .ts .js .py .sh .log .org .rst .tex',
+  '.md .txt .json .jsonl .ndjson .csv .tsv .yaml .yml .xml .html .ts .js .py .sh .log .org .rst .tex',
 );
 const IMAGE_EXTS = extSet('.png .jpg .jpeg .webp .gif .heic .bmp .svg .tif .tiff .avif');
 const AUDIO_EXTS = extSet('.mp3 .m4a .wav .ogg .opus .flac .aac .wma');
