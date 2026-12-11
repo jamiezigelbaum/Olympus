@@ -721,3 +721,112 @@ test('Trial 2 regression: parents stream before cross-store children and orphane
       await store.close();
     }
   }));
+
+test('Sparta regression: whole_account=false in file-source-scopes.json matches path prefixes so ingest subfolders keep body and chunks', () =>
+  withTempDir('migrate-v1-file-scopes-', async (tmp) => {
+    const p = makePaths(tmp);
+    const ingestSubj = { id: 'file-ingest-1', account: 'acct-files' };
+    const metaSubj = { id: 'file-meta-2', account: 'acct-files' };
+    const outsideSubj = { id: 'file-outside-3', account: 'acct-files' };
+
+    const ingestRows = storeRows(
+      ingestSubj,
+      'Indexed document inside approved ingest subfolder.',
+      1,
+      V1_TRUST[V1_DOMAINS.internal],
+    );
+    const metaRows = storeRows(
+      metaSubj,
+      'Metadata-only archive document whose body must be stripped.',
+      2,
+      V1_TRUST[V1_DOMAINS.internal],
+    );
+    const outsideRows = storeRows(
+      outsideSubj,
+      'Unselected folder document whose body must be stripped.',
+      3,
+      V1_TRUST[V1_DOMAINS.internal],
+    );
+
+    writeV1Store(`${storeStem(p.root, V1_DOMAINS.internal)}.sqlite`, {
+      sync_runs: [...ingestRows.sync_runs, ...metaRows.sync_runs, ...outsideRows.sync_runs],
+      items: [
+        { ...ingestRows.items[0]!, locator_uri: '/Projects/Nested/design.md' },
+        { ...metaRows.items[0]!, locator_uri: '/Archive/2020/old.pdf' },
+        { ...outsideRows.items[0]!, locator_uri: '/Unselected/random.txt' },
+      ],
+      chunks: [...ingestRows.chunks, ...metaRows.chunks, ...outsideRows.chunks],
+    });
+
+    mkdirSync(join(p.root, 'olympus-config'), { recursive: true });
+    writeFileSync(
+      join(p.root, 'olympus-config', 'file-source-scopes.json'),
+      JSON.stringify({
+        version: 1,
+        approvals: [
+          {
+            source_id: 'local.files',
+            account_generation: 'gen-1',
+            revision: 'rev-1',
+            status: 'approved',
+            approved_at: TIMESTAMP,
+            whole_account: false,
+            selections: [
+              { key: '/Projects', state: 'ingest' },
+              { key: '/Archive', state: 'metadata_only' },
+            ],
+          },
+        ],
+      }),
+    );
+
+    const ownerConfigDir = join(p.root, 'olympus-config');
+    const res = await migrateV1({ ...p, ownerConfigDir, limits: DEFAULT_LIMITS });
+    expect(res.exitCode).toBe(0);
+    expect(res.codes).toEqual([]);
+
+    const verify = await migrateV1({
+      ...p,
+      ownerConfigDir,
+      limits: DEFAULT_LIMITS,
+      verifyOnly: true,
+    });
+    expect(verify.exitCode).toBe(0);
+    expect(verify.codes).toEqual([]);
+
+    const store = await openStore(p.dataDir, {
+      limits: DEFAULT_LIMITS,
+      secretScreen: createSecretScreen(),
+    });
+    try {
+      const accts = await store.listAccounts({ source: 'local-files' });
+      expect(accts).toHaveLength(1);
+      const [ingested, metaOnly, outside] = await store.inspectImportedItems([
+        {
+          account_id: accts[0]!.id,
+          source: 'local-files',
+          part: 'files',
+          external_id: 'file-ingest-1',
+        },
+        {
+          account_id: accts[0]!.id,
+          source: 'local-files',
+          part: 'files',
+          external_id: 'file-meta-2',
+        },
+        {
+          account_id: accts[0]!.id,
+          source: 'local-files',
+          part: 'files',
+          external_id: 'file-outside-3',
+        },
+      ]);
+      assert.ok(ingested && metaOnly && outside, 'all three file items must exist');
+      expect(ingested.holds.text).toBe(true);
+      expect(ingested.holds.pieces).toBe(true);
+      expect(metaOnly.holds.pieces).toBe(false);
+      expect(outside.holds.pieces).toBe(false);
+    } finally {
+      await store.close();
+    }
+  }));

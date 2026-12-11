@@ -84,6 +84,7 @@ function isItemAlreadySettled(
     return existing.status === 'deleted' && existing.tier !== LEVEL_SECRET && holdsNothing;
   }
   if (existing.status !== 'live' || existing.tier < settlement.tier) return false;
+  if (item.body_text && item.body_text.length > 0 && !h.text) return false;
   if (settlement.chunks.length > 0 && !h.pieces) return false;
   const expectedCarriedVectors = settlement.chunks.filter(
     (c) => decideChunkVector(c, vectorPolicy).carry,

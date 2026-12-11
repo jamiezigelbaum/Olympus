@@ -168,6 +168,13 @@ function matchSender(sender: string | null, ruleVal: string): boolean {
 }
 
 const matchProvider = (v: unknown, t: V1PolicyTarget) => lo(t.provider) === lo(v as string);
+const matchFileScopeKey = (k: string, t: V1PolicyTarget): boolean => {
+  const pfx = normalizeScopePath(k);
+  return (
+    t.folders.some((f) => under(normalizeScopePath(f), pfx)) ||
+    (t.path !== null && under(normalizeScopePath(t.path), pfx))
+  );
+};
 
 // Table 1: Selector table (one row per selector kind across all settings files)
 const SELECTOR_TABLE: Readonly<Record<string, (v: unknown, t: V1PolicyTarget) => boolean>> = {
@@ -187,15 +194,9 @@ const SELECTOR_TABLE: Readonly<Record<string, (v: unknown, t: V1PolicyTarget) =>
   chat: (v, t) => lo(t.conv) === lo(v as string) || hasCI(t.folders, v as string),
   label: (v, t) => hasCI(t.labels, v as string),
   sender: (v, t) => matchSender(t.sender, v as string),
-  file_scope_key: (v, t) => {
-    const pfx = normalizeScopePath(v as string);
-    return (
-      t.folders.some((f) => under(normalizeScopePath(f), pfx)) ||
-      (t.path !== null && under(normalizeScopePath(t.path), pfx))
-    );
-  },
+  file_scope_key: (v, t) => matchFileScopeKey(v as string, t),
   not_in_selection_keys: (v, t) =>
-    !t.isFolderTarget && !t.folders.some((f) => hasCI(v as readonly string[], f)),
+    !t.isFolderTarget && !(v as readonly string[]).some((k) => matchFileScopeKey(k, t)),
   mail_category: (v, t) => {
     const lbl = V1_GMAIL_CATEGORY_LABELS[lo(v as string)];
     return Boolean(lbl && hasCI(t.labels, lbl));
