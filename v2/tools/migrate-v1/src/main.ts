@@ -168,8 +168,17 @@ async function runCli(): Promise<void> {
       secretScreen: createSecretScreen(),
     });
     const credentials = await createCredentialStore({ dataDir: install.dataDir, limits });
+    const fallbackClientSecrets = new Map<string, string>();
+    const desktopId = hostEnv.OLYMPUS_GOOGLE_DESKTOP_CLIENT_ID?.trim();
+    const desktopSecret = hostEnv.OLYMPUS_GOOGLE_DESKTOP_CLIENT_SECRET?.trim();
+    if (desktopId && desktopSecret) fallbackClientSecrets.set(desktopId, desktopSecret);
     try {
-      const result = await copyV1OAuthSignIns({ ownerConfigDir, store, credentials });
+      const result = await copyV1OAuthSignIns({
+        ownerConfigDir,
+        store,
+        credentials,
+        fallbackClientSecrets,
+      });
       console.log(JSON.stringify(result));
     } finally {
       await store.close();

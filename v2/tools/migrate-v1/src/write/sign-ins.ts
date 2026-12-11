@@ -44,6 +44,7 @@ export interface CopyV1SignInsOptions {
   readonly ownerConfigDir: string;
   readonly store: Store;
   readonly credentials: CredentialStore;
+  readonly fallbackClientSecrets?: ReadonlyMap<string, string>;
 }
 
 export interface CopyV1SignInsResult {
@@ -158,7 +159,9 @@ export async function copyV1OAuthSignIns(
     }
     const clientId = resolveStoreRef(oauth.clientIdSecretRef, secrets);
     const refreshToken = resolveStoreRef(oauth.refreshTokenSecretRef, secrets);
-    const clientSecret = resolveStoreRef(oauth.clientSecretSecretRef, secrets);
+    const clientSecret =
+      resolveStoreRef(oauth.clientSecretSecretRef, secrets) ??
+      (clientId ? (opts.fallbackClientSecrets?.get(clientId) ?? null) : null);
     if (!clientId || !refreshToken) {
       skipped.push({ source: sourceId, reason: 'missing_client_or_refresh_secret' });
       continue;

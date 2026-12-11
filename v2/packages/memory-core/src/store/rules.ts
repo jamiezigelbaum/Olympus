@@ -85,9 +85,7 @@ export function targetSelector(
     };
   }
   return {
-    sql:
-      'EXISTS (SELECT 1 FROM item_folders ifd ' +
-      `WHERE ifd.item_id = items.id AND ifd.folder_id IN (${activeSubtreeSql('folders')}))`,
+    sql: `items.id IN (SELECT ifd.item_id FROM item_folders ifd WHERE ifd.folder_id IN (${activeSubtreeSql('folders')}))`,
     params: [id],
   };
 }
@@ -171,7 +169,7 @@ const FOLDER_SUBTREE_CTE =
   'WITH RECURSIVE folder_sub(id) AS (' +
   'SELECT ? ' +
   'UNION ' +
-  'SELECT f.id FROM folders f JOIN folder_sub s ON f.parent_folder_id = s.id)';
+  'SELECT f.id FROM folder_sub s CROSS JOIN folders f ON f.parent_folder_id = s.id)';
 
 export function recomputeFolderSubtree(
   db: SqliteDatabase,
@@ -182,7 +180,7 @@ export function recomputeFolderSubtree(
   return recomputeByWhere(
     db,
     limits,
-    `EXISTS (SELECT 1 FROM item_folders ifd WHERE ifd.item_id = items.id AND ifd.folder_id IN (${FOLDER_SUBTREE_CTE} SELECT id FROM folder_sub))`,
+    `items.id IN (${FOLDER_SUBTREE_CTE} SELECT ifd.item_id FROM folder_sub fs CROSS JOIN item_folders ifd ON ifd.folder_id = fs.id)`,
     [folderId],
     now,
   );
