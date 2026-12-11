@@ -1,5 +1,6 @@
 // L15 composition root: wires all Olympus 2.0 packages into one running engine process.
 
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { dropboxConnector } from '@olympus/connector-dropbox';
@@ -247,11 +248,13 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
     queue: {
       createQueue: (queueDeps) => {
         const binDir = queueDeps.installBinDir ?? join(options.dataDir, 'bin');
+        const bundledTgPython = join(binDir, 'telegram-python');
+        const telegramPython = existsSync(bundledTgPython) ? bundledTgPython : 'python3';
         return createQueue({
           ...queueDeps,
           helpers: {
             ...createWhatsAppHelperTable(binDir),
-            ...createTelegramHelperTable(binDir),
+            ...createTelegramHelperTable(binDir, telegramPython),
             ...createLocalFilesHelperTable(binDir),
           },
         });

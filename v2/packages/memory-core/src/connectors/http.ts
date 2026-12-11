@@ -30,12 +30,27 @@ export class ResponseTooLargeError extends Error {
   }
 }
 
-function parseRetryAfterMs(val: string | null, nowMs: number): number | null {
-  if (!val) return null;
-  const secs = Number(val);
-  if (Number.isFinite(secs) && secs >= 0) return Math.round(secs * 1_000);
-  const ts = Date.parse(val);
-  return Number.isFinite(ts) ? Math.max(0, ts - nowMs) : null;
+const MAX_RESET_WAIT_MS = 3_600_000; // number-ok: 1-hour ceiling on x-rate-limit-reset wait
+
+function parseRetryAfterMs(
+  val: string | null,
+  nowMs: number,
+  resetEpochSec?: string | null,
+): number | null {
+  if (val) {
+    const secs = Number(val);
+    if (Number.isFinite(secs) && secs >= 0) return Math.round(secs * 1_000);
+    const ts = Date.parse(val);
+    if (Number.isFinite(ts)) return Math.max(0, ts - nowMs);
+  }
+  if (resetEpochSec) {
+    const reset = Number(resetEpochSec);
+    if (Number.isFinite(reset) && reset > 0) {
+      const waitMs = Math.round(reset * 1_000 - nowMs);
+      return Math.min(MAX_RESET_WAIT_MS, Math.max(1_000, waitMs));
+    }
+  }
+  return null;
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -260,7 +275,11 @@ export function createConnectorHttpDetailed(
         return plainExec({
           outcome: 'rate_limited',
           status: res.status,
-          retryAfterMs: parseRetryAfterMs(res.headers.get('retry-after'), deps.nowMs()),
+          retryAfterMs: parseRetryAfterMs(
+            res.headers.get('retry-after'),
+            deps.nowMs(),
+            res.headers.get('x-rate-limit-reset'),
+          ),
           message: 'Rate limited',
         });
       }

@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Incremental Local Files scanner helper for Olympus 2.0.
+
+Reads OLYMPUS_LOCAL_FILES_STATE_DIR and OLYMPUS_LOCAL_FILES_ROOTS_JSON,
+walks configured local directories, tracks path->(mtime_ns,size) state,
+and writes atomic JSONL batches into <state_dir>/spool/ for the connector.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import mimetypes
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+TEXT_EXTS = {
+    ".md", ".markdown", ".txt", ".json", ".jsonl", ".ndjson", ".csv", ".tsv",
+    ".yaml", ".yml", ".xml", ".html", ".htm", ".ts", ".js", ".py", ".sh",
+    ".log", ".org", ".rst", ".tex", ".toml", ".ini", ".cfg",
+}
+BINARY_EXTS = {
+    ".pdf", ".docx", ".xlsx", ".pptx", ".rtf",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic",
+    ".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac",
+}
+SKIP_DIRS = {
+    ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
+    ".cache", ".DS_Store", ".Trash", "dist", "build", ".next",
+}
+TEXT_INLINE_MAX_BYTES = 2 * 1024 * 1024
+EXTRACT_MAX_BYTES = 64 * 1024 * 1024
+
+
+def file_ext(path: str) -> str:
+    return os.path.splitext(path)[1].lower()
+
+
+def main() -> int:
+    state_dir_raw = os.environ.get("OLYMPUS_LOCAL_FILES_STATE_DIR", "").strip()
+    if not state_dir_raw:
+        sys.stdout.write(json.dumps({"status": "error", "error": "missing_state_dir"}) + "\n")
+        return 1
+
+    roots_raw = os.environ.get("OLYMPUS_LOCAL_FILES_ROOTS_JSON", "").strip()
+    roots: list[str] = []
+    if roots_raw:
+        try:
+            parsed = json.loads(roots_raw)
+            if isinstance(parsed, list):
+                roots = [str(r).strip() for r in parsed if isinstance(r, str) and str(r).strip()]
+            elif isinstance(parsed, str) and parsed.strip():
+                roots = [parsed.strip()]
+        except Exception:
+            roots = []
+
+    if not roots:
+        sys.stdout.write(json.dumps({"status": "no_roots", "no_roots": True}) + "\n")
+        return 0
+
+    state_dir = Path(state_dir_raw)
+    spool_dir = state_dir / "spool"
+    files_dir = spool_dir / "files"
+    spool_dir.mkdir(parents=True, exist_ok=True)
+    files_dir.mkdir(parents=True, exist_ok=True)
+
+    state_path = state_dir / "scan-state.json"
+    prev_state: dict[str, dict[str, int | str]] = {}
+    if state_path.is_file():
+        try:
+            loaded = json.loads(state_path.read_text("utf-8"))
+            if isinstance(loaded, dict):
+                prev_state = loaded
+        except Exception:
+            prev_state = {}
+
+    next_state: dict[str, dict[str, int | str]] = {}
+    records: list[dict[str, object]] = []
+
+    for root in roots:
+        root_path = Path(root).expanduser()
+        if not root_path.is_dir():
+            continue
+        root_real = os.path.realpath(str(root_path))
+        for dirpath, dirnames, filenames in os.walk(root_real, followlinks=False):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")
+            )
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                full = os.path.join(dirpath, fname)
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                if not os.path.isfile(full) or os.path.islink(full):
+                    continue
+
+                ext = file_ext(fname)
+                if ext not in TEXT_EXTS and ext not in BINARY_EXTS:
+                    continue
+
+                ext_id = "local:" + hashlib.sha256(full.encode("utf-8")).hexdigest()[:32]
+                sig = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "external_id": ext_id}
+                next_state[full] = sig
+
+                old = prev_state.get(full)
+                if old and old.get("mtime_ns") == st.st_mtime_ns and old.get("size") == st.st_size:
+                    continue
+
+                mime, _ = mimetypes.guess_type(fname)
+                rec: dict[str, object] = {
+                    "kind": "file",
+                    "external_id": ext_id,
+                    "path": full,
+                    "folder_path": dirpath,
+                    "name": fname,
+                    "modified_ms": int(st.st_mtime * 1000),
+                    "size_bytes": int(st.st_size),
+                }
+                if mime:
+                    rec["mime_type"] = mime
+
+                if ext in TEXT_EXTS and st.st_size <= TEXT_INLINE_MAX_BYTES:
+                    try:
+                        rec["body_text"] = Path(full).read_text("utf-8", errors="replace")
+                    except OSError:
+                        continue
+                elif ext in BINARY_EXTS and 0 < st.st_size <= EXTRACT_MAX_BYTES:
+                    rel_name = f"{hashlib.sha256(full.encode('utf-8')).hexdigest()[:24]}{ext}"
+                    dst = files_dir / rel_name
+                    try:
+                        shutil.copy2(full, dst)
+                        rec["local_path"] = f"spool/files/{rel_name}"
+                    except OSError:
+                        pass
+
+                records.append(rec)
+
+    for old_path, old_sig in prev_state.items():
+        if old_path not in next_state:
+            ext_id = str(
+                old_sig.get("external_id")
+                or ("local:" + hashlib.sha256(old_path.encode("utf-8")).hexdigest()[:32])
+            )
+            records.append(
+                {
+                    "kind": "deleted",
+                    "external_id": ext_id,
+                    "path": old_path,
+                    "name": os.path.basename(old_path),
+                    "modified_ms": int(time.time() * 1000),
+                }
+            )
+
+    if records:
+        batch_name = f"batch-{int(time.time() * 1000)}.jsonl"
+        tmp_path = spool_dir / f".{batch_name}.tmp"
+        final_path = spool_dir / batch_name
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            for rec in records:
+                fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+        os.replace(tmp_path, final_path)
+
+    tmp_state = state_dir / ".scan-state.json.tmp"
+    tmp_state.write_text(json.dumps(next_state, separators=(",", ":")), encoding="utf-8")
+    os.replace(tmp_state, state_path)
+
+    sys.stdout.write(
+        json.dumps({"status": "ok", "scanned": len(next_state), "changed": len(records)}) + "\n"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
