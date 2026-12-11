@@ -15,6 +15,7 @@ import {
 } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
 import { assertWithinLimit, validateChunkOffsets } from './helpers.ts';
+import { rebuildVecBlock, syncChunkVecBinary, VEC_BLOCK_SIZE } from './vector-blocks.ts';
 
 /**
  * Single kept-column list for ended (`Secret` or `deleted`) item rows (L0 Amendment 42).
@@ -226,12 +227,13 @@ export function writeChunksForItem(
     const probeLimit = chunks.length + 1;
     const existing = db
       .prepare(
-        `SELECT id, last_item_id, chunk_index, start_char, end_char, heading, text, text_hash,
+        `SELECT rowid AS _rowid, id, last_item_id, chunk_index, start_char, end_char, heading, text, text_hash,
            media_path, media_sha256
          FROM chunks WHERE item_id = ? ORDER BY chunk_index ASC LIMIT ?`,
         'ch_existing_anchor',
       )
       .all<{
+        _rowid: number | bigint;
         id: string;
         last_item_id: string | null;
         chunk_index: number;
@@ -288,6 +290,9 @@ export function writeChunksForItem(
           now,
           cid,
         );
+        if (chunk.embedding) {
+          syncChunkVecBinary(db, Number(existing[idx]!._rowid), chunk.index_version, chunk.embedding);
+        }
         delMembers.run(cid);
         for (const memberId of validation.memberLists[idx]!) {
           insMember.run(cid, memberId);
@@ -319,7 +324,7 @@ export function writeChunksForItem(
     for (let idx = 0; idx < chunks.length; idx += 1) {
       const chunk = chunks[idx]!;
       const cid = chunk.id ?? randomUUID();
-      insChunk.run(
+      const inserted = insChunk.run(
         cid,
         anchor.id,
         chunk.last_item_id ?? null,
@@ -337,6 +342,9 @@ export function writeChunksForItem(
         chunk.index_version,
         now,
       );
+      if (chunk.embedding) {
+        syncChunkVecBinary(db, Number(inserted.lastInsertRowid), chunk.index_version, chunk.embedding);
+      }
       for (const memberId of validation.memberLists[idx]!) {
         insMember.run(cid, memberId);
       }
@@ -353,6 +361,22 @@ export function writeChunksForItem(
 
 /** Deletes every chunk anchored at or naming `itemId` (via `chunk_members`) in one set statement. */
 export function deleteChunksForItem(db: SqliteDatabase, itemId: string): boolean {
+  const affectedBlocks = db
+    .prepare(
+      `SELECT DISTINCT (rowid >> 8) AS block_id, index_version, embedding_dim
+       FROM chunks
+       WHERE (item_id = ? OR last_item_id = ? OR id IN (SELECT chunk_id FROM chunk_members WHERE item_id = ?))
+         AND embedding IS NOT NULL AND embedding_dim IS NOT NULL
+       LIMIT ?`,
+      'ch_del_blocks',
+    )
+    .all<{ block_id: number; index_version: string; embedding_dim: number }>(
+      VEC_BLOCK_SIZE,
+      itemId,
+      itemId,
+      itemId,
+      VEC_BLOCK_SIZE,
+    );
   const del = db
     .prepare(
       `DELETE FROM chunks
@@ -362,6 +386,9 @@ export function deleteChunksForItem(db: SqliteDatabase, itemId: string): boolean
       'ch_del_for_item',
     )
     .run(itemId, itemId, itemId);
+  for (const blk of affectedBlocks) {
+    rebuildVecBlock(db, Number(blk.block_id), blk.index_version, Number(blk.embedding_dim));
+  }
   return del.changes > 0;
 }
 

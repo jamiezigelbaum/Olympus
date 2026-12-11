@@ -9,6 +9,9 @@ import { LEVEL_SECRET, type ItemFilter } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
 import { buildItemFilterSql } from './filters.ts';
 import { toUint8Array } from './helpers.ts';
+import { hasBinaryVectorBlocks, prefilterBinaryBlocks } from './vector-blocks.ts';
+
+const placeholders = (n: number): string => Array.from({ length: n }, () => '?').join(',');
 
 export interface RankedVectorHit {
   readonly chunk_id: string;
@@ -118,6 +121,26 @@ export interface VectorScanOutcome {
   readonly truncated: boolean;
 }
 
+const RERANK_BATCH_SIZE = 500; // number-ok: bounded SQLite IN() chunk size well under STORE_PAGE_ROWS
+
+function isBroadSourceOnlyFilter(filter: ItemFilter | undefined): boolean {
+  if (!filter || filter.source === undefined) return false;
+  return (
+    filter.account_id === undefined &&
+    filter.conversation_id === undefined &&
+    filter.conversation_query === undefined &&
+    filter.folder === undefined &&
+    filter.person === undefined &&
+    filter.author === undefined &&
+    filter.from_me === undefined &&
+    filter.parent_item_id === undefined &&
+    filter.has_attachment === undefined &&
+    filter.media_kind === undefined &&
+    filter.after === undefined &&
+    filter.before === undefined
+  );
+}
+
 export async function scanVectorsPaged(
   db: SqliteDatabase,
   limits: Limits,
@@ -156,6 +179,61 @@ export async function scanVectorsPaged(
     const score = cosineScore(params.vector, qNorm, toFloat32View(bytes));
     pushTopK(heap, params.limit, { chunk_id: chunkId, item_id: itemId, score });
   };
+
+  // Two-stage binary-block prefilter + exact float32 rerank for interactive broad scans
+  // over large corpora when packed 1-bit blocks are present in SQLite.
+  if (
+    params.maxDurationMs !== undefined &&
+    (built.clauses.length === 0 || isBroadSourceOnlyFilter(params.filter)) &&
+    hasBinaryVectorBlocks(db, params.activeVersion, params.vector.length)
+  ) {
+    const candidateCap =
+      built.clauses.length === 0
+        ? Math.min(pageLimit, Math.max(params.limit * 8, 1_600))
+        : pageLimit;
+    const pre = await prefilterBinaryBlocks(db, {
+      vector: params.vector,
+      indexVersion: params.activeVersion,
+      candidateCap,
+      signal: params.signal,
+    });
+    const extraWhere = built.clauses.length > 0 ? ` AND ${built.clauses.join(' AND ')}` : '';
+    for (let i = 0; i < pre.rowids.length; i += RERANK_BATCH_SIZE) {
+      if (params.signal?.aborted) break;
+      const slice = pre.rowids.slice(i, i + RERANK_BATCH_SIZE);
+      const rows = db
+        .prepare(
+          `SELECT c.id AS chunk_id, c.item_id, c.embedding
+           FROM chunks c
+           JOIN items i ON i.id = c.item_id
+           WHERE c.rowid IN (${placeholders(slice.length)})
+             AND c.index_version = ? AND c.embedding IS NOT NULL
+             AND i.status = 'live' AND i.tier != ?${extraWhere}
+             AND NOT EXISTS (
+               SELECT 1 FROM chunk_members cm
+               JOIN items m ON m.id = cm.item_id
+               WHERE cm.chunk_id = c.id AND cm.item_id != c.item_id
+                 AND (m.status != 'live' OR m.tier = ?)
+             )`,
+          'read_vec_rerank',
+        )
+        .all<{ chunk_id: string; item_id: string; embedding: unknown }>(
+          slice.length,
+          ...slice,
+          params.activeVersion,
+          LEVEL_SECRET,
+          ...built.params,
+          LEVEL_SECRET,
+        );
+      for (const row of rows) {
+        scoreAndPush(row.chunk_id, row.item_id, row.embedding);
+      }
+    }
+    heap.sort((a, b) =>
+      b.score !== a.score ? b.score - a.score : a.chunk_id.localeCompare(b.chunk_id),
+    );
+    return { hits: heap, truncated: pre.aborted };
+  }
 
   if (built.clauses.length > 0) {
     // Filtered scan: drive from matching items via indexed keyset seek `(i.rowid, c.chunk_index, c.rowid)`
