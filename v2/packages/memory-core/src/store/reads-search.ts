@@ -411,18 +411,27 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
         total_matching: 0,
         facets: { by_source: [], by_year: [], by_person: [], by_folder: [] },
       };
+      const cteParts: string[] = [];
+      const cteHeadParams: SqlParam[] = [];
       const matchBranches: string[] = [];
       const matchParams: SqlParam[] = [];
       if (parts.ftsExpr) {
-        matchBranches.push(
-          `i.id IN (
-             SELECT c.item_id FROM chunks_fts
+        cteParts.push(
+          `fts_items(item_id) AS MATERIALIZED (
+             SELECT DISTINCT c.item_id
+             FROM chunks_fts
              JOIN chunks c ON c.rowid = chunks_fts.rowid
-             JOIN chunk_effective_levels cel ON cel.chunk_id = c.id
-             WHERE chunks_fts MATCH ? AND cel.is_live = 1 AND cel.effective_tier != ?
+             WHERE chunks_fts MATCH ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM chunk_members cm
+                 JOIN items m ON m.id = cm.item_id
+                 WHERE cm.chunk_id = c.id AND cm.item_id != c.item_id
+                   AND (m.status != 'live' OR m.tier = ?)
+               )
            )`,
         );
-        matchParams.push(parts.ftsExpr, LEVEL_SECRET);
+        cteHeadParams.push(parts.ftsExpr, LEVEL_SECRET);
+        matchBranches.push('i.id IN (SELECT item_id FROM fts_items)');
       }
       if (parts.titleOrFolderSql) {
         matchBranches.push(parts.titleOrFolderSql);
@@ -436,60 +445,107 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
         `(${matchBranches.join(' OR ')})`,
         ...parts.filterSql.clauses,
       ];
-      const cte =
-        'WITH matched AS (' +
-        'SELECT i.id, i.source, i.sender_identity_id, COALESCE(i.authored_at, i.saved_at) AS ts ' +
-        `FROM items i WHERE ${whereClauses.join(' AND ')})`;
-      const cteParams: SqlParam[] = [LEVEL_SECRET, ...matchParams, ...parts.filterSql.params];
+      cteParts.push(
+        `matched AS MATERIALIZED (
+           SELECT i.id, i.source, i.sender_identity_id, COALESCE(i.authored_at, i.saved_at) AS ts
+           FROM items i
+           WHERE ${whereClauses.join(' AND ')}
+         )`,
+      );
+      cteParts.push(
+        `mp AS (
+           SELECT m.id AS item_id, ip.person_id
+           FROM matched m CROSS JOIN item_people ip ON ip.item_id = m.id
+           UNION
+           SELECT m.id AS item_id, idn.person_id
+           FROM matched m CROSS JOIN identities idn ON idn.id = m.sender_identity_id
+         )`,
+      );
+
       const cap = limits.TOTAL_MATCHING_CAP;
       const facetLimit = limits.LIST_MAX_LIMIT;
-      const fmtBuckets = (rows: readonly FacetRow[]): SearchFacetBucket[] =>
-        rows.map((r) => ({
-          key: r.key,
-          label: r.label,
-          count: formatTotalMatching(Number(r.cnt), cap),
-        }));
-      const runFacet = (sql: string, name: string, extra: readonly SqlParam[] = []) =>
-        fmtBuckets(
-          db
-            .prepare(`${cte} ${sql}`, name)
-            .all<FacetRow>(facetLimit, ...cteParams, ...extra, facetLimit),
+      interface CombinedFacetRow {
+        readonly kind: 'total' | 'source' | 'year' | 'person' | 'folder';
+        readonly key: string;
+        readonly label: string;
+        readonly cnt: number;
+      }
+      const rows = db
+        .prepare(
+          `WITH ${cteParts.join(', ')}
+           SELECT 'total' AS kind, '' AS key, '' AS label, COUNT(*) AS cnt
+           FROM (SELECT 1 FROM matched LIMIT ?)
+           UNION ALL
+           SELECT * FROM (
+             SELECT 'source' AS kind, source AS key, source AS label, COUNT(*) AS cnt
+             FROM matched GROUP BY source ORDER BY cnt DESC, key ASC LIMIT ?
+           )
+           UNION ALL
+           SELECT * FROM (
+             SELECT 'year' AS kind,
+               strftime('%Y', ts / ?, 'unixepoch') AS key,
+               strftime('%Y', ts / ?, 'unixepoch') AS label,
+               COUNT(*) AS cnt
+             FROM matched GROUP BY key ORDER BY cnt DESC, key DESC LIMIT ?
+           )
+           UNION ALL
+           SELECT * FROM (
+             SELECT 'person' AS kind, p.id AS key, p.display_name AS label, COUNT(*) AS cnt
+             FROM mp CROSS JOIN people p ON p.id = mp.person_id
+             GROUP BY p.id, p.display_name ORDER BY cnt DESC, key ASC LIMIT ?
+           )
+           UNION ALL
+           SELECT * FROM (
+             SELECT 'folder' AS kind, f.id AS key, f.name AS label, COUNT(DISTINCT m.id) AS cnt
+             FROM matched m
+             CROSS JOIN item_folders ifd ON ifd.item_id = m.id
+             CROSS JOIN folders f ON f.id = ifd.folder_id
+             GROUP BY f.id, f.name ORDER BY cnt DESC, key ASC LIMIT ?
+           )`,
+          'cnt_srch_all',
+        )
+        .all<CombinedFacetRow>(
+          1 + 4 * facetLimit,
+          ...cteHeadParams,
+          LEVEL_SECRET,
+          ...matchParams,
+          ...parts.filterSql.params,
+          cap + 1,
+          facetLimit,
+          MS_PER_SECOND,
+          MS_PER_SECOND,
+          facetLimit,
+          facetLimit,
+          facetLimit,
         );
 
-      const totalRow = db
-        .prepare(`${cte} SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM matched LIMIT ?)`, 'cnt_srch_t')
-        .get<{ cnt: number }>(...cteParams, cap + 1);
+      let total = 0;
+      const bySource: SearchFacetBucket[] = [];
+      const byYear: SearchFacetBucket[] = [];
+      const byPerson: SearchFacetBucket[] = [];
+      const byFolder: SearchFacetBucket[] = [];
+      for (const r of rows) {
+        if (r.kind === 'total') {
+          total = Number(r.cnt);
+        } else {
+          const bucket: SearchFacetBucket = {
+            key: r.key,
+            label: r.label,
+            count: formatTotalMatching(Number(r.cnt), cap),
+          };
+          if (r.kind === 'source') bySource.push(bucket);
+          else if (r.kind === 'year') byYear.push(bucket);
+          else if (r.kind === 'person') byPerson.push(bucket);
+          else if (r.kind === 'folder') byFolder.push(bucket);
+        }
+      }
       return {
-        total_matching: formatTotalMatching(Number(totalRow?.cnt ?? 0), cap),
+        total_matching: formatTotalMatching(total, cap),
         facets: {
-          by_source: runFacet(
-            'SELECT source AS key, source AS label, COUNT(*) AS cnt FROM matched GROUP BY source ORDER BY cnt DESC, key ASC LIMIT ?',
-            'cnt_srch_src',
-          ),
-          by_year: runFacet(
-            "SELECT strftime('%Y', ts / ?, 'unixepoch') AS key, strftime('%Y', ts / ?, 'unixepoch') AS label, COUNT(*) AS cnt FROM matched GROUP BY key ORDER BY cnt DESC, key DESC LIMIT ?",
-            'cnt_srch_yr',
-            [MS_PER_SECOND, MS_PER_SECOND],
-          ),
-          by_person: runFacet(
-            `, mp AS (
-               SELECT m.id AS item_id, ip.person_id FROM matched m JOIN item_people ip ON ip.item_id = m.id
-               UNION
-               SELECT m.id AS item_id, idn.person_id FROM matched m JOIN identities idn ON idn.id = m.sender_identity_id
-             )
-             SELECT p.id AS key, p.display_name AS label, COUNT(*) AS cnt
-             FROM mp JOIN people p ON p.id = mp.person_id
-             GROUP BY p.id, p.display_name ORDER BY cnt DESC, key ASC LIMIT ?`,
-            'cnt_srch_per',
-          ),
-          by_folder: runFacet(
-            `SELECT f.id AS key, f.name AS label, COUNT(DISTINCT m.id) AS cnt
-             FROM matched m
-             JOIN item_folders ifd ON ifd.item_id = m.id
-             JOIN folders f ON f.id = ifd.folder_id
-             GROUP BY f.id, f.name ORDER BY cnt DESC, key ASC LIMIT ?`,
-            'cnt_srch_fld',
-          ),
+          by_source: bySource,
+          by_year: byYear,
+          by_person: byPerson,
+          by_folder: byFolder,
         },
       };
     },
