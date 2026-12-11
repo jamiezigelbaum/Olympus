@@ -3,7 +3,16 @@
 
 import { dlopen, FFIType, ptr, toArrayBuffer, type Pointer } from 'bun:ffi';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, writeSync } from 'node:fs';
+import {
+  accessSync,
+  constants as fsConstants,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeSync,
+} from 'node:fs';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { errMsg, isObj } from '../err-msg.ts';
@@ -121,6 +130,23 @@ function verifyLibraryChecksum(libraryPath: string, expectedSha256: string | und
   }
 }
 
+function hasAccessibleLinuxRenderNode(): boolean {
+  try {
+    for (const name of readdirSync('/dev/dri')) {
+      if (!name.startsWith('renderD')) continue;
+      try {
+        accessSync(`/dev/dri/${name}`, fsConstants.R_OK | fsConstants.W_OK);
+        return true;
+      } catch {
+        // Permission denied or unusable node; keep checking others.
+      }
+    }
+  } catch {
+    // /dev/dri absent.
+  }
+  return false;
+}
+
 function createEngine(
   lib: LiteRtSymbols,
   modelPath: string,
@@ -129,7 +155,13 @@ function createEngine(
 ): { engine: Pointer; device: 'gpu' | 'cpu'; vision: boolean } {
   const modelBuf = cstr(modelPath);
   const cacheBuf = cacheDir ? cstr(cacheDir) : null;
+  const hasCpuFallback = cfg.device_order.some((d) => d.device === 'cpu');
+  // On Linux without an accessible /dev/dri/renderD* node, LiteRT-LM's GPU backend binds
+  // software Vulkan (llvmpipe) during init and segfaults on the first embedding batch.
+  const allowGpu =
+    process.platform !== 'linux' || !hasCpuFallback || hasAccessibleLinuxRenderNode();
   for (const { device, vision } of cfg.device_order) {
+    if (device === 'gpu' && !allowGpu) continue;
     const backendBuf = cstr(device);
     const es = lib.litert_lm_embedding_engine_settings_create(
       ptr(modelBuf),

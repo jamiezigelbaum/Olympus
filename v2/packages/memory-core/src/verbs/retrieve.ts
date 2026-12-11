@@ -73,7 +73,7 @@ async function runVectorSearch(
       filter,
     });
   } catch (err) {
-    if (isModelCallError(err) && err.kind === 'unavailable') {
+    if (isModelCallError(err) && err.kind !== 'cancelled') {
       return { hits: [], degraded: 'meaning_unavailable' };
     }
     throw err;
