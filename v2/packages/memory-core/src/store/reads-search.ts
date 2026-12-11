@@ -368,37 +368,84 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
       assertWithinLimit(query.limit, 'SEARCH_FTS_CANDIDATES', limits, true);
       if (query.limit <= 0) return { hits: [] };
       const parts = buildSearchMatchParts(query.query, query.filter, 'i');
-      if (!parts.titleOrFolderSql || !parts.titleSql) return { hits: [] };
+      if (!parts.titleOrFolderSql || !parts.titleSql || !parts.folderWordSql) return { hits: [] };
       const bounded = query.limit;
-      const clauses = [
-        "i.status = 'live'",
-        'i.tier != ?',
-        parts.titleOrFolderSql,
-        ...parts.filterSql.clauses,
-      ];
-      const rows = db
-        .prepare(
-          `SELECT i.id AS item_id,
-             CASE WHEN ${parts.titleSql} THEN 2 ELSE 1 END AS rank
-           FROM items i
-           WHERE ${clauses.join(' AND ')}
-           ORDER BY rank DESC, COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC
-           LIMIT ?`,
-          'read_search_titles',
-        )
-        .all<{ item_id: string; rank: number }>(
-          bounded,
-          ...parts.titleParams,
-          LEVEL_SECRET,
-          ...parts.titleOrFolderParams,
-          ...parts.filterSql.params,
-          bounded,
-        );
-      const hits: StoreTitleHit[] = rows.map((r) => ({
-        item_id: r.item_id,
-        rank: Number(r.rank),
-      }));
-      return { hits };
+      const filterClauses = parts.filterSql.clauses.length
+        ? `AND ${parts.filterSql.clauses.join(' AND ')}`
+        : '';
+      const rows = parts.titleTrigramExpr
+        ? db
+            .prepare(
+              `WITH matched_folders(id) AS MATERIALIZED (
+                 SELECT fld.id FROM folders fld WHERE ${parts.folderWordSql}
+               ),
+               folder_items(item_id) AS MATERIALIZED (
+                 SELECT DISTINCT ifd.item_id
+                 FROM matched_folders mf
+                 CROSS JOIN item_folders ifd ON ifd.folder_id = mf.id
+               ),
+               title_items(item_id) AS MATERIALIZED (
+                 SELECT DISTINCT i.id AS item_id
+                 FROM names_trigram_fts nf
+                 CROSS JOIN names_fts_entries ne ON ne.rowid = nf.rowid
+                 CROSS JOIN items i ON i.id = ne.target_id
+                 WHERE names_trigram_fts MATCH ? AND ne.entity_kind = 'item'
+                   AND ${parts.titleSql}
+               ),
+               dedup(item_id, rank) AS (
+                 SELECT item_id, MAX(rank) AS rank FROM (
+                   SELECT item_id, 2 AS rank FROM title_items
+                   UNION ALL
+                   SELECT item_id, 1 AS rank FROM folder_items
+                 ) GROUP BY item_id
+               )
+               SELECT i.id AS item_id, d.rank
+               FROM dedup d
+               CROSS JOIN items i ON i.id = d.item_id
+               WHERE i.status = 'live' AND i.tier != ? ${filterClauses}
+               ORDER BY d.rank DESC, COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC
+               LIMIT ?`,
+              'read_search_titles_tri',
+            )
+            .all<{ item_id: string; rank: number }>(
+              bounded,
+              ...parts.folderParams,
+              parts.titleTrigramExpr,
+              ...parts.titleParams,
+              LEVEL_SECRET,
+              ...parts.filterSql.params,
+              bounded,
+            )
+        : db
+            .prepare(
+              `WITH matched_folders(id) AS MATERIALIZED (
+                 SELECT fld.id FROM folders fld WHERE ${parts.folderWordSql}
+               ),
+               folder_items(item_id) AS MATERIALIZED (
+                 SELECT DISTINCT ifd.item_id
+                 FROM matched_folders mf
+                 CROSS JOIN item_folders ifd ON ifd.folder_id = mf.id
+               )
+               SELECT i.id AS item_id,
+                 CASE WHEN ${parts.titleSql} THEN 2 ELSE 1 END AS rank
+               FROM items i
+               WHERE i.status = 'live' AND i.tier != ?
+                 AND (${parts.titleSql} OR i.id IN (SELECT item_id FROM folder_items))
+                 ${filterClauses}
+               ORDER BY rank DESC, COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC
+               LIMIT ?`,
+              'read_search_titles',
+            )
+            .all<{ item_id: string; rank: number }>(
+              bounded,
+              ...parts.folderParams,
+              ...parts.titleParams,
+              LEVEL_SECRET,
+              ...parts.titleParams,
+              ...parts.filterSql.params,
+              bounded,
+            );
+      return { hits: rows.map((r) => ({ item_id: r.item_id, rank: Number(r.rank) })) };
     },
 
     async countSearchMatches(
@@ -413,14 +460,19 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
       };
       const cteParts: string[] = [];
       const cteHeadParams: SqlParam[] = [];
-      const matchBranches: string[] = [];
-      const matchParams: SqlParam[] = [];
+      const candBranches: string[] = [];
+      const scanBranches: string[] = [];
+      const scanParams: SqlParam[] = [];
+      const indexedTitle = Boolean(parts.titleSql && parts.titleTrigramExpr);
+      const useUnionDrive =
+        Boolean(parts.ftsExpr || parts.titleOrFolderSql) &&
+        (!parts.titleSql || indexedTitle);
       if (parts.ftsExpr) {
         cteParts.push(
           `fts_items(item_id) AS MATERIALIZED (
              SELECT DISTINCT c.item_id
              FROM chunks_fts
-             JOIN chunks c ON c.rowid = chunks_fts.rowid
+             CROSS JOIN chunks c ON c.rowid = chunks_fts.rowid
              WHERE chunks_fts MATCH ?
                AND NOT EXISTS (
                  SELECT 1 FROM chunk_members cm
@@ -431,27 +483,71 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
            )`,
         );
         cteHeadParams.push(parts.ftsExpr, LEVEL_SECRET);
-        matchBranches.push('i.id IN (SELECT item_id FROM fts_items)');
+        candBranches.push('SELECT item_id FROM fts_items');
+        scanBranches.push('i.id IN (SELECT item_id FROM fts_items)');
       }
-      if (parts.titleOrFolderSql) {
-        matchBranches.push(parts.titleOrFolderSql);
-        matchParams.push(...parts.titleOrFolderParams);
+      if (parts.folderWordSql) {
+        cteParts.push(
+          `matched_folders(id) AS MATERIALIZED (
+             SELECT fld.id FROM folders fld WHERE ${parts.folderWordSql}
+           )`,
+          `folder_items(item_id) AS MATERIALIZED (
+             SELECT DISTINCT ifd.item_id
+             FROM matched_folders mf
+             CROSS JOIN item_folders ifd ON ifd.folder_id = mf.id
+           )`,
+        );
+        cteHeadParams.push(...parts.folderParams);
+        candBranches.push('SELECT item_id FROM folder_items');
+        scanBranches.push('i.id IN (SELECT item_id FROM folder_items)');
       }
-      if (matchBranches.length === 0) return empty;
+      if (parts.titleSql && indexedTitle && parts.titleTrigramExpr) {
+        cteParts.push(
+          `title_items(item_id) AS MATERIALIZED (
+             SELECT DISTINCT i.id AS item_id
+             FROM names_trigram_fts nf
+             CROSS JOIN names_fts_entries ne ON ne.rowid = nf.rowid
+             CROSS JOIN items i ON i.id = ne.target_id
+             WHERE names_trigram_fts MATCH ? AND ne.entity_kind = 'item'
+               AND ${parts.titleSql}
+           )`,
+        );
+        cteHeadParams.push(parts.titleTrigramExpr, ...parts.titleParams);
+        candBranches.push('SELECT item_id FROM title_items');
+      } else if (parts.titleSql) {
+        scanBranches.push(parts.titleSql);
+        scanParams.push(...parts.titleParams);
+      }
+      if (candBranches.length === 0 && scanBranches.length === 0) return empty;
 
-      const whereClauses = [
-        "i.status = 'live'",
-        'i.tier != ?',
-        `(${matchBranches.join(' OR ')})`,
-        ...parts.filterSql.clauses,
-      ];
-      cteParts.push(
-        `matched AS MATERIALIZED (
-           SELECT i.id, i.source, i.sender_identity_id, COALESCE(i.authored_at, i.saved_at) AS ts
-           FROM items i
-           WHERE ${whereClauses.join(' AND ')}
-         )`,
-      );
+      const matchParams: SqlParam[] = [];
+      if (useUnionDrive) {
+        cteParts.push(`cand_ids(item_id) AS (${candBranches.join(' UNION ')})`);
+        const whereClauses = ["i.status = 'live'", 'i.tier != ?', ...parts.filterSql.clauses];
+        cteParts.push(
+          `matched AS MATERIALIZED (
+             SELECT i.id, i.source, i.sender_identity_id, COALESCE(i.authored_at, i.saved_at) AS ts
+             FROM cand_ids cid
+             CROSS JOIN items i ON i.id = cid.item_id
+             WHERE ${whereClauses.join(' AND ')}
+           )`,
+        );
+      } else {
+        const whereClauses = [
+          "i.status = 'live'",
+          'i.tier != ?',
+          `(${scanBranches.join(' OR ')})`,
+          ...parts.filterSql.clauses,
+        ];
+        matchParams.push(...scanParams);
+        cteParts.push(
+          `matched AS MATERIALIZED (
+             SELECT i.id, i.source, i.sender_identity_id, COALESCE(i.authored_at, i.saved_at) AS ts
+             FROM items i
+             WHERE ${whereClauses.join(' AND ')}
+           )`,
+        );
+      }
       cteParts.push(
         `mp AS (
            SELECT m.id AS item_id, ip.person_id
@@ -574,7 +670,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
             .prepare(
               `SELECT ne.entity_kind, ne.target_id, ne.name, ne.source, ne.detail
                FROM names_trigram_fts nf
-               JOIN names_fts_entries ne ON ne.rowid = nf.rowid
+               CROSS JOIN names_fts_entries ne ON ne.rowid = nf.rowid
                WHERE names_trigram_fts MATCH ? ${kindSql} LIMIT ?`,
               'read_names_tri',
             )

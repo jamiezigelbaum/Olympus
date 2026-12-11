@@ -230,7 +230,9 @@ export interface SearchMatchParts {
   readonly ftsExpr: string | null;
   readonly titleSql: string | null;
   readonly titleParams: readonly SqlParam[];
+  readonly titleTrigramExpr: string | null;
   readonly folderSql: string | null;
+  readonly folderWordSql: string | null;
   readonly folderParams: readonly SqlParam[];
   readonly titleOrFolderSql: string | null;
   readonly titleOrFolderParams: readonly SqlParam[];
@@ -251,7 +253,9 @@ export function buildSearchMatchParts(
       ftsExpr,
       titleSql: null,
       titleParams: [],
+      titleTrigramExpr: null,
       folderSql: null,
+      folderWordSql: null,
       folderParams: [],
       titleOrFolderSql: null,
       titleOrFolderParams: [],
@@ -259,6 +263,9 @@ export function buildSearchMatchParts(
   }
   const titleSql = `(${alias}.title IS NOT NULL AND ${words.map(() => `INSTR(fold_text(${alias}.title), ?) > 0`).join(' AND ')})`;
   const titleParams: SqlParam[] = [...words];
+  const triWords = words.filter((w) => w.length >= 3 && /^[a-z0-9_]+$/.test(w));
+  const titleTrigramExpr =
+    triWords.length > 0 ? triWords.map((w) => `"${w.replace(/"/g, '""')}"`).join(' ') : null;
   const folderWordSql = words
     .map(
       () =>
@@ -272,7 +279,9 @@ export function buildSearchMatchParts(
     ftsExpr,
     titleSql,
     titleParams,
+    titleTrigramExpr,
     folderSql,
+    folderWordSql,
     folderParams,
     titleOrFolderSql: `(${titleSql} OR ${folderSql})`,
     titleOrFolderParams: [...titleParams, ...folderParams],
