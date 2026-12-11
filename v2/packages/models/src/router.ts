@@ -72,6 +72,74 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
 
   const cached: Record<string, MC.ModelAvailability> = {};
   const lastActive = new Map<MC.ModelJob, { spec: MC.ModelSpec | null; reason: string }>();
+
+  // Priority gate per provider: interactive calls never wait for background calls,
+  // and background calls run one at a time per provider while yielding whenever
+  // any interactive call is active (keeps single-concurrency local/Delphi servers responsive).
+  interface ProviderLane {
+    interactiveInFlight: number;
+    backgroundActive: boolean;
+    readonly bgWaiters: Array<() => void>;
+  }
+  const lanes = new Map<string, ProviderLane>();
+  const laneFor = (providerId: string): ProviderLane => {
+    let lane = lanes.get(providerId);
+    if (!lane) {
+      lane = { interactiveInFlight: 0, backgroundActive: false, bgWaiters: [] };
+      lanes.set(providerId, lane);
+    }
+    return lane;
+  };
+  const pumpBackground = (lane: ProviderLane): void => {
+    if (lane.interactiveInFlight > 0 || lane.backgroundActive) return;
+    const next = lane.bgWaiters.shift();
+    if (next) {
+      lane.backgroundActive = true;
+      next();
+    }
+  };
+  const acquireLane = async (
+    providerId: string,
+    priority: MC.ModelCallOptions['priority'],
+    signal?: AbortSignal,
+  ): Promise<() => void> => {
+    const lane = laneFor(providerId);
+    if (priority !== 'background') {
+      lane.interactiveInFlight += 1;
+      return () => {
+        lane.interactiveInFlight -= 1;
+        pumpBackground(lane);
+      };
+    }
+    if (lane.interactiveInFlight === 0 && !lane.backgroundActive) {
+      lane.backgroundActive = true;
+      return () => {
+        lane.backgroundActive = false;
+        pumpBackground(lane);
+      };
+    }
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error('aborted'));
+        return;
+      }
+      const wake = (): void => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      const onAbort = (): void => {
+        const idx = lane.bgWaiters.indexOf(wake);
+        if (idx !== -1) lane.bgWaiters.splice(idx, 1);
+        reject(new Error('aborted'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      lane.bgWaiters.push(wake);
+    });
+    return () => {
+      lane.backgroundActive = false;
+      pumpBackground(lane);
+    };
+  };
   const buildAssignment = (job: MC.ModelJob): MC.ModelJobAssignment => {
     const rec = lastActive.get(job);
     return rec
@@ -107,6 +175,12 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
       const skipped: string[] = [];
       for (const spec of chain) {
         if (signal?.aborted) await cancel(job, spec, { signal });
+        let release: (() => void) | null = null;
+        try {
+          release = await acquireLane(spec.provider, callOptions?.priority, signal);
+        } catch {
+          await cancel(job, spec, { signal });
+        }
         try {
           const result = await providerMap.get(spec.provider)!.run(job, spec, input, callOptions);
           cached[spec.short_name] = { available: true };
@@ -129,6 +203,8 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
           }
           if (signal?.aborted) await cancel(job, spec, { signal });
           await fault(job, spec);
+        } finally {
+          release?.();
         }
       }
 

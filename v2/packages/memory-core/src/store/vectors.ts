@@ -104,6 +104,15 @@ const yieldTurn = (): Promise<void> =>
     setImmediate(resolve);
   });
 
+interface FilteredVectorPageRow {
+  readonly _i_rowid: number | bigint;
+  readonly _c_idx: number;
+  readonly _c_rowid: number | bigint;
+  readonly chunk_id: string;
+  readonly item_id: string;
+  readonly embedding: unknown;
+}
+
 export async function scanVectorsPaged(
   db: SqliteDatabase,
   limits: Limits,
@@ -117,6 +126,74 @@ export async function scanVectorsPaged(
   if (params.limit <= 0) return [];
   const pageLimit = Math.max(1, limits.STORE_PAGE_ROWS);
   const built = buildItemFilterSql(params.filter, 'i');
+  const qNorm = l2Norm(params.vector);
+  const heap: RankedVectorHit[] = [];
+
+  const scoreAndPush = (chunkId: string, itemId: string, embedding: unknown): void => {
+    const bytes = toUint8Array(embedding);
+    if (!bytes || bytes.byteLength < Float32Array.BYTES_PER_ELEMENT) return;
+    const score = cosineScore(params.vector, qNorm, toFloat32View(bytes));
+    pushTopK(heap, params.limit, { chunk_id: chunkId, item_id: itemId, score });
+  };
+
+  if (built.clauses.length > 0) {
+    // Filtered scan: drive from matching items via indexed keyset seek `(i.rowid, c.chunk_index, c.rowid)`
+    // so selective filters (e.g. source, account, conversation, folder) touch only matching chunks
+    // while enforcing all live/non-Secret/member eligibility in SQL before projecting embeddings.
+    const filterWhere = built.clauses.join(' AND ');
+    const filtStmt = db.prepare(
+      `SELECT i.rowid AS _i_rowid, c.chunk_index AS _c_idx, c.rowid AS _c_rowid,
+         c.id AS chunk_id, c.item_id, c.embedding
+       FROM items i
+       CROSS JOIN chunks c ON c.item_id = i.id
+       WHERE i.status = 'live' AND i.tier != ? AND ${filterWhere}
+         AND i.rowid >= ?
+         AND c.index_version = ? AND c.embedding IS NOT NULL
+         AND (i.rowid > ? OR (c.chunk_index > ? OR (c.chunk_index = ? AND c.rowid > ?)))
+         AND NOT EXISTS (
+           SELECT 1 FROM chunk_members cm
+           JOIN items m ON m.id = cm.item_id
+           WHERE cm.chunk_id = c.id AND cm.item_id != c.item_id
+             AND (m.status != 'live' OR m.tier = ?)
+         )
+       ORDER BY i.rowid ASC, c.chunk_index ASC, c.rowid ASC
+       LIMIT ?`,
+      'read_vec_filt_page',
+    );
+    let lastItemRowid = 0;
+    let lastChunkIdx = -1;
+    let lastChunkRowid = 0;
+    for (;;) {
+      const rows = filtStmt.all<FilteredVectorPageRow>(
+        pageLimit,
+        LEVEL_SECRET,
+        ...built.params,
+        lastItemRowid,
+        params.activeVersion,
+        lastItemRowid,
+        lastChunkIdx,
+        lastChunkIdx,
+        lastChunkRowid,
+        LEVEL_SECRET,
+        pageLimit,
+      );
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        scoreAndPush(row.chunk_id, row.item_id, row.embedding);
+      }
+      if (rows.length < pageLimit) break;
+      const last = rows[rows.length - 1]!;
+      lastItemRowid = Number(last._i_rowid);
+      lastChunkIdx = Number(last._c_idx);
+      lastChunkRowid = Number(last._c_rowid);
+      await yieldTurn();
+    }
+    heap.sort((a, b) =>
+      b.score !== a.score ? b.score - a.score : a.chunk_id.localeCompare(b.chunk_id),
+    );
+    return heap;
+  }
+
   const eligible = [
     'i.id IS NOT NULL',
     "i.status = 'live'",
@@ -127,7 +204,6 @@ export async function scanVectorsPaged(
        WHERE cm.chunk_id = p.chunk_id AND cm.item_id != p.item_id
          AND (m.status != 'live' OR m.tier = ?)
      )`,
-    ...built.clauses,
   ].join(' AND ');
   const stmt = db.prepare(
     `WITH page AS MATERIALIZED (
@@ -157,8 +233,6 @@ export async function scanVectorsPaged(
     'read_vec_page',
   );
 
-  const qNorm = l2Norm(params.vector);
-  const heap: RankedVectorHit[] = [];
   let lastRowid = 0;
 
   for (;;) {
@@ -169,19 +243,11 @@ export async function scanVectorsPaged(
       pageLimit,
       LEVEL_SECRET,
       LEVEL_SECRET,
-      ...built.params,
     );
     if (rows.length === 0) break;
     for (const row of rows) {
       if (row.chunk_id === null || row.item_id === null) continue;
-      const bytes = toUint8Array(row.embedding);
-      if (!bytes || bytes.byteLength < Float32Array.BYTES_PER_ELEMENT) continue;
-      const score = cosineScore(params.vector, qNorm, toFloat32View(bytes));
-      pushTopK(heap, params.limit, {
-        chunk_id: row.chunk_id,
-        item_id: row.item_id,
-        score,
-      });
+      scoreAndPush(row.chunk_id, row.item_id, row.embedding);
     }
     const pageCount = Number(rows[0]!.page_count);
     if (pageCount < pageLimit) break;
