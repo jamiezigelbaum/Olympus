@@ -160,6 +160,9 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
       openStore(options.dataDir, {
         limits,
         secretScreen: createSecretScreen(),
+        onSlowSql: (name, durationMs) => {
+          console.error(`[olympus-engine] slow-sql ${name} ${Math.round(durationMs)}ms`);
+        },
       }),
 
     createModels: async (limits, ctx) => {

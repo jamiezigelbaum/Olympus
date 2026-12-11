@@ -222,6 +222,84 @@ export function writeChunksForItem(
     return { applied: false, reason: validation.reason, hadChunks: false };
   }
 
+  if (chunks.length > 0) {
+    const probeLimit = chunks.length + 1;
+    const existing = db
+      .prepare(
+        `SELECT id, last_item_id, chunk_index, start_char, end_char, heading, text, text_hash,
+           media_path, media_sha256
+         FROM chunks WHERE item_id = ? ORDER BY chunk_index ASC LIMIT ?`,
+        'ch_existing_anchor',
+      )
+      .all<{
+        id: string;
+        last_item_id: string | null;
+        chunk_index: number;
+        start_char: number;
+        end_char: number;
+        heading: string | null;
+        text: string;
+        text_hash: string;
+        media_path: string | null;
+        media_sha256: string | null;
+      }>(probeLimit, anchor.id, probeLimit);
+
+    const canUpdateInPlace =
+      existing.length === chunks.length &&
+      chunks.every((chunk, idx) => {
+        const ex = existing[idx]!;
+        return (
+          (chunk.id === undefined || chunk.id === ex.id) &&
+          Number(ex.chunk_index) === chunk.chunk_index &&
+          Number(ex.start_char) === chunk.start_char &&
+          Number(ex.end_char) === chunk.end_char &&
+          (ex.last_item_id ?? null) === (chunk.last_item_id ?? null) &&
+          (ex.heading ?? null) === (chunk.heading ?? null) &&
+          ex.text_hash === chunk.text_hash &&
+          ex.text === chunk.text &&
+          (ex.media_path ?? null) === (mediaPaths[idx] ?? null) &&
+          (ex.media_sha256 ?? null) === (chunk.media_sha256 ?? null)
+        );
+      });
+
+    if (canUpdateInPlace) {
+      const updChunk = db.prepare(
+        `UPDATE chunks
+         SET embedding = ?, embedding_model = ?, embedding_dim = ?, index_version = ?, created_at = ?
+         WHERE id = ?`,
+        'ch_upd_embed',
+      );
+      const delMembers = db.prepare(
+        'DELETE FROM chunk_members WHERE chunk_id = ?',
+        'ch_del_members',
+      );
+      const insMember = db.prepare(
+        'INSERT INTO chunk_members(chunk_id, item_id) VALUES (?, ?)',
+        'ch_ins_member',
+      );
+      for (let idx = 0; idx < chunks.length; idx += 1) {
+        const chunk = chunks[idx]!;
+        const cid = existing[idx]!.id;
+        updChunk.run(
+          chunk.embedding ?? null,
+          chunk.embedding_model ?? null,
+          chunk.embedding_dim ?? null,
+          chunk.index_version,
+          now,
+          cid,
+        );
+        delMembers.run(cid);
+        for (const memberId of validation.memberLists[idx]!) {
+          insMember.run(cid, memberId);
+        }
+      }
+      db.prepare('DELETE FROM embed_rechunk_owed WHERE item_id = ?', 'ch_clr_rechunk').run(
+        anchor.id,
+      );
+      return { applied: true, hadChunks: true };
+    }
+  }
+
   const del = db.prepare('DELETE FROM chunks WHERE item_id = ?', 'ch_del_anchor').run(anchor.id);
 
   if (chunks.length > 0) {
