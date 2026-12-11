@@ -32,6 +32,20 @@
         "@olympus/memory-core": "workspace:*",
       },
     },
+    "connectors/local-files": {
+      "name": "@olympus/connector-local-files",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
+    "connectors/telegram": {
+      "name": "@olympus/connector-telegram",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
     "connectors/whatsapp": {
       "name": "@olympus/connector-whatsapp",
       "version": "2.0.0-alpha.0",
@@ -98,6 +112,8 @@
         "@olympus/connector-dropbox": "workspace:*",
         "@olympus/connector-gdrive": "workspace:*",
         "@olympus/connector-gmail": "workspace:*",
+        "@olympus/connector-local-files": "workspace:*",
+        "@olympus/connector-telegram": "workspace:*",
         "@olympus/connector-whatsapp": "workspace:*",
         "@olympus/connector-x": "workspace:*",
         "@olympus/extract": "workspace:*",
@@ -326,6 +342,10 @@
     "@olympus/connector-gdrive": ["@olympus/connector-gdrive@workspace:connectors/gdrive"],
 
     "@olympus/connector-gmail": ["@olympus/connector-gmail@workspace:connectors/gmail"],
+
+    "@olympus/connector-local-files": ["@olympus/connector-local-files@workspace:connectors/local-files"],
+
+    "@olympus/connector-telegram": ["@olympus/connector-telegram@workspace:connectors/telegram"],
 
     "@olympus/connector-whatsapp": ["@olympus/connector-whatsapp@workspace:connectors/whatsapp"],
 

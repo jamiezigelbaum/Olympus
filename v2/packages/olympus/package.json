@@ -16,6 +16,8 @@
     "@olympus/connector-dropbox": "workspace:*",
     "@olympus/connector-gdrive": "workspace:*",
     "@olympus/connector-gmail": "workspace:*",
+    "@olympus/connector-local-files": "workspace:*",
+    "@olympus/connector-telegram": "workspace:*",
     "@olympus/connector-whatsapp": "workspace:*",
     "@olympus/connector-x": "workspace:*",
     "@olympus/extract": "workspace:*",

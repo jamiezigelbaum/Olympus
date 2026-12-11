@@ -781,7 +781,7 @@ describe('Olympus 2.0 real end-to-end composed engine (L15)', () => {
     await engine.policy.transact(() => ({
       write: true,
       patch: {
-        owner_direct_send_target: 'telegram:owner_123',
+        owner_direct_send_target: 'chat:owner_123',
         secure_send_mode: 'ask_me_first',
       },
       result: undefined,
@@ -875,7 +875,7 @@ describe('Olympus 2.0 real end-to-end composed engine (L15)', () => {
     expect(secondText).not.toContain('lumbar spine');
     expect(secondText).toContain('sent_to_owner');
     expect(sentBatches.length).toBe(1);
-    expect(sentBatches[0]!.channel).toBe('telegram');
+    expect(sentBatches[0]!.channel).toBe('chat');
     expect(sentBatches[0]!.to).toBe('owner_123');
     expect(sentBatches[0]!.texts.join('\n')).toContain(SECURE_TEXT);
   }, 15_000);

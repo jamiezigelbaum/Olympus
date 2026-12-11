@@ -139,7 +139,7 @@ export const OWNER_DM_CTX = {
   sessionKey: 'agent:main:main',
   runId: 'turn-owner-1',
   senderIsOwner: true,
-  deliveryContext: { channel: 'telegram', to: 'other-chat' },
+  deliveryContext: { channel: 'chat', to: 'other-chat' },
 } satisfies OpenClawPluginToolContext;
 
 export const OWNER_DM_HOOK = {

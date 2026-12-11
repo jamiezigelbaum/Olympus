@@ -5,6 +5,8 @@ import { delimiter, join } from 'node:path';
 import { dropboxConnector } from '@olympus/connector-dropbox';
 import { gdriveConnector } from '@olympus/connector-gdrive';
 import { gmailConnector } from '@olympus/connector-gmail';
+import { createLocalFilesHelperTable, localFilesConnector } from '@olympus/connector-local-files';
+import { createTelegramHelperTable, telegramConnector } from '@olympus/connector-telegram';
 import { createWhatsAppHelperTable, whatsappConnector } from '@olympus/connector-whatsapp';
 import { xConnector } from '@olympus/connector-x';
 import { createExtractRunner } from '@olympus/extract';
@@ -154,6 +156,8 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
     gmailConnector,
     dropboxConnector,
     gdriveConnector,
+    telegramConnector,
+    localFilesConnector,
   ];
   const connectorRegistry = createConnectorRegistry(connectors.map((c) => c.descriptor));
   const searchPath = options.searchPath ?? [];
@@ -241,7 +245,11 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
         const binDir = queueDeps.installBinDir ?? join(options.dataDir, 'bin');
         return createQueue({
           ...queueDeps,
-          helpers: createWhatsAppHelperTable(binDir),
+          helpers: {
+            ...createWhatsAppHelperTable(binDir),
+            ...createTelegramHelperTable(binDir),
+            ...createLocalFilesHelperTable(binDir),
+          },
         });
       },
       deps: {
