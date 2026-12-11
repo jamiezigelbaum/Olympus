@@ -135,6 +135,7 @@ export function createDropboxConnector(options: DropboxConnectorOptions = {}): C
     let [total, skipped] = [0, 0];
     try {
       let dropboxCursor = N.str((await ctx.getCursor()).dropbox_cursor);
+      const isBootstrap = !dropboxCursor;
       let didReset = false;
       for (;;) {
         const body = dropboxCursor
@@ -160,6 +161,10 @@ export function createDropboxConnector(options: DropboxConnectorOptions = {}): C
           } else if (tag === 'file') {
             const [id, name, size] = [N.str(entry.id), N.str(entry.name), N.nonNegInt(entry.size)];
             if (!id || !name) {
+              skipped += 1;
+              continue;
+            }
+            if (isBootstrap && (await ctx.isKnownExternalId(id))) {
               skipped += 1;
               continue;
             }
