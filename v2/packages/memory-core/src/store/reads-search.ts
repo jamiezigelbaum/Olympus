@@ -36,6 +36,7 @@ import {
 import { walkKeysetPages, type SqliteDatabase, type SqlParam } from './driver.ts';
 import {
   buildAccountReachFilterSql,
+  buildFtsQuery,
   buildItemFilterSql,
   buildSearchMatchParts,
   buildTrigramQuery,
@@ -103,7 +104,7 @@ function readCoverageStats(
     .get<{ pe: number | null; pj: number | null; un: number | null; pt: number | null }>(...p);
   const parked = db
     .prepare(
-      `SELECT COUNT(*) AS cnt FROM work_failures wf JOIN items i ON i.id = wf.item_id WHERE wf.parked = 1 AND ${w}`,
+      `SELECT COUNT(*) AS cnt FROM work_failures wf CROSS JOIN items i ON i.id = wf.item_id WHERE wf.parked = 1 AND ${w}`,
       'read_cov_park',
     )
     .get<{ cnt: number }>(...p);
@@ -218,13 +219,43 @@ function toCandidateKind(entityKind: string): DisambiguationCandidate['kind'] {
   return 'person';
 }
 
+function selectRareFtsOrExpr(db: SqliteDatabase, raw: string, limits: Limits): string | null {
+  const tokens = [...new Set(raw.match(/[\p{L}\p{N}_]+/gu) ?? [])].slice(
+    0,
+    limits.LIST_DEFAULT_LIMIT,
+  );
+  if (tokens.length === 0) return null;
+  if (tokens.length === 1) return buildFtsQuery(tokens[0]!, 'or');
+  const cap = Math.max(1, limits.STORE_PAGE_ROWS * 2);
+  const probe = db.prepare(
+    'SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT ?)',
+    'read_fts_df',
+  );
+  const dfs: { readonly cnt: number; readonly token: string }[] = [];
+  for (const token of tokens) {
+    const q = buildFtsQuery(token, 'and');
+    if (!q) continue;
+    const row = probe.get<{ cnt: number }>(q, cap);
+    const cnt = Number(row?.cnt ?? 0);
+    if (cnt > 0) dfs.push({ cnt, token });
+  }
+  if (dfs.length === 0) return null;
+  dfs.sort((a, b) => (a.cnt !== b.cnt ? a.cnt - b.cnt : b.token.length - a.token.length));
+  const rare = dfs.filter((d) => d.cnt < cap).slice(0, 3);
+  const chosen = rare.length > 0 ? rare : dfs.slice(0, 2);
+  return buildFtsQuery(chosen.map((d) => d.token).join(' '), 'or');
+}
+
 export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
   return {
     async searchFts(scope: ReadScope, query: StoreFtsQuery): Promise<StoreFtsResult> {
       assertMintedReadScope(scope);
       assertWithinLimit(query.limit, 'SEARCH_FTS_CANDIDATES', limits, true);
       const parts = buildSearchMatchParts(query.query, query.filter, 'i');
-      if (!parts.ftsExpr || query.limit <= 0) return { hits: [] };
+      const ftsExpr = query.match_any
+        ? selectRareFtsOrExpr(db, query.query, limits)
+        : parts.ftsExpr;
+      if (!ftsExpr || query.limit <= 0) return { hits: [] };
       const sort = query.sort ?? 'relevance';
       const limit = Math.max(1, query.limit);
       const b = parts.filterSql;
@@ -238,8 +269,8 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
       ];
       const textCols = `cel.effective_tier AS tier, ${scopedChunkTextCols(meta)}`;
       const inP: SqlParam[] = meta
-        ? [parts.ftsExpr, LEVEL_SECRET, ...b.params]
-        : [sqlMax, sqlMax, parts.ftsExpr, LEVEL_SECRET, ...b.params];
+        ? [ftsExpr, LEVEL_SECRET, ...b.params]
+        : [sqlMax, sqlMax, ftsExpr, LEVEL_SECRET, ...b.params];
       let outW = '';
       const outP: SqlParam[] = [];
       if (query.cursor) {

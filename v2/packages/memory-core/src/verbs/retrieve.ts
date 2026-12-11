@@ -121,15 +121,18 @@ export async function retrieveCandidates(
     const terms = [...new Set(trimmed.match(/[\p{L}\p{N}_]+/gu) ?? [])]
       .filter((t) => t.length > 2 && !FALLBACK_STOPWORDS.has(t.toLowerCase()))
       .slice(0, deps.limits.LIST_DEFAULT_LIMIT);
-    if (terms.length > 1) {
-      const yieldTick = () => new Promise<void>((r) => setTimeout(r, 0));
-      for (const term of terms) {
+    if (terms.length > 1 && !signal?.aborted) {
+      const f = await deps.store.searchFts(scope, {
+        query: terms.join(' '),
+        filter,
+        limit: ftsLim,
+        match_any: true,
+      });
+      ftsHits.push(...f.hits);
+      const titleTerms = [...terms].sort((a, b) => b.length - a.length).slice(0, 3);
+      for (const term of titleTerms) {
         if (signal?.aborted) break;
-        await yieldTick();
-        const f = await deps.store.searchFts(scope, { query: term, filter, limit: ftsLim });
-        await yieldTick();
         const t = await deps.store.searchTitles(scope, { query: term, filter, limit: ftsLim });
-        ftsHits.push(...f.hits);
         titleHits.push(...t.hits);
       }
     }

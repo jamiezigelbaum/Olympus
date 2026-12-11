@@ -10,7 +10,7 @@ export interface BuiltFilter {
 export const escapeLike = (raw: string): string => raw.replace(/[\\%_]/g, '\\$&');
 export const placeholders = (n: number): string => new Array<string>(n).fill('?').join(', ');
 
-export function buildFtsQuery(raw: string): string | null {
+export function buildFtsQuery(raw: string, mode: 'and' | 'or' = 'and'): string | null {
   const matches = raw.match(/[\p{L}\p{N}_]+(\*)?/gu);
   if (!matches?.length) return null;
   const parts = matches
@@ -22,7 +22,7 @@ export function buildFtsQuery(raw: string): string | null {
         : `"${t.replace(/"/g, '""')}"`,
     )
     .filter(Boolean);
-  return parts.length ? parts.join(' ') : null;
+  return parts.length ? parts.join(mode === 'or' ? ' OR ' : ' ') : null;
 }
 
 export const buildTrigramQuery = (raw: string): string | null => {

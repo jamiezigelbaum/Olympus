@@ -312,6 +312,7 @@ export interface StoreFtsQuery {
   readonly sort?: SearchSort;
   readonly limit: number;
   readonly cursor?: string;
+  readonly match_any?: boolean;
 }
 
 export interface StoreFtsHit {
