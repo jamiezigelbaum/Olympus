@@ -166,7 +166,7 @@ export async function scanVectorsPaged(
       `SELECT i.rowid AS _i_rowid, c.chunk_index AS _c_idx, c.rowid AS _c_rowid,
          c.id AS chunk_id, c.item_id, c.embedding
        FROM items i
-       CROSS JOIN chunks c ON c.item_id = i.id
+       CROSS JOIN chunks c INDEXED BY idx_chunks_item_id ON c.item_id = i.id
        WHERE i.status = 'live' AND i.tier != ? AND ${filterWhere}
          AND i.rowid >= ?
          AND c.index_version = ? AND c.embedding IS NOT NULL
