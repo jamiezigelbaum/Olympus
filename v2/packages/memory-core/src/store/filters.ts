@@ -89,7 +89,7 @@ function folderSubtreeItemPredicate(folder: string, itemAlias: string): SqlPredi
   return {
     clause:
       `${itemAlias}.id IN (` +
-      `WITH RECURSIVE root_f(id, account_id, pfx, pfx_hi) AS (` +
+      `WITH RECURSIVE root_f(id, account_id, pfx, pfx_hi) AS MATERIALIZED (` +
       `SELECT fld.id, fld.account_id, ` +
       `CASE WHEN COALESCE(NULLIF(fld.path, ''), fld.name) LIKE '/%' ` +
       `THEN LOWER(rtrim(COALESCE(NULLIF(fld.path, ''), fld.name), '/')) || '/' ELSE NULL END, ` +
@@ -99,11 +99,12 @@ function folderSubtreeItemPredicate(folder: string, itemAlias: string): SqlPredi
       `folder_sub(id) AS (` +
       `SELECT id FROM root_f ` +
       `UNION ` +
-      `SELECT c.id FROM folders c JOIN root_f r ON c.account_id = r.account_id ` +
-      `WHERE r.pfx IS NOT NULL AND ${normExpr('c')} >= r.pfx AND ${normExpr('c')} < r.pfx_hi ` +
+      `SELECT c.id FROM root_f r CROSS JOIN folders c ` +
+      `WHERE c.account_id = r.account_id AND r.pfx IS NOT NULL ` +
+      `AND ${normExpr('c')} >= r.pfx AND ${normExpr('c')} < r.pfx_hi ` +
       `UNION ` +
-      `SELECT c.id FROM folders c JOIN folder_sub s ON c.parent_folder_id = s.id) ` +
-      `SELECT ifd.item_id FROM item_folders ifd WHERE ifd.folder_id IN (SELECT id FROM folder_sub))`,
+      `SELECT c.id FROM folder_sub s CROSS JOIN folders c ON c.parent_folder_id = s.id) ` +
+      `SELECT ifd.item_id FROM folder_sub fs CROSS JOIN item_folders ifd ON ifd.folder_id = fs.id)`,
     params: rootPred.params,
   };
 }
