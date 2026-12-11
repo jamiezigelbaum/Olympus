@@ -402,8 +402,8 @@ export function walkResolvedCandidates(
     LIMIT ?`;
   const sql = buildResolverSql(
     candSql,
-    'SELECT ifd.item_id, ifd.folder_id FROM item_folders ifd JOIN cand c ON c.id = ifd.item_id',
-    'SELECT ip.item_id, ip.person_id FROM item_people ip JOIN cand c ON c.id = ip.item_id',
+    'SELECT ifd.item_id, ifd.folder_id FROM cand c CROSS JOIN item_folders ifd ON ifd.item_id = c.id',
+    'SELECT ip.item_id, ip.person_id FROM cand c CROSS JOIN item_people ip ON ip.item_id = c.id',
   );
   const sim = overrideParams(override);
   const stmt = db.prepare(sql, stmtName);
@@ -441,8 +441,8 @@ const EXPLAIN_ITEM_LEVEL_SQL = buildResolverSql(
      items.tier AS cur_tier, items.tier_source AS cur_tier_source
    FROM items
    WHERE items.id = ? AND items.status = 'live' AND items.tier != ?`,
-  'SELECT ifd.item_id, ifd.folder_id FROM item_folders ifd JOIN cand c ON c.id = ifd.item_id',
-  'SELECT ip.item_id, ip.person_id FROM item_people ip JOIN cand c ON c.id = ip.item_id',
+  'SELECT ifd.item_id, ifd.folder_id FROM cand c CROSS JOIN item_folders ifd ON ifd.item_id = c.id',
+  'SELECT ip.item_id, ip.person_id FROM cand c CROSS JOIN item_people ip ON ip.item_id = c.id',
   true,
 );
 
