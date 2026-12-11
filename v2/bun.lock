@@ -11,6 +11,27 @@
         "typescript": "^5.9.3",
       },
     },
+    "connectors/dropbox": {
+      "name": "@olympus/connector-dropbox",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
+    "connectors/gdrive": {
+      "name": "@olympus/connector-gdrive",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
+    "connectors/gmail": {
+      "name": "@olympus/connector-gmail",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
     "connectors/whatsapp": {
       "name": "@olympus/connector-whatsapp",
       "version": "2.0.0-alpha.0",
@@ -74,6 +95,9 @@
       "dependencies": {
         "@cfworker/json-schema": "4.1.8",
         "@modelcontextprotocol/sdk": "^1.32.2",
+        "@olympus/connector-dropbox": "workspace:*",
+        "@olympus/connector-gdrive": "workspace:*",
+        "@olympus/connector-gmail": "workspace:*",
         "@olympus/connector-whatsapp": "workspace:*",
         "@olympus/connector-x": "workspace:*",
         "@olympus/extract": "workspace:*",
@@ -296,6 +320,12 @@
     "@noble/hashes": ["@noble/hashes@2.4.0", "", {}, "sha512-X5XaVWZIBCT7HHZGm5I7ZQXDwLG+bGXuSrMQAW+7Zvl87h1kmc1ZB1VSRJcpUfoUrGQp4Fkoxm5kZ+Ms+aW+eA=="],
 
     "@noble/post-quantum": ["@noble/post-quantum@0.7.1", "", { "dependencies": { "@noble/ciphers": "2.4.0", "@noble/curves": "2.4.0", "@noble/hashes": "2.4.0" } }, "sha512-+P9981IiAnVh+rmcubozzVwrEy3XsN/tMhTnvsjV9VDaYpOnNCqWqKo2FLWxbu92YHfjGIlE5XnW175UK+ln+Q=="],
+
+    "@olympus/connector-dropbox": ["@olympus/connector-dropbox@workspace:connectors/dropbox"],
+
+    "@olympus/connector-gdrive": ["@olympus/connector-gdrive@workspace:connectors/gdrive"],
+
+    "@olympus/connector-gmail": ["@olympus/connector-gmail@workspace:connectors/gmail"],
 
     "@olympus/connector-whatsapp": ["@olympus/connector-whatsapp@workspace:connectors/whatsapp"],
 

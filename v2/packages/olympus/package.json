@@ -13,6 +13,9 @@
   "dependencies": {
     "@cfworker/json-schema": "4.1.8",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@olympus/connector-dropbox": "workspace:*",
+    "@olympus/connector-gdrive": "workspace:*",
+    "@olympus/connector-gmail": "workspace:*",
     "@olympus/connector-whatsapp": "workspace:*",
     "@olympus/connector-x": "workspace:*",
     "@olympus/extract": "workspace:*",

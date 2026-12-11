@@ -5,7 +5,7 @@
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { argv as procArgv, env as hostEnv, platform as hostPlatform } from 'node:process';
-import { DataFolderLockedError, holdDataFolder } from '@olympus/lifecycle';
+import { createCredentialStore, DataFolderLockedError, holdDataFolder } from '@olympus/lifecycle';
 import { loadLimitsFromDataDir, type Account, type Store } from '@olympus/memory-core';
 import { createSecretScreen } from '@olympus/memory-core/secrets';
 import { openStore as defaultOpenStore } from '@olympus/memory-core/store';
@@ -16,6 +16,7 @@ import { backupV1Root, validateMigrationFolders } from './write/backup.ts';
 import { accountKey, writeSourceBatch } from './write/items.ts';
 import { writePeoplePage } from './write/people.ts';
 import { writeStaticOwnerRules } from './write/rules.ts';
+import { copyV1OAuthSignIns } from './write/sign-ins.ts';
 import {
   emptyMigrationCounts,
   type MigrationOptions,
@@ -142,9 +143,11 @@ async function runCli(): Promise<void> {
   const argv = procArgv.slice(2);
   const flags = new Map<string, string>();
   let verifyOnly = false;
+  let copySignInsOnly = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
     if (arg === '--verify-only') verifyOnly = true;
+    else if (arg === '--copy-sign-ins') copySignInsOnly = true;
     else if (arg.startsWith('--') && argv[i + 1]) flags.set(arg, resolve(argv[++i]!));
   }
   const home = homedir();
@@ -153,6 +156,26 @@ async function runCli(): Promise<void> {
     { ...(dataDirFlag ? { dataDir: dataDirFlag } : {}) },
     { platform: hostPlatform === 'darwin' ? 'darwin' : 'linux', home, env: hostEnv },
   );
+  if (copySignInsOnly) {
+    const ownerConfigDir = flags.get('--owner-config-dir');
+    if (!ownerConfigDir) {
+      throw new Error('migrate-v1 --copy-sign-ins requires --owner-config-dir');
+    }
+    holdDataFolder(install.dataDir);
+    const { values: limits } = await loadLimitsFromDataDir(install.dataDir);
+    const store = await defaultOpenStore(install.dataDir, {
+      limits,
+      secretScreen: createSecretScreen(),
+    });
+    const credentials = await createCredentialStore({ dataDir: install.dataDir, limits });
+    try {
+      const result = await copyV1OAuthSignIns({ ownerConfigDir, store, credentials });
+      console.log(JSON.stringify(result));
+    } finally {
+      await store.close();
+    }
+    return;
+  }
   const [root, workDir, backupDir] = [
     flags.get('--root'),
     flags.get('--work-dir'),

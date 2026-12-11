@@ -7,9 +7,9 @@ describe('folder subtree filtering and dated-first authored sort', () => {
     'folder filter walks slash-delimited path subtrees without sibling collisions or LIKE wildcard leaks',
     async (store) => {
       const acct = await store.upsertAccount({
-        source: 'dropbox',
+        source: 'files-a',
         external_account_id: 'main',
-        display_name: 'Dropbox Main',
+        display_name: 'Files Main',
       });
 
       const fWork = await store.upsertFolder({
@@ -45,7 +45,7 @@ describe('folder subtree filtering and dated-first authored sort', () => {
 
       const base = {
         account_id: acct.id,
-        source: 'dropbox',
+        source: 'files-a',
         part: 'files',
         media_kind: 'document' as const,
         message_kind: 'message' as const,
@@ -111,7 +111,7 @@ describe('folder subtree filtering and dated-first authored sort', () => {
 
       // 1. Subtree match on /2 Areas/Work includes direct + subfolders, excludes /Work2 and /Work-Archive
       const listed = await store.listItems(scope, {
-        filter: { source: 'dropbox', folder: fWork.id },
+        filter: { source: 'files-a', folder: fWork.id },
         sort: 'newest_authored',
         limit: 10,
       });
@@ -127,7 +127,7 @@ describe('folder subtree filtering and dated-first authored sort', () => {
 
       // 2. Underscore in _inbox does NOT act as a SQL LIKE wildcard (must NOT match Xinbox!)
       const inboxOnly = await store.listItems(scope, {
-        filter: { source: 'dropbox', folder: fInbox.id },
+        filter: { source: 'files-a', folder: fInbox.id },
         sort: 'newest_authored',
         limit: 10,
       });
@@ -137,19 +137,19 @@ describe('folder subtree filtering and dated-first authored sort', () => {
       );
 
       // 3. countItems respects subtree
-      const cnt = await store.countItems(scope, { source: 'dropbox', folder: '/2 Areas/Work' });
+      const cnt = await store.countItems(scope, { source: 'files-a', folder: '/2 Areas/Work' });
       assert.equal(cnt.exact_count, 4);
 
       // 4. Keyset pagination across dated -> undated boundary (limit=2) returns exact 4 unique items in order
       const p1 = await store.listItems(scope, {
-        filter: { source: 'dropbox', folder: fWork.id },
+        filter: { source: 'files-a', folder: fWork.id },
         sort: 'newest_authored',
         limit: 2,
       });
       assert.equal(p1.items.length, 2);
       assert.ok(p1.next_cursor);
       const p2 = await store.listItems(scope, {
-        filter: { source: 'dropbox', folder: fWork.id },
+        filter: { source: 'files-a', folder: fWork.id },
         sort: 'newest_authored',
         limit: 2,
         cursor: p1.next_cursor!,
@@ -163,7 +163,7 @@ describe('folder subtree filtering and dated-first authored sort', () => {
 
       // 5. oldest_authored also puts dated items before undated items
       const oldest = await store.listItems(scope, {
-        filter: { source: 'dropbox', folder: fWork.id },
+        filter: { source: 'files-a', folder: fWork.id },
         sort: 'oldest_authored',
         limit: 10,
       });
@@ -176,9 +176,9 @@ describe('folder subtree filtering and dated-first authored sort', () => {
     'folder filter walks recursive parent_folder_id trees for non-path folders',
     async (store) => {
       const acct = await store.upsertAccount({
-        source: 'gdrive',
+        source: 'docs-b',
         external_account_id: 'main',
-        display_name: 'Google Drive Main',
+        display_name: 'Docs Main',
       });
 
       const root = await store.upsertFolder({
@@ -207,7 +207,7 @@ describe('folder subtree filtering and dated-first authored sort', () => {
       const mk = (ext: string, folderId: string, t: number) =>
         store.upsertItem({
           account_id: acct.id,
-          source: 'gdrive',
+          source: 'docs-b',
           part: 'docs',
           external_id: ext,
           media_kind: 'document',
@@ -224,7 +224,7 @@ describe('folder subtree filtering and dated-first authored sort', () => {
       await mk('doc-other', other.id, 4000);
 
       const res = await store.listItems(high, {
-        filter: { source: 'gdrive', folder: root.id },
+        filter: { source: 'docs-b', folder: root.id },
         sort: 'newest_authored',
         limit: 10,
       });

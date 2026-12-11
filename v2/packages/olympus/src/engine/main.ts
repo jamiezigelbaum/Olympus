@@ -2,6 +2,9 @@
 
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
+import { dropboxConnector } from '@olympus/connector-dropbox';
+import { gdriveConnector } from '@olympus/connector-gdrive';
+import { gmailConnector } from '@olympus/connector-gmail';
 import { createWhatsAppHelperTable, whatsappConnector } from '@olympus/connector-whatsapp';
 import { xConnector } from '@olympus/connector-x';
 import { createExtractRunner } from '@olympus/extract';
@@ -145,7 +148,13 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
   readonly deps: EngineDependencies;
   readonly stopRunners: () => Promise<void>;
 } {
-  const connectors = options.connectors ?? [xConnector, whatsappConnector];
+  const connectors = options.connectors ?? [
+    xConnector,
+    whatsappConnector,
+    gmailConnector,
+    dropboxConnector,
+    gdriveConnector,
+  ];
   const connectorRegistry = createConnectorRegistry(connectors.map((c) => c.descriptor));
   const searchPath = options.searchPath ?? [];
   const supervisors: LocalRunnerSupervisor[] = [];

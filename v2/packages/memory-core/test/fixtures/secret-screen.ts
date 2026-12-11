@@ -74,14 +74,14 @@ export class SeededRng {
 
 const CANARIES = [
   ['chat.messages', 'wa-secure-canary-1', 10],
-  ['gmail.email', 'gm-secure-canary-1', 10],
-  ['google_drive.docs', 'gd-secure-canary-1', 10],
-  ['dropbox.files', 'db-secure-canary-1', 10],
-  ['evernote.notes', 'ev-secure-canary-1', 10],
+  ['mail.email', 'gm-secure-canary-1', 10],
+  ['cloud_docs.docs', 'gd-secure-canary-1', 10],
+  ['cloud_files.files', 'db-secure-canary-1', 10],
+  ['notes.notes', 'ev-secure-canary-1', 10],
   ['local.files', 'lf-secure-canary-1', 10],
   ['chat.messages', 'wa-secret-canary-1', 30],
-  ['gmail.email', 'gm-secret-canary-1', 30],
-  ['dropbox.files', 'db-secret-canary-1', 30],
+  ['mail.email', 'gm-secret-canary-1', 30],
+  ['cloud_files.files', 'db-secret-canary-1', 30],
   ['local.files', 'lf-secret-canary-1', 30],
 ] as const;
 

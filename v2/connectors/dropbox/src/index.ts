@@ -1,0 +1,225 @@
+// Dropbox Connector: files part (OAuth 2.0 + PKCE, recursive list_folder cursors, 409 reset recovery).
+// Declarative OAuth 2.0 + PKCE (no sign-in methods, never handles credentials, never calls fetch).
+import type * as Core from '@olympus/memory-core';
+import * as N from './normalize.ts';
+
+export { encodeDropboxApiArg, TEXT_INLINE_MAX_BYTES } from './normalize.ts';
+
+const PART = 'files';
+const API_BASE = 'https://api.dropboxapi.com/2';
+const CONTENT_BASE = 'https://content.dropboxapi.com/2';
+const DEFAULT_PAGE_SIZE = 200;
+const LIST_MAX_LIMIT = 2_000;
+
+export const DROPBOX_SOURCE_DESCRIPTOR: Core.SourceDescriptor =
+  Object.freeze<Core.SourceDescriptor>({
+    sourceId: 'dropbox',
+    displayName: 'Dropbox',
+    logoSvg:
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">' +
+      '<path d="M6 2 0 6l6 4 6-4-6-4zm12 0-6 4 6 4 6-4-6-4zM0 14l6 4 6-4-6-4-6 4zm' +
+      '18-4-6 4 6 4 6-4-6-4zM6 19.2l6 3.8 6-3.8-6-3.8-6 3.8z"/></svg>',
+    auth: {
+      kind: 'oauth2',
+      pkce: true,
+      clientAuth: 'body',
+      authUrl: 'https://www.dropbox.com/oauth2/authorize',
+      tokenUrl: 'https://api.dropboxapi.com/oauth2/token',
+      revocationUrl: 'https://api.dropboxapi.com/2/auth/token/revoke',
+      scopes: ['files.metadata.read', 'files.content.read', 'sharing.read', 'account_info.read'],
+      extraAuthParams: { token_access_type: 'offline' },
+    },
+    http: { signed: ['https://api.dropboxapi.com', 'https://content.dropboxapi.com'] },
+    capabilities: {
+      folders: true,
+      conversations: false,
+      labels: false,
+      senders: false,
+      media: true,
+      children: false,
+    },
+    ruleGroupings: ['source', 'account', 'folder', 'item'],
+    parts: [
+      {
+        partId: PART,
+        displayName: 'Files',
+        recordKind: 'document',
+        freshness: { mode: 'on_ask', scheduledIntervalLimit: 'SYNC_INTERVAL_FREQUENT_MS' },
+        costModel: { kind: 'free' },
+      },
+    ],
+  });
+
+export type DropboxConnectorOptions = {
+  readonly apiBaseUrl?: string;
+  readonly contentBaseUrl?: string;
+  readonly pageSize?: number;
+};
+type Ctx = Core.ConnectorContext;
+type HttpFail = Exclude<Core.ConnectorHttpResponse, { readonly outcome: 'ok' }>;
+const FAIL = Symbol('dropbox-sync-fail');
+type FailBox = { readonly [FAIL]: HttpFail };
+const isFail = (e: unknown): e is FailBox => Boolean(e && typeof e === 'object' && FAIL in e);
+const bad = (message: string, status = 0): FailBox => ({
+  [FAIL]: { outcome: 'item_bad', status, message },
+});
+const aborted = (): FailBox => ({
+  [FAIL]: { outcome: 'transient', status: null, message: 'Aborted' },
+});
+function isCursorReset(res: Core.ConnectorHttpResponse): boolean {
+  if (res.status !== 409) return false;
+  if (res.outcome === 'ok') return res.bodyText.toLowerCase().includes('reset');
+  if (res.outcome !== 'item_bad') return false;
+  const msg = res.message.trim();
+  return msg.toLowerCase().includes('reset') || /^request rejected \(409\)$/i.test(msg);
+}
+export function createDropboxConnector(options: DropboxConnectorOptions = {}): Core.Connector {
+  const apiBase = (options.apiBaseUrl ?? API_BASE).replace(/\/+$/, '');
+  const contentBase = (options.contentBaseUrl ?? CONTENT_BASE).replace(/\/+$/, '');
+  const [apiOrigin, contentOrigin] = [new URL(apiBase).origin, new URL(contentBase).origin];
+  const signed = apiOrigin === contentOrigin ? [apiOrigin] : [apiOrigin, contentOrigin];
+  const def = DROPBOX_SOURCE_DESCRIPTOR.http?.signed;
+  const descriptor: Core.SourceDescriptor =
+    signed.length === 2 && signed[0] === def?.[0] && signed[1] === def?.[1]
+      ? DROPBOX_SOURCE_DESCRIPTOR
+      : Object.freeze({
+          ...DROPBOX_SOURCE_DESCRIPTOR,
+          http: Object.freeze({ signed: Object.freeze(signed) }),
+        });
+  const pageSize = Math.max(
+    1,
+    Math.min(Math.floor(options.pageSize ?? DEFAULT_PAGE_SIZE), LIST_MAX_LIMIT),
+  );
+  async function postApi(ctx: Ctx, path: string, body: string) {
+    if (ctx.signal.aborted) throw aborted();
+    return ctx.http({
+      method: 'POST',
+      url: `${apiBase}/${path}`,
+      headers: { 'Content-Type': 'application/json' },
+      body,
+      signal: ctx.signal,
+    });
+  }
+  async function identify(ctx: Ctx): Promise<Core.ConnectorAccountIdentity> {
+    try {
+      const res = await postApi(ctx, 'users/get_current_account', 'null');
+      if (res.outcome !== 'ok') throw { [FAIL]: res } as FailBox;
+      const payload = N.parseJson(res.bodyText);
+      const account = payload ? N.parseAccount(payload) : null;
+      if (!account) throw bad('Invalid Dropbox account response', res.status);
+      return account;
+    } catch (e) {
+      if (!isFail(e)) throw e;
+      throw new Error(`Dropbox identify failed (${e[FAIL].outcome}): ${e[FAIL].message}`);
+    }
+  }
+  async function downloadText(ctx: Ctx, fileId: string): Promise<string | undefined> {
+    if (ctx.signal.aborted) throw aborted();
+    const res = await ctx.http({
+      method: 'POST',
+      url: `${contentBase}/files/download`,
+      headers: { 'Dropbox-API-Arg': N.encodeDropboxApiArg({ path: fileId }) },
+      signal: ctx.signal,
+    });
+    if (res.outcome === 'ok') return res.bodyText;
+    if (res.outcome === 'item_bad') return undefined;
+    throw { [FAIL]: res } as FailBox;
+  }
+  async function sync(ctx: Ctx): Promise<Core.ConnectorSyncResult> {
+    if (ctx.partId !== PART) {
+      return { outcome: 'item_bad', items_emitted: 0, message: `Unsupported part: ${ctx.partId}` };
+    }
+    const maxExtractBytes = ctx.limits.EXTRACT_MAX_FILE_BYTES;
+    const maxBatch = Math.max(1, ctx.limits.PUSH_BATCH_MAX_ITEMS);
+    const listLimit = Math.max(1, Math.min(pageSize, maxBatch));
+    let [total, skipped] = [0, 0];
+    try {
+      let dropboxCursor = N.str((await ctx.getCursor()).dropbox_cursor);
+      let didReset = false;
+      for (;;) {
+        const body = dropboxCursor
+          ? JSON.stringify({ cursor: dropboxCursor })
+          : JSON.stringify({ path: '', recursive: true, include_deleted: true, limit: listLimit });
+        const path = dropboxCursor ? 'files/list_folder/continue' : 'files/list_folder';
+        const res = await postApi(ctx, path, body);
+        if (dropboxCursor && isCursorReset(res) && !didReset) {
+          didReset = true;
+          dropboxCursor = undefined;
+          continue;
+        }
+        if (res.outcome !== 'ok') throw { [FAIL]: res } as FailBox;
+        const payload = N.parseJson(res.bodyText);
+        const page = payload ? N.parseListPage(payload) : null;
+        if (!page) throw bad('Invalid Dropbox list_folder response', res.status);
+        const folders = new Map<string, Core.NormalizedFolder>();
+        const items: Core.NormalizedItem[] = [];
+        for (const entry of page.entries) {
+          const tag = N.str(entry['.tag']);
+          if (tag === 'folder') {
+            N.normalizeFolderEntry(entry, folders);
+          } else if (tag === 'file') {
+            const [id, name, size] = [N.str(entry.id), N.str(entry.name), N.nonNegInt(entry.size)];
+            if (!id || !name) {
+              skipped += 1;
+              continue;
+            }
+            const bodyText =
+              entry.is_downloadable !== false && N.isInlineTextFile(name, size)
+                ? await downloadText(ctx, id)
+                : undefined;
+            const item = N.buildFileItem(
+              entry,
+              PART,
+              contentBase,
+              maxExtractBytes,
+              ctx.nowMs(),
+              folders,
+              bodyText,
+            );
+            if (item) items.push(item);
+            else skipped += 1;
+          } else if (tag === 'deleted') {
+            const tomb = N.buildDeletedItem(entry, PART, ctx.nowMs());
+            if (tomb) items.push(tomb);
+            else skipped += 1;
+          }
+        }
+        const folderList = [...folders.values()];
+        for (let i = 0; i + maxBatch < folderList.length; i += maxBatch) {
+          await ctx.emit({ folders: folderList.slice(i, i + maxBatch), items: [], done: false });
+        }
+        const rem =
+          folderList.length > maxBatch
+            ? folderList.slice(folderList.length - (folderList.length % maxBatch || maxBatch))
+            : folderList;
+        await ctx.emit({
+          ...(rem.length > 0 ? { folders: rem } : {}),
+          items,
+          cursor: { dropbox_cursor: page.cursor },
+          done: !page.hasMore,
+        });
+        total += items.length;
+        dropboxCursor = page.cursor;
+        if (!page.hasMore) break;
+      }
+      return {
+        outcome: 'ok',
+        items_emitted: total,
+        ...(skipped ? { items_skipped: skipped } : {}),
+      };
+    } catch (e) {
+      if (!isFail(e)) throw e;
+      const { outcome, message } = e[FAIL];
+      const retry = outcome === 'rate_limited' ? { retry_after_ms: e[FAIL].retryAfterMs } : {};
+      return {
+        outcome,
+        items_emitted: total,
+        ...(skipped ? { items_skipped: skipped } : {}),
+        message,
+        ...retry,
+      };
+    }
+  }
+  return { descriptor, sync, identify };
+}
+export const dropboxConnector: Core.Connector = createDropboxConnector();
