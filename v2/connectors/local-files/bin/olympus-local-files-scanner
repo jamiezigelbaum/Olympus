@@ -47,15 +47,29 @@ def main() -> int:
 
     roots_raw = os.environ.get("OLYMPUS_LOCAL_FILES_ROOTS_JSON", "").strip()
     roots: list[str] = []
+    excludes: list[str] = []
     if roots_raw:
         try:
             parsed = json.loads(roots_raw)
-            if isinstance(parsed, list):
+            if isinstance(parsed, dict):
+                raw_roots = parsed.get("roots") or []
+                raw_excl = parsed.get("exclude") or []
+                if isinstance(raw_roots, list):
+                    roots = [str(r).strip() for r in raw_roots if isinstance(r, str) and str(r).strip()]
+                if isinstance(raw_excl, list):
+                    excludes = [os.path.realpath(str(Path(e).expanduser())) for e in raw_excl if isinstance(e, str) and str(e).strip()]
+            elif isinstance(parsed, list):
                 roots = [str(r).strip() for r in parsed if isinstance(r, str) and str(r).strip()]
             elif isinstance(parsed, str) and parsed.strip():
                 roots = [parsed.strip()]
         except Exception:
             roots = []
+
+    def is_excluded(p: str) -> bool:
+        for ex in excludes:
+            if p == ex or p.startswith(ex + os.sep):
+                return True
+        return False
 
     if not roots:
         sys.stdout.write(json.dumps({"status": "no_roots", "no_roots": True}) + "\n")
@@ -86,8 +100,13 @@ def main() -> int:
             continue
         root_real = os.path.realpath(str(root_path))
         for dirpath, dirnames, filenames in os.walk(root_real, followlinks=False):
+            if is_excluded(dirpath):
+                dirnames[:] = []
+                continue
             dirnames[:] = sorted(
-                d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")
+                d
+                for d in dirnames
+                if d not in SKIP_DIRS and not d.startswith(".") and not is_excluded(os.path.join(dirpath, d))
             )
             for fname in sorted(filenames):
                 if fname.startswith("."):
