@@ -11,6 +11,7 @@ const MIGRATION_FILES = [
   '0001_schema.sql',
   '0002_chunks_last_item_index.sql',
   '0003_read_perf_indexes.sql',
+  '0004_fix_embed_trigger_join.sql',
 ] as const;
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'migrations');
 const STRONG_KINDS_SQL = STRONG_IDENTITY_KINDS.map((k) => `'${k.replace(/'/g, "''")}'`).join(', ');
