@@ -164,6 +164,8 @@ export async function runJudgeStage(ctx: StageContext): Promise<boolean> {
   });
 }
 
+const BACKGROUND_EMBED_SLICE = 4; // number-ok: keeps each background embed call short so interactive searches preempt at the router lane
+
 export async function runEmbedStage(ctx: StageContext): Promise<boolean> {
   const items: WorkerEmbedItem[] = (await loadPending(ctx, 'embed'))
     .filter(
@@ -195,20 +197,37 @@ export async function runEmbedStage(ctx: StageContext): Promise<boolean> {
           chatStretchMaxMessages: ctx.limits.CHAT_STRETCH_MAX_MESSAGES,
           chatStretchMaxGapMs: ctx.limits.CHAT_STRETCH_MAX_GAP_MS,
         },
-        async (drafts) => ({
-          drafts,
-          modelRes: await ctx.models.run(
-            'embed',
-            {
-              items: drafts.map((d) => ({
-                id: d.embedId,
-                text: d.text,
-                task: 'document' as const,
-              })),
+        async (drafts) => {
+          const allVectors: Array<{
+            readonly id: string;
+            readonly vector: Float32Array;
+            readonly dim: number;
+          }> = [];
+          let modelShortName = '';
+          for (let i = 0; i < drafts.length; i += BACKGROUND_EMBED_SLICE) {
+            const slice = drafts.slice(i, i + BACKGROUND_EMBED_SLICE);
+            const res = await ctx.models.run(
+              'embed',
+              {
+                items: slice.map((d) => ({
+                  id: d.embedId,
+                  text: d.text,
+                  task: 'document' as const,
+                })),
+              },
+              { signal: ctx.signal, priority: 'background' },
+            );
+            modelShortName = res.model_short_name;
+            allVectors.push(...res.output.vectors);
+          }
+          return {
+            drafts,
+            modelRes: {
+              model_short_name: modelShortName,
+              output: { vectors: allVectors },
             },
-            { signal: ctx.signal, priority: 'background' },
-          ),
-        }),
+          };
+        },
         ctx.signal,
       );
       const vecs = new Map(out.modelRes.output.vectors.map((v) => [v.id, v]));

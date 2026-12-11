@@ -2,7 +2,12 @@
 // request function (find row -> host -> auth -> token rule -> body -> proof -> handler).
 // No handler sees the token; no owner data leaves the engine except through a single call to Gate.
 
-import type { Limits, SurfaceTokenRecord, TurnFacts } from '@olympus/memory-core';
+import {
+  isModelCallError,
+  type Limits,
+  type SurfaceTokenRecord,
+  type TurnFacts,
+} from '@olympus/memory-core';
 import {
   EngineApiError,
   type Gate,
@@ -667,7 +672,49 @@ export function createEngineRouter(
         }
         return errorResponse(err.code, err.message, err.detail);
       }
-      console.error('[olympus-engine] unexpected error on', matched?.pattern ?? 'request');
+      if (isModelCallError(err)) {
+        console.error(
+          '[olympus-engine] model error on',
+          matched?.pattern ?? 'request',
+          err.kind,
+          err.model_short_name,
+        );
+        if (err.kind === 'cap_reached') {
+          return errorResponse('spending_cap_reached', FIXED_ERROR_MESSAGES.spending_cap_reached);
+        }
+        return errorResponse(
+          'engine_unavailable',
+          matched?.errorPolicy === 'code_only'
+            ? FIXED_ERROR_MESSAGES.engine_unavailable
+            : err.message,
+        );
+      }
+      if (
+        err instanceof RangeError ||
+        (err instanceof Error &&
+          (err.message.startsWith('Invalid ') ||
+            err.message.startsWith('call_id does not match')))
+      ) {
+        const safeMsg = err.message.startsWith('call_id does not match')
+          ? 'call_id does not match caller scope or input'
+          : err.message;
+        return errorResponse(
+          'bad_request',
+          matched?.errorPolicy === 'code_only' ? FIXED_ERROR_MESSAGES.bad_request : safeMsg,
+        );
+      }
+      const errTag = err instanceof Error ? err.name : typeof err;
+      const rawCode =
+        err && typeof err === 'object' && 'code' in err
+          ? (err as { readonly code?: unknown }).code
+          : undefined;
+      const safeCode =
+        typeof rawCode === 'string' && /^[a-zA-Z0-9_.-]{1,40}$/.test(rawCode) ? rawCode : null;
+      console.error(
+        '[olympus-engine] unexpected error on',
+        matched?.pattern ?? 'request',
+        safeCode ? `${errTag}:${safeCode}` : errTag,
+      );
       return errorResponse('internal_error', FIXED_ERROR_MESSAGES.internal_error);
     }
   };

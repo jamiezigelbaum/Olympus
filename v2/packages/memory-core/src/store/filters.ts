@@ -156,9 +156,15 @@ function buildContainerFilterSql(
   if (filter.conversation_query !== undefined) {
     const pred = conversationQueryPredicate(filter.conversation_query, 'cq');
     if (pred) {
-      const link =
-        target === 'item' ? `cq.id = ${alias}.conversation_id` : `cq.account_id = ${alias}.id`;
-      clauses.push(`EXISTS (SELECT 1 FROM conversations cq WHERE ${link} AND ${pred.clause})`);
+      if (target === 'item') {
+        clauses.push(
+          `${alias}.conversation_id IN (SELECT cq.id FROM conversations cq WHERE ${pred.clause})`,
+        );
+      } else {
+        clauses.push(
+          `EXISTS (SELECT 1 FROM conversations cq WHERE cq.account_id = ${alias}.id AND ${pred.clause})`,
+        );
+      }
       params.push(...pred.params);
     }
   }
@@ -199,16 +205,45 @@ export function buildItemFilterSql(filter?: ItemFilter, alias = 'i'): BuiltFilte
   if (filter.person !== undefined) {
     const p = filter.person;
     clauses.push(
-      `(EXISTS (SELECT 1 FROM item_people ip JOIN people per ON per.id = ip.person_id LEFT JOIN identities pid ON pid.person_id = per.id WHERE ip.item_id = ${alias}.id AND (per.id = ? OR LOWER(per.display_name) = LOWER(?) OR LOWER(COALESCE(pid.display_name, '')) = LOWER(?) OR LOWER(COALESCE(pid.value_norm, '')) = LOWER(?))) OR EXISTS (SELECT 1 FROM identities sid JOIN people sp ON sp.id = sid.person_id WHERE sid.id = ${alias}.sender_identity_id AND (sp.id = ? OR LOWER(sp.display_name) = LOWER(?) OR LOWER(COALESCE(sid.display_name, '')) = LOWER(?) OR LOWER(sid.value_norm) = LOWER(?))))`,
+      `${alias}.id IN (` +
+        `WITH matched_p(id) AS MATERIALIZED (` +
+        `SELECT per.id FROM people per WHERE per.id = ? OR LOWER(per.display_name) = LOWER(?) ` +
+        `UNION ` +
+        `SELECT pid.person_id FROM identities pid JOIN people sp ON sp.id = pid.person_id ` +
+        `WHERE LOWER(COALESCE(pid.display_name, '')) = LOWER(?) OR LOWER(pid.value_norm) = LOWER(?)` +
+        `), matched_sid(id) AS MATERIALIZED (` +
+        `SELECT sid.id FROM matched_p mp CROSS JOIN identities sid ON sid.person_id = mp.id` +
+        `) ` +
+        `SELECT ip.item_id FROM matched_p mp CROSS JOIN item_people ip ON ip.person_id = mp.id ` +
+        `UNION ` +
+        `SELECT i2.id FROM matched_sid ms CROSS JOIN items i2 ON i2.sender_identity_id = ms.id ` +
+        `WHERE i2.status = 'live' AND i2.tier != ?` +
+        `)`,
     );
-    params.push(p, p, p, p, p, p, p, p);
+    params.push(p, p, p, p, LEVEL_SECRET);
   }
   if (filter.author !== undefined) {
     const a = filter.author;
     clauses.push(
-      `(EXISTS (SELECT 1 FROM identities sid JOIN people sp ON sp.id = sid.person_id WHERE sid.id = ${alias}.sender_identity_id AND (sid.id = ? OR sp.id = ? OR LOWER(sp.display_name) = LOWER(?) OR LOWER(COALESCE(sid.display_name, '')) = LOWER(?) OR LOWER(sid.value_norm) = LOWER(?))) OR EXISTS (SELECT 1 FROM item_people ip JOIN people per ON per.id = ip.person_id LEFT JOIN identities pid ON pid.person_id = per.id WHERE ip.item_id = ${alias}.id AND ip.role = 'sender' AND (per.id = ? OR LOWER(per.display_name) = LOWER(?) OR LOWER(COALESCE(pid.display_name, '')) = LOWER(?) OR LOWER(COALESCE(pid.value_norm, '')) = LOWER(?))))`,
+      `${alias}.id IN (` +
+        `WITH matched_p(id) AS MATERIALIZED (` +
+        `SELECT per.id FROM people per WHERE per.id = ? OR LOWER(per.display_name) = LOWER(?) ` +
+        `UNION ` +
+        `SELECT pid.person_id FROM identities pid JOIN people sp ON sp.id = pid.person_id ` +
+        `WHERE LOWER(COALESCE(pid.display_name, '')) = LOWER(?) OR LOWER(pid.value_norm) = LOWER(?)` +
+        `), matched_sid(id) AS MATERIALIZED (` +
+        `SELECT sid.id FROM identities sid JOIN people sp ON sp.id = sid.person_id ` +
+        `WHERE sid.id = ? OR sp.id = ? OR LOWER(sp.display_name) = LOWER(?) ` +
+        `OR LOWER(COALESCE(sid.display_name, '')) = LOWER(?) OR LOWER(sid.value_norm) = LOWER(?)` +
+        `) ` +
+        `SELECT i2.id FROM matched_sid ms CROSS JOIN items i2 ON i2.sender_identity_id = ms.id ` +
+        `WHERE i2.status = 'live' AND i2.tier != ? ` +
+        `UNION ` +
+        `SELECT ip.item_id FROM matched_p mp CROSS JOIN item_people ip ON ip.person_id = mp.id ` +
+        `WHERE ip.role = 'sender'` +
+        `)`,
     );
-    params.push(a, a, a, a, a, a, a, a, a);
+    params.push(a, a, a, a, a, a, a, a, a, LEVEL_SECRET);
   }
   if (filter.from_me !== undefined) {
     clauses.push(`${alias}.is_from_me = ?`);

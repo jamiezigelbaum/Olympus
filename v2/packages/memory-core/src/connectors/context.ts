@@ -53,6 +53,13 @@ export interface CreateConnectorContextOptions {
   readonly onDetachedHelper?: (child: ChildProcess) => void;
 }
 
+export const DAILY_SPEND_CAP_MESSAGE = 'Daily spend cap reached';
+
+function msUntilNextUtcDay(nowMs: number): number {
+  const d = new Date(nowMs);
+  return Math.max(1, Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1) - nowMs);
+}
+
 export async function isDailySpendCapReached(
   store: Store,
   costModel: SourceCostModel,
@@ -110,19 +117,20 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
     const spendErr = validateRequestSpend(req.spend);
     if (spendErr !== null) return { outcome: 'item_bad', status: 0, message: spendErr };
     const spend = req.spend!;
+    const now = nowMs();
     const slot = await spendGuard.tryHold(
       opts.store,
       costModel,
       limits,
-      nowMs(),
+      now,
       spend.max_cost_microusd,
     );
     if (!slot.allowed) {
       return {
         outcome: 'rate_limited',
         status: 429,
-        retryAfterMs: null,
-        message: 'Daily spend cap reached',
+        retryAfterMs: msUntilNextUtcDay(now),
+        message: DAILY_SPEND_CAP_MESSAGE,
       };
     }
     let settled = false;

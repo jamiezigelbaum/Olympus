@@ -1,6 +1,10 @@
 // On-ask freshness checks and scheduled connector syncs (Plan 9, P14, R3, R34, Amendment 2).
 
-import { createConnectorContext, isDailySpendCapReached } from '../connectors/context.ts';
+import {
+  createConnectorContext,
+  DAILY_SPEND_CAP_MESSAGE,
+  isDailySpendCapReached,
+} from '../connectors/context.ts';
 import type { HelperSupervisor, HelperTable } from '../connectors/helpers.ts';
 import { InvalidBatchError } from '../connectors/ingest.ts';
 import type { ConnectorRegistryView } from '../connectors/registry.ts';
@@ -261,12 +265,15 @@ async function recordSyncFailure(
         : failures >= deps.limits.ACCOUNT_STALE_MISSED_INTERVALS
           ? 'stale'
           : 'error';
+  const backoffMs = Math.min(
+    deps.limits.WORK_RETRY_BASE_MS * 2 ** Math.min(failures - 1, 10),
+    deps.limits.WORK_RETRY_MAX_MS,
+  );
   const updated = await deps.store
     .updateAccountHealth(account.id, {
       status,
       last_attempt_at: now,
-      next_attempt_at:
-        code === 'auth_expired' ? null : now + (retryAfterMs ?? deps.limits.WORK_RETRY_BASE_MS),
+      next_attempt_at: code === 'auth_expired' ? null : now + (retryAfterMs ?? backoffMs),
       consecutive_failures: failures,
       last_error: code,
     })
@@ -335,6 +342,21 @@ export function runAccountSync(
             last_error: null,
           });
           return makeEntry(current, 'synced', now, res.items_emitted);
+        }
+        if (res.outcome === 'rate_limited' && res.message === DAILY_SPEND_CAP_MESSAGE) {
+          const nextDay = nextUtcDayStartMs(now);
+          deferUntilMs = nextDay;
+          updated = await deps.store
+            .updateAccountHealth(current.id, {
+              status: 'active',
+              last_success_at: res.items_emitted > 0 ? now : current.last_success_at,
+              last_attempt_at: now,
+              next_attempt_at: nextDay,
+              consecutive_failures: 0,
+              last_error: null,
+            })
+            .catch(() => null);
+          return makeEntry(current, 'cap_reached', now, res.items_emitted);
         }
         const fail = await recordSyncFailure(
           deps,

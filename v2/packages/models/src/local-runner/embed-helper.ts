@@ -368,14 +368,127 @@ function main(): void {
     process.exit(0);
   };
   process.once('SIGTERM', shutdown);
-  emitFrame({ ready: true, device, vision });
+  emitFrame({ ready: true, device, vision, supports_cancel: true });
+
+  interface QueuedEmbedJob {
+    readonly reqId: number;
+    readonly prepared: readonly PreparedEmbedInput[];
+    readonly vectors: Float32Array[];
+    index: number;
+    cancelled: boolean;
+  }
+
+  const queryQueue: QueuedEmbedJob[] = [];
+  const docQueue: QueuedEmbedJob[] = [];
+  const jobsById = new Map<number, QueuedEmbedJob>();
+  let activeDoc: QueuedEmbedJob | null = null;
+  let pumping = false;
+  let stdinClosed = false;
+
+  const emitJobError = (reqId: number, err: unknown): void => {
+    const extra =
+      err instanceof Error && 'code' in err
+        ? {
+            code: (err as { code?: unknown }).code,
+            actual: (err as { actual?: unknown }).actual,
+            expected: (err as { expected?: unknown }).expected,
+          }
+        : {};
+    emitFrame({ id: reqId, error: errMsg(err), ...extra });
+  };
+
+  const emitJobSuccess = (job: QueuedEmbedJob): void => {
+    const flat = new Float32Array(job.vectors.length * cfg.dimension);
+    for (let i = 0; i < job.vectors.length; i += 1) flat.set(job.vectors[i]!, i * cfg.dimension);
+    const b64 = Buffer.from(flat.buffer, flat.byteOffset, flat.byteLength).toString('base64');
+    emitFrame({ id: job.reqId, dimension: cfg.dimension, vectors: b64 });
+  };
+
+  const stepPump = (): void => {
+    pumping = false;
+    if (cleaned) return;
+    // Always prioritize interactive query jobs ahead of multi-chunk document batches
+    // so live search queries never stall behind background indexing.
+    let job: QueuedEmbedJob | null = null;
+    while (queryQueue.length > 0) {
+      const next = queryQueue[0]!;
+      if (next.cancelled) {
+        queryQueue.shift();
+        jobsById.delete(next.reqId);
+        continue;
+      }
+      job = next;
+      break;
+    }
+    if (!job) {
+      while (!activeDoc && docQueue.length > 0) {
+        const next = docQueue.shift()!;
+        if (next.cancelled) {
+          jobsById.delete(next.reqId);
+          continue;
+        }
+        activeDoc = next;
+      }
+      if (activeDoc?.cancelled) {
+        jobsById.delete(activeDoc.reqId);
+        activeDoc = null;
+      }
+      job = activeDoc;
+    }
+    if (!job) {
+      if (stdinClosed) shutdown();
+      return;
+    }
+    try {
+      const item = job.prepared[job.index]!;
+      job.vectors.push(embedPreparedItem(lib, engine, options, item, cfg));
+      job.index += 1;
+      if (job.cancelled) {
+        jobsById.delete(job.reqId);
+        if (queryQueue[0] === job) queryQueue.shift();
+        if (activeDoc === job) activeDoc = null;
+      } else if (job.index >= job.prepared.length) {
+        jobsById.delete(job.reqId);
+        if (queryQueue[0] === job) queryQueue.shift();
+        if (activeDoc === job) activeDoc = null;
+        emitJobSuccess(job);
+      } else if (job.prepared.length > 1) {
+        emitFrame({ id: job.reqId, progress: true });
+      }
+    } catch (err) {
+      jobsById.delete(job.reqId);
+      if (queryQueue[0] === job) queryQueue.shift();
+      if (activeDoc === job) activeDoc = null;
+      if (!job.cancelled) emitJobError(job.reqId, err);
+    }
+    schedulePump();
+  };
+
+  const schedulePump = (): void => {
+    if (pumping || cleaned) return;
+    if (queryQueue.length === 0 && !activeDoc && docQueue.length === 0) {
+      if (stdinClosed) shutdown();
+      return;
+    }
+    pumping = true;
+    setImmediate(stepPump);
+  };
 
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on('line', (line) => {
     if (!line.trim()) return;
     let reqId = -1;
     try {
-      const req = JSON.parse(line) as { readonly id?: unknown; readonly items?: unknown };
+      const req = JSON.parse(line) as {
+        readonly id?: unknown;
+        readonly items?: unknown;
+        readonly cancel?: unknown;
+      };
+      if (typeof req.cancel === 'number' && req.id === undefined) {
+        const target = jobsById.get(req.cancel);
+        if (target) target.cancelled = true;
+        return;
+      }
       if (typeof req.id !== 'number' || !Array.isArray(req.items) || req.items.length === 0) {
         throw new Error('Embed request requires numeric id and non-empty items array');
       }
@@ -384,28 +497,26 @@ function main(): void {
         if (!isObj(rawItem)) throw new Error('Embed item must be an object');
         return prepareEmbedItem(rawItem, vision, cfg);
       });
-      const vectors: Float32Array[] = [];
-      for (const item of prepared) {
-        vectors.push(embedPreparedItem(lib, engine, options, item, cfg));
-        if (prepared.length > 1) emitFrame({ id: reqId, progress: true });
-      }
-      const flat = new Float32Array(vectors.length * cfg.dimension);
-      for (let i = 0; i < vectors.length; i += 1) flat.set(vectors[i]!, i * cfg.dimension);
-      const b64 = Buffer.from(flat.buffer, flat.byteOffset, flat.byteLength).toString('base64');
-      emitFrame({ id: reqId, dimension: cfg.dimension, vectors: b64 });
+      const isQueryJob = req.items.every((rawItem) => isObj(rawItem) && rawItem.task === 'query');
+      const job: QueuedEmbedJob = {
+        reqId,
+        prepared,
+        vectors: [],
+        index: 0,
+        cancelled: false,
+      };
+      jobsById.set(reqId, job);
+      if (isQueryJob) queryQueue.push(job);
+      else docQueue.push(job);
+      schedulePump();
     } catch (err) {
-      const extra =
-        err instanceof Error && 'code' in err
-          ? {
-              code: (err as { code?: unknown }).code,
-              actual: (err as { actual?: unknown }).actual,
-              expected: (err as { expected?: unknown }).expected,
-            }
-          : {};
-      emitFrame({ id: reqId, error: errMsg(err), ...extra });
+      emitJobError(reqId, err);
     }
   });
-  rl.on('close', shutdown);
+  rl.on('close', () => {
+    stdinClosed = true;
+    schedulePump();
+  });
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) main();
