@@ -4,10 +4,14 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
+import { appleMessagesConnector } from '@olympus/connector-apple-messages';
+import { archiveImportsConnector } from '@olympus/connector-archive-imports';
 import { dropboxConnector } from '@olympus/connector-dropbox';
+import { evernoteConnector } from '@olympus/connector-evernote';
 import { gdriveConnector } from '@olympus/connector-gdrive';
 import { gmailConnector } from '@olympus/connector-gmail';
 import { createLocalFilesHelperTable, localFilesConnector } from '@olympus/connector-local-files';
+import { readwiseConnector } from '@olympus/connector-readwise';
 import { createTelegramHelperTable, telegramConnector } from '@olympus/connector-telegram';
 import { createWhatsAppHelperTable, whatsappConnector } from '@olympus/connector-whatsapp';
 import { xConnector } from '@olympus/connector-x';
@@ -326,6 +330,10 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
     gdriveConnector,
     telegramConnector,
     localFilesConnector,
+    readwiseConnector,
+    evernoteConnector,
+    appleMessagesConnector,
+    archiveImportsConnector,
   ];
   const connectorRegistry = createConnectorRegistry(connectors.map((c) => c.descriptor));
   const searchPath = options.searchPath ?? [];

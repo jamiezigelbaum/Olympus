@@ -4,6 +4,7 @@ import type * as Core from '@olympus/memory-core';
 import * as N from './normalize.ts';
 
 const PART = 'bookmarks';
+const POSTS_PART = 'posts';
 const X_API_MAX_RESULTS = 100; // number-ok: X API v2 max_results and /2/tweets ids cap (1-100)
 export const X_LOOKUP_BATCH_SIZE = 10; // number-ok: caps /2/tweets hold at $0.05 (1/10 of $0.50 cap)
 export const X_LOOKUP_MAX_IDS = 200; // number-ok: bounds explicit lookup_ids retained in memory/cursor
@@ -56,6 +57,17 @@ export const X_SOURCE_DESCRIPTOR: Core.SourceDescriptor = Object.freeze<Core.Sou
       costModel: {
         kind: 'metered',
         bucket: 'x.bookmarks',
+        daily_cap_limit_name: 'X_BOOKMARKS_DAILY_CAP_MICROUSD',
+      },
+    },
+    {
+      partId: POSTS_PART,
+      displayName: 'Posts',
+      recordKind: 'bookmark',
+      freshness: { mode: 'on_ask', scheduledIntervalLimit: 'SYNC_INTERVAL_DAILY_MS' },
+      costModel: {
+        kind: 'metered',
+        bucket: 'x.posts',
         daily_cap_limit_name: 'X_BOOKMARKS_DAILY_CAP_MICROUSD',
       },
     },
@@ -129,9 +141,10 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
       if (!isFail(e)) throw e;
       throw new Error(`X identify failed (${e[FAIL].outcome}): ${e[FAIL].message}`);
     });
-  async function sync(ctx: Ctx): Promise<Core.ConnectorSyncResult> {
-    if (ctx.partId !== PART)
+  async function sync(ctx: Core.ConnectorContext): Promise<Core.ConnectorSyncResult> {
+    if (ctx.partId !== PART && ctx.partId !== POSTS_PART)
       return { outcome: 'item_bad', items_emitted: 0, message: `Unsupported part: ${ctx.partId}` };
+    const isPosts = ctx.partId === POSTS_PART;
     let total = 0;
     const owned = spendFor('owned_read', pageSize);
     const fPage = async (path: string, tok?: string) => {
@@ -158,8 +171,9 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
       let offset = res ? (N.num(cur.walk_offset) ?? 0) : 0;
       let consec = resBm ? (N.num(cur.consecutive_known) ?? 0) : 0;
       let emitted = res && cur.emitted_in_walk === true;
-      const stale = foldersAt === null || now - foldersAt >= ctx.limits.SYNC_INTERVAL_DAILY_MS;
-      const due = resF || (!resL && stale);
+      const stale =
+        !isPosts && (foldersAt === null || now - foldersAt >= ctx.limits.SYNC_INTERVAL_DAILY_MS);
+      const due = !isPosts && (resF || (!resL && stale));
       const nextTs = () => ((emitted = true), anchor - offset++);
       const afterF = (): Phase => (lookups.length ? 'lookups' : null);
       const save = async (batch: Batch, next: Phase, extra: N.Rec = {}) => {
@@ -179,9 +193,10 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
         total += batch.items.length;
       };
       if (!resF && !resL) {
+        const listPath = isPosts ? `users/${uid}/tweets` : `users/${uid}/bookmarks`;
         for (;;) {
           const q = { ...pq(nextToken), ...RICH_QUERY };
-          const page = N.parsePostsPage(await getJson(ctx, `users/${uid}/bookmarks`, q, owned));
+          const page = N.parsePostsPage(await getJson(ctx, listPath, q, owned));
           const items: Core.NormalizedItem[] = [];
           nextToken = page.nextToken;
           for (const raw of page.posts) {

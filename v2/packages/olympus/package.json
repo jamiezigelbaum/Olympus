@@ -8,15 +8,21 @@
     ".": "./src/index.ts",
     "./api-types": "./src/engine/api-types.ts",
     "./contracts": "./src/contracts.ts",
-    "./engine/main": "./src/engine/main.ts"
+    "./engine/main": "./src/engine/main.ts",
+    "./tools": "./src/surfaces/tools.ts",
+    "./mcp-client": "./src/surfaces/mcp/client.ts"
   },
   "dependencies": {
     "@cfworker/json-schema": "4.1.8",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@olympus/connector-apple-messages": "workspace:*",
+    "@olympus/connector-archive-imports": "workspace:*",
     "@olympus/connector-dropbox": "workspace:*",
+    "@olympus/connector-evernote": "workspace:*",
     "@olympus/connector-gdrive": "workspace:*",
     "@olympus/connector-gmail": "workspace:*",
     "@olympus/connector-local-files": "workspace:*",
+    "@olympus/connector-readwise": "workspace:*",
     "@olympus/connector-telegram": "workspace:*",
     "@olympus/connector-whatsapp": "workspace:*",
     "@olympus/connector-x": "workspace:*",

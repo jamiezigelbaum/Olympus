@@ -243,8 +243,9 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
         'offline.access',
       ]);
     }
-    expect(X_SOURCE_DESCRIPTOR.parts).toHaveLength(1);
+    expect(X_SOURCE_DESCRIPTOR.parts).toHaveLength(2);
     expect(X_SOURCE_DESCRIPTOR.parts[0]!.partId).toBe('bookmarks');
+    expect(X_SOURCE_DESCRIPTOR.parts[1]!.partId).toBe('posts');
     expect(X_SOURCE_DESCRIPTOR.parts[0]!.freshness).toEqual({
       mode: 'on_ask',
       scheduledIntervalLimit: 'SYNC_INTERVAL_DAILY_MS',
@@ -253,6 +254,11 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     expect(X_SOURCE_DESCRIPTOR.parts[0]!.costModel).toEqual({
       kind: 'metered',
       bucket: 'x.bookmarks',
+      daily_cap_limit_name: 'X_BOOKMARKS_DAILY_CAP_MICROUSD',
+    });
+    expect(X_SOURCE_DESCRIPTOR.parts[1]!.costModel).toEqual({
+      kind: 'metered',
+      bucket: 'x.posts',
       daily_cap_limit_name: 'X_BOOKMARKS_DAILY_CAP_MICROUSD',
     });
   });

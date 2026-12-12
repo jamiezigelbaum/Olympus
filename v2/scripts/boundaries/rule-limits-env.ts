@@ -10,6 +10,7 @@ export const ENTRY_POINTS = new Set([
   'packages/olympus/src/surfaces/cli/main.ts',
   'packages/olympus/src/surfaces/mcp/server.ts',
   'packages/olympus/src/surfaces/openclaw/plugin.ts',
+  'packages/relay-bridge/src/main.ts',
   'tools/migrate-v1/src/main.ts',
 ]);
 const AMBIENT_CALLS = new Set(['homedir', 'tmpdir']);

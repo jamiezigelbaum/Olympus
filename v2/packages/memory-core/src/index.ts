@@ -15,6 +15,7 @@ export type * from './judge-reply.ts';
 export { checkConnectorUrl, isCustomSessionContext } from './contracts/connector.ts';
 export type * from './contracts/ingest.ts';
 export * from './connectors/registry.ts';
+export * from './connectors/external-runner.ts';
 export * from './connectors/fetch-original.ts';
 export * from './connectors/local-path.ts';
 export * from './account-files.ts';

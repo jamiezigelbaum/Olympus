@@ -11,8 +11,29 @@
         "typescript": "^5.9.3",
       },
     },
+    "connectors/apple-messages": {
+      "name": "@olympus/connector-apple-messages",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
+    "connectors/archive-imports": {
+      "name": "@olympus/connector-archive-imports",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
     "connectors/dropbox": {
       "name": "@olympus/connector-dropbox",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
+    "connectors/evernote": {
+      "name": "@olympus/connector-evernote",
       "version": "2.0.0-alpha.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
@@ -34,6 +55,13 @@
     },
     "connectors/local-files": {
       "name": "@olympus/connector-local-files",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
+    "connectors/readwise": {
+      "name": "@olympus/connector-readwise",
       "version": "2.0.0-alpha.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
@@ -108,10 +136,14 @@
       "dependencies": {
         "@cfworker/json-schema": "4.1.8",
         "@modelcontextprotocol/sdk": "^1.32.2",
+        "@olympus/connector-apple-messages": "workspace:*",
+        "@olympus/connector-archive-imports": "workspace:*",
         "@olympus/connector-dropbox": "workspace:*",
+        "@olympus/connector-evernote": "workspace:*",
         "@olympus/connector-gdrive": "workspace:*",
         "@olympus/connector-gmail": "workspace:*",
         "@olympus/connector-local-files": "workspace:*",
+        "@olympus/connector-readwise": "workspace:*",
         "@olympus/connector-telegram": "workspace:*",
         "@olympus/connector-whatsapp": "workspace:*",
         "@olympus/connector-x": "workspace:*",
@@ -337,13 +369,21 @@
 
     "@noble/post-quantum": ["@noble/post-quantum@0.7.1", "", { "dependencies": { "@noble/ciphers": "2.4.0", "@noble/curves": "2.4.0", "@noble/hashes": "2.4.0" } }, "sha512-+P9981IiAnVh+rmcubozzVwrEy3XsN/tMhTnvsjV9VDaYpOnNCqWqKo2FLWxbu92YHfjGIlE5XnW175UK+ln+Q=="],
 
+    "@olympus/connector-apple-messages": ["@olympus/connector-apple-messages@workspace:connectors/apple-messages"],
+
+    "@olympus/connector-archive-imports": ["@olympus/connector-archive-imports@workspace:connectors/archive-imports"],
+
     "@olympus/connector-dropbox": ["@olympus/connector-dropbox@workspace:connectors/dropbox"],
+
+    "@olympus/connector-evernote": ["@olympus/connector-evernote@workspace:connectors/evernote"],
 
     "@olympus/connector-gdrive": ["@olympus/connector-gdrive@workspace:connectors/gdrive"],
 
     "@olympus/connector-gmail": ["@olympus/connector-gmail@workspace:connectors/gmail"],
 
     "@olympus/connector-local-files": ["@olympus/connector-local-files@workspace:connectors/local-files"],
+
+    "@olympus/connector-readwise": ["@olympus/connector-readwise@workspace:connectors/readwise"],
 
     "@olympus/connector-telegram": ["@olympus/connector-telegram@workspace:connectors/telegram"],
 
