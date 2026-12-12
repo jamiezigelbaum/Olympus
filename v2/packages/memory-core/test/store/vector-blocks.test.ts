@@ -121,4 +121,87 @@ describe('SQLite packed 1-bit binary vector blocks + exact float32 rerank', () =
       }
     });
   });
+
+  test('uses exact filtered scan for selective source filters so larger sources cannot starve recall', async () => {
+    await withTempDir('olympus-vecblk-sel-', async (dir) => {
+      const store = await openStore(dir, {
+        limits: { ...DEFAULT_LIMITS, STORE_PAGE_ROWS: 10 },
+        secretScreen: createSecretScreen(),
+      });
+      try {
+        await store.setActiveIndexVersion(INDEX_VER);
+        const alpha = await store.upsertAccount({
+          source: 'alpha',
+          part: 'default',
+          external_account_id: 'owner-alpha',
+          display_name: 'Alpha',
+          status: 'active',
+        });
+        const beta = await store.upsertAccount({
+          source: 'beta',
+          part: 'default',
+          external_account_id: 'owner-beta',
+          display_name: 'Beta',
+          status: 'active',
+        });
+        const queryVec = makeSeededUnitVec(99);
+        const alphaVec = makeSeededUnitVec(200);
+        const put = async (
+          accountId: string,
+          source: string,
+          extId: string,
+          vec: Float32Array,
+        ) => {
+          const text = `body ${extId}`;
+          const res = await store.upsertItem({
+            account_id: accountId,
+            source,
+            external_id: extId,
+            media_kind: 'document',
+            title: extId,
+            body_text: text,
+            authored_at: 1_700_000_000_000,
+            saved_at: 1_700_000_000_000,
+            extract_status: 'ready',
+          });
+          await store.replaceChunks({
+            item_id: res.item_id,
+            expected_body_hash: res.body_hash!,
+            chunks: [
+              {
+                id: `chk_${source}_${extId}`,
+                chunk_index: 0,
+                start_char: 0,
+                end_char: text.length,
+                text,
+                text_hash: createHash('sha256').update(text).digest('hex'),
+                embedding: asBytes(vec),
+                embedding_model: 'test-768',
+                embedding_dim: DIM,
+                index_version: INDEX_VER,
+              },
+            ],
+          });
+        };
+        // 25 exact-match beta docs would completely fill a global top-10 binary prefilter.
+        for (let i = 0; i < 25; i += 1) {
+          await put(beta.id, 'beta', `b-${i}`, queryVec);
+        }
+        for (let i = 0; i < 4; i += 1) {
+          await put(alpha.id, 'alpha', `a-${i}`, alphaVec);
+        }
+
+        const res = await store.searchVectors(HIGH_SCOPE, {
+          vector: queryVec,
+          limit: 10,
+          filter: { source: 'alpha' },
+          maxDurationMs: 5_000,
+        });
+        expect(res.hits.length).toBe(4);
+        expect(res.hits.every((h) => h.chunk_id.startsWith('chk_alpha_'))).toBe(true);
+      } finally {
+        await store.close();
+      }
+    });
+  });
 });

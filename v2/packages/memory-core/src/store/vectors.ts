@@ -122,6 +122,7 @@ export interface VectorScanOutcome {
 }
 
 const RERANK_BATCH_SIZE = 500; // number-ok: bounded SQLite IN() chunk size well under STORE_PAGE_ROWS
+const BROAD_SOURCE_EXACT_SCAN_MAX_ITEMS = 10_000; // number-ok: exact filtered scan stays <100ms up to 10k items, avoiding global binary-prefilter starvation on selective sources
 
 function isBroadSourceOnlyFilter(filter: ItemFilter | undefined): boolean {
   if (!filter || filter.source === undefined) return false;
@@ -139,6 +140,21 @@ function isBroadSourceOnlyFilter(filter: ItemFilter | undefined): boolean {
     filter.after === undefined &&
     filter.before === undefined
   );
+}
+
+function isLargeSourceSelection(
+  db: SqliteDatabase,
+  built: ReturnType<typeof buildItemFilterSql>,
+): boolean {
+  const row = db
+    .prepare(
+      `SELECT 1 AS hit FROM items i
+       WHERE i.status = 'live' AND i.tier != ? AND ${built.clauses.join(' AND ')}
+       LIMIT 1 OFFSET ?`,
+      'read_vec_source_size',
+    )
+    .get<{ hit: number }>(LEVEL_SECRET, ...built.params, BROAD_SOURCE_EXACT_SCAN_MAX_ITEMS);
+  return row !== undefined && row !== null;
 }
 
 export async function scanVectorsPaged(
@@ -184,7 +200,8 @@ export async function scanVectorsPaged(
   // over large corpora when packed 1-bit blocks are present in SQLite.
   if (
     params.maxDurationMs !== undefined &&
-    (built.clauses.length === 0 || isBroadSourceOnlyFilter(params.filter)) &&
+    (built.clauses.length === 0 ||
+      (isBroadSourceOnlyFilter(params.filter) && isLargeSourceSelection(db, built))) &&
     hasBinaryVectorBlocks(db, params.activeVersion, params.vector.length)
   ) {
     const candidateCap =
