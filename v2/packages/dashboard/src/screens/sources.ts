@@ -94,9 +94,14 @@ export function renderSourcesScreen(input: {
         account_id: src.account_id,
       });
       const reconnectBtn =
-        src.status === 'auth_error'
+        src.status === 'auth_error' || src.status === 'needs_owner'
           ? `<button class="btn primary sm" type="button" data-manage-op='${escapeHtml(
-              JSON.stringify({ action: 'setup', op: 'connect_source', source: src.source }),
+              JSON.stringify({
+                action: 'setup',
+                op: 'connect_source',
+                source: src.source,
+                account_id: src.account_id,
+              }),
             )}'>Reconnect</button>`
           : '';
 
@@ -119,8 +124,13 @@ export function renderSourcesScreen(input: {
             currentRule: rule,
             label: `Privacy choice for ${src.display_name || src.source}`,
           })}
-          <button class="btn sm danger" type="button" data-confirm="Disconnect this source?" data-manage-op='${escapeHtml(disconnectPayload)}'>Disconnect</button>
-          <button class="btn sm danger" type="button" data-confirm="Delete all indexed data for this source? This cannot be undone." data-manage-op='${escapeHtml(deletePayload)}'>Delete indexed data</button>
+          <details class="rowmenu">
+            <summary class="btn sm" aria-label="More actions for ${escapeHtml(src.display_name || src.source)}">⋯</summary>
+            <div class="rowmenu-pop">
+              <button class="btn sm danger" type="button" data-confirm="Disconnect this source?" data-manage-op='${escapeHtml(disconnectPayload)}'>Disconnect</button>
+              <button class="btn sm danger" type="button" data-confirm="Delete all indexed data for this source? This cannot be undone." data-manage-op='${escapeHtml(deletePayload)}'>Delete indexed data</button>
+            </div>
+          </details>
           <span class="actmsg" role="status"></span>
         </div>
       </div>`;

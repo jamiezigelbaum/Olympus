@@ -212,35 +212,62 @@ code, pre { font-family: var(--mono); }
 
 .srows { border-top: 1px solid var(--line); margin: 8px 0 16px; }
 .srow {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px 14px;
-  padding: 12px 0;
+  justify-content: space-between;
+  gap: 10px 18px;
+  padding: 13px 0;
   border-bottom: 1px solid var(--line);
 }
-.srow .smain { min-width: 0; }
+.srow .smain { flex: 1 1 260px; min-width: 220px; }
 .srow .stitle {
   display: flex;
   align-items: center;
-  gap: 9px;
+  flex-wrap: wrap;
+  gap: 8px;
   font-size: var(--fs-row);
   font-weight: 600;
   color: var(--t1);
 }
 .srow .sline {
-  margin: 3px 0 0 18px;
+  margin: 4px 0 0 17px;
   color: var(--t2);
   font-size: var(--fs-body);
 }
 .srow.nodot .sline { margin-left: 0; }
 .srow .sact {
+  flex: 0 1 auto;
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
   justify-content: flex-end;
 }
+.srow .sact .actmsg {
+  flex-basis: 100%;
+  text-align: right;
+  margin-top: 2px;
+}
+.rowmenu { position: relative; display: inline-block; }
+.rowmenu > summary { list-style: none; }
+.rowmenu > summary::-webkit-details-marker { display: none; }
+.rowmenu-pop {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 20;
+  min-width: 175px;
+  padding: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rowmenu-pop .btn { width: 100%; justify-content: flex-start; }
 
 /* Needs-you list */
 .ohfix { list-style: none; margin: 0 0 16px; padding: 0; display: grid; gap: 8px; }

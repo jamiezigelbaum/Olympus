@@ -175,7 +175,7 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
     const health = deps.getHealth();
     const statusParts = deps.getStatusParts();
     const gateCaller = requireGateCaller(caller);
-    const [sources, needs_you, spending, downloading_models, estimated_remaining_ms, qs] =
+    const [sources, gateNeeds, spending, downloading_models, estimated_remaining_ms, qs] =
       await Promise.all([
         statusParts.sources(),
         deps.getGate().needsYou(gateCaller),
@@ -184,11 +184,52 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
         statusParts.estimatedRemainingMs(),
         deps.queue.status(),
       ]);
+    const needs_you = [...gateNeeds];
+    const seenReconnect = new Set(
+      needs_you.filter((n) => n.kind === 'reconnect_source').map((n) => n.target_id),
+    );
+    for (const src of sources) {
+      if (src.status !== 'auth_error' && src.status !== 'needs_owner') continue;
+      if (seenReconnect.has(src.source)) continue;
+      seenReconnect.add(src.source);
+      const label = src.display_name || src.source;
+      needs_you.push({
+        id: `reconnect:${src.account_id}`,
+        kind: 'reconnect_source',
+        target_id: src.source,
+        title: `${label} needs sign-in`,
+        detail:
+          src.status === 'auth_error'
+            ? 'Authentication expired; reconnect to resume syncing new items.'
+            : 'This source needs your attention before syncing can continue.',
+        action_label: 'Reconnect',
+      });
+    }
+    const seenCap = new Set(
+      needs_you.filter((n) => n.kind === 'spending_cap').map((n) => n.target_id),
+    );
+    for (const sp of spending) {
+      if (sp.cap_microusd === null || sp.spent_microusd < sp.cap_microusd) continue;
+      if (seenCap.has(sp.bucket)) continue;
+      seenCap.add(sp.bucket);
+      needs_you.push({
+        id: `spending_cap:${sp.bucket}`,
+        kind: 'spending_cap',
+        target_id: sp.bucket,
+        title: `${sp.bucket} reached its daily spending cap`,
+        detail: 'Continue or raise the daily cap to resume work in this bucket.',
+        action_label: 'Continue',
+      });
+    }
     return {
       engine_version: deps.engineVersion,
       uptime_ms: health.uptime_ms,
       summary_line:
-        needs_you.length > 0 ? `${needs_you.length} item(s) need you` : 'All sources healthy',
+        needs_you.length === 1
+          ? '1 item needs you'
+          : needs_you.length > 1
+            ? `${needs_you.length} items need you`
+            : 'All sources healthy',
       sources,
       needs_you,
       in_progress: {

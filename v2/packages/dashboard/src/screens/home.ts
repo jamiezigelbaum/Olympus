@@ -6,14 +6,24 @@
 import { escapeHtml, formatCount, formatDurationMs } from '../html.ts';
 import type { NeedsYouItem, StatusResponse } from '../types.ts';
 
-function renderNeedsYouAction(item: NeedsYouItem): string {
+function renderNeedsYouAction(item: NeedsYouItem, status: StatusResponse): string {
   switch (item.kind) {
     case 'pending_approval':
       return `<a class="btn primary sm" href="/approvals/${encodeURIComponent(item.target_id)}">${escapeHtml(item.action_label)}</a>`;
-    case 'reconnect_source':
+    case 'reconnect_source': {
+      const acct = status.sources.find(
+        (s) =>
+          s.source === item.target_id && (s.status === 'auth_error' || s.status === 'needs_owner'),
+      );
       return `<button class="btn primary sm" type="button" data-manage-op='${escapeHtml(
-        JSON.stringify({ action: 'setup', op: 'connect_source', source: item.target_id }),
+        JSON.stringify({
+          action: 'setup',
+          op: 'connect_source',
+          source: item.target_id,
+          ...(acct ? { account_id: acct.account_id } : {}),
+        }),
       )}'>${escapeHtml(item.action_label)}</button>`;
+    }
     case 'spending_cap':
       return `<button class="btn primary sm" type="button" data-manage-op='${escapeHtml(
         JSON.stringify({ action: 'setup', op: 'continue_spending_cap', bucket: item.target_id }),
@@ -42,7 +52,7 @@ export function renderHomeScreen(status: StatusResponse): string {
                    <span>${escapeHtml(item.detail)}</span>
                  </div>
                  <div class="pbuttons">
-                   ${renderNeedsYouAction(item)}
+                   ${renderNeedsYouAction(item, status)}
                    <span class="actmsg" role="status"></span>
                  </div>
                </li>`,
