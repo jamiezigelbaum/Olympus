@@ -456,8 +456,22 @@ describe('@olympus/relay-bridge (M5)', () => {
         const loc = new URL(approved.headers.get('location')!);
         expect(`${loc.origin}${loc.pathname}`).toBe(redirectUri);
         expect(loc.searchParams.get('state')).toBe('st-123');
+        expect(loc.searchParams.get('iss')).toBe('https://mcp.olympusplugin.ai');
         const code = loc.searchParams.get('code')!;
         expect(code.startsWith(`oly2c.${bridge.identity.installId}.`)).toBe(true);
+
+        // ChatGPT/Codex desktop native client with loopback callback port is also accepted
+        const codexPage = await fetch(
+          `${base}/connect/authorize?${new URLSearchParams({
+            response_type: 'code',
+            client_id: 'https://chatgpt.com/oauth/codex/client.json',
+            redirect_uri: 'http://127.0.0.1:54321/callback',
+            code_challenge: challenge,
+            code_challenge_method: 'S256',
+          })}`,
+        );
+        expect(codexPage.status).toBe(200);
+        expect(await codexPage.text()).toContain('Connect ChatGPT (desktop) to Olympus?');
 
         // Exchange code via /connect/token and call MCP ping + resources/list + DELETE
         const tokResp = await bridge.handleRequest({

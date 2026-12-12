@@ -14,6 +14,7 @@ const MAX_PENDING_FORMS = 64; // number-ok: cap pending CSRF consent tokens
 const MAX_FORM_BODY_BYTES = 8_192; // number-ok: consent POST body ceiling
 const CSRF_BYTES = 24; // number-ok: 192-bit single-use CSRF token
 
+const CHATGPT_CODEX_CLIENT_ID = 'https://chatgpt.com/oauth/codex/client.json';
 const CHATGPT_CLIENT_RE = /^https:\/\/chatgpt\.com\/oauth\/(?:[A-Za-z0-9_-]{1,128}\/)?client\.json$/;
 const CHATGPT_REDIRECT_RE = /^https:\/\/chatgpt\.com\/connector\/oauth\/([A-Za-z0-9_-]{1,128})$/;
 const CHATGPT_STABLE_REDIRECT = 'https://chatgpt.com/connector_platform_oauth_redirect';
@@ -37,10 +38,30 @@ export interface ResolvedConsentClient {
   readonly surface: CredentialSurface;
 }
 
+function isLoopbackCallbackUri(redirectUri: string): boolean {
+  try {
+    const u = new URL(redirectUri);
+    return (
+      u.protocol === 'http:' &&
+      (u.hostname === '127.0.0.1' || u.hostname === 'localhost') &&
+      u.pathname === '/callback' &&
+      !u.search &&
+      !u.hash
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function resolvePinnedConsentClient(
   clientId: string,
   redirectUri: string,
 ): ResolvedConsentClient | null {
+  if (clientId === CHATGPT_CODEX_CLIENT_ID) {
+    return isLoopbackCallbackUri(redirectUri)
+      ? { appName: 'ChatGPT (desktop)', surface: 'chatgpt' }
+      : null;
+  }
   if (CHATGPT_CLIENT_RE.test(clientId)) {
     const callbackMatch = CHATGPT_REDIRECT_RE.exec(redirectUri);
     const ok =
@@ -294,6 +315,7 @@ export async function startRelayConsentServer(
           target.searchParams.set('error', 'access_denied');
         }
         if (entry.state) target.searchParams.set('state', entry.state);
+        target.searchParams.set('iss', relayOrigin);
 
         res.writeHead(302, {
           location: target.toString(),
