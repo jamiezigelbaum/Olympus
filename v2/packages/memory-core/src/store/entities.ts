@@ -618,6 +618,32 @@ export function createStoreEntities(
       return out;
     },
 
+    async countPendingWork(stage: WorkStage): Promise<number> {
+      if (stage === 'embed') {
+        const row = db
+          .prepare(
+            `SELECT (
+               (SELECT COUNT(*) FROM work_owed WHERE stage = 'embed' AND parked = 0)
+               + (SELECT COUNT(*) FROM embed_rechunk_owed r
+                  WHERE r.parked = 0 AND NOT EXISTS (
+                    SELECT 1 FROM work_owed w
+                    WHERE w.stage = 'embed' AND w.item_id = r.item_id AND w.parked = 0
+                  ))
+             ) AS cnt`,
+            'queue_count_embed',
+          )
+          .get<{ cnt: number }>();
+        return Number(row?.cnt ?? 0);
+      }
+      const row = db
+        .prepare(
+          'SELECT COUNT(*) AS cnt FROM work_owed WHERE stage = ? AND parked = 0',
+          'queue_count_stage',
+        )
+        .get<{ cnt: number }>(stage);
+      return Number(row?.cnt ?? 0);
+    },
+
     async recordWorkFailure(i: RecordWorkFailureInput): Promise<WorkFailure> {
       assertClosedCode(i.error, WORK_FAILURE_CODES, 'work failure error');
       return written(

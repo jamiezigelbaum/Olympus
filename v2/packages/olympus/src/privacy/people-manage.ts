@@ -33,7 +33,7 @@ export interface PersonListEntry {
 
 const PEOPLE_OPS = new Set<ManagePeopleOp['op']>(['list', 'rename', 'merge']);
 const MAX_IDENTITIES_PER_PERSON = 12; // number-ok: bounded identity preview per person row
-const PEOPLE_LIST_CACHE_TTL_MS = 15_000; // number-ok: 15s cache for heavy person aggregation query
+const PEOPLE_LIST_CACHE_TTL_MS = 60_000; // number-ok: 60s cache for heavy person aggregation query
 
 const settledPeople = (
   summary: string,

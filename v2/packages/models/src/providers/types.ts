@@ -21,6 +21,7 @@ export interface ProviderDescriptor {
   readonly trustKind: MC.ModelTrustKind;
   readonly trustLabel: string;
   readonly billed: boolean;
+  readonly billingUrl?: string;
   readonly supportedJobs: readonly MC.ModelJob[];
   admitModel(spec: MC.ModelSpec): string | null;
   admit(spec: MC.ModelSpec, job: MC.ModelJob, context: AdmitContext): string | null;

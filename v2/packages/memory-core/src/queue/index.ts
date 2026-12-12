@@ -504,17 +504,25 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
 
     async status() {
       const now = nowMs();
-      const [cov, failures, screenPending, embedPending] = await Promise.all([
+      const [cov, failures, screenCount, embedCount] = await Promise.all([
         deps.store.getCoverageStats(deps.elevatedScope),
         deps.store.listWorkFailures({ limit: deps.limits.LIST_MAX_LIMIT }),
-        deps.store.nextPendingWork('screen', { limit: deps.limits.STORE_PAGE_ROWS, now_ms: now }),
-        deps.store.nextPendingWork('embed', { limit: deps.limits.STORE_PAGE_ROWS, now_ms: now }),
+        deps.store.countPendingWork
+          ? deps.store.countPendingWork('screen')
+          : deps.store
+              .nextPendingWork('screen', { limit: deps.limits.STORE_PAGE_ROWS, now_ms: now })
+              .then((r) => r.length),
+        deps.store.countPendingWork
+          ? deps.store.countPendingWork('embed')
+          : deps.store
+              .nextPendingWork('embed', { limit: deps.limits.STORE_PAGE_ROWS, now_ms: now })
+              .then((r) => r.length),
       ]);
       const pendingByStage: Record<WorkStage, number> = {
         extract: cov.pending_extract_count,
-        screen: screenPending.length,
+        screen: screenCount,
         judge: cov.pending_judge_count,
-        embed: embedPending.length,
+        embed: embedCount,
       };
       const stages = {} as Record<WorkStage, QueueStageCounts>;
       let totalPending = 0;

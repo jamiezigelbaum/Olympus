@@ -39,8 +39,13 @@ export interface StageContext {
   readonly batchLimit?: () => number;
 }
 
-export async function loadPending(ctx: StageContext, stage: WorkStage): Promise<ScopedItem[]> {
-  const limit = ctx.batchLimit ? Math.max(1, ctx.batchLimit()) : ctx.limits.JUDGE_BATCH_SIZE;
+export async function loadPending(
+  ctx: StageContext,
+  stage: WorkStage,
+  maxItems?: number,
+): Promise<ScopedItem[]> {
+  const baseLimit = ctx.batchLimit ? Math.max(1, ctx.batchLimit()) : ctx.limits.JUDGE_BATCH_SIZE;
+  const limit = maxItems !== undefined ? Math.max(1, Math.min(baseLimit, maxItems)) : baseLimit;
   const pending = await ctx.store.nextPendingWork(stage, {
     limit,
     now_ms: ctx.nowMs(),
@@ -172,9 +177,10 @@ export async function runJudgeStage(ctx: StageContext): Promise<boolean> {
 }
 
 const BACKGROUND_EMBED_SLICE = 4; // number-ok: keeps each background embed call short so interactive searches preempt at the router lane
+const EMBED_BATCH_MAX_ITEMS = 2; // number-ok: caps CPU-bound embed turns so GPU-bound judge stage is never starved
 
 export async function runEmbedStage(ctx: StageContext): Promise<boolean> {
-  const items: WorkerEmbedItem[] = (await loadPending(ctx, 'embed'))
+  const items: WorkerEmbedItem[] = (await loadPending(ctx, 'embed', EMBED_BATCH_MAX_ITEMS))
     .filter(
       (i) =>
         i.status === 'live' &&
@@ -195,9 +201,8 @@ export async function runEmbedStage(ctx: StageContext): Promise<boolean> {
   const version = await ctx.store.getActiveIndexVersion();
   if (!version) return false;
   return withStageFlight(ctx, 'embed', items.length, async () => {
-    const startedAt = ctx.nowMs();
     try {
-      const out = await ctx.supervisor.prepareEmbed(
+      await ctx.supervisor.prepareEmbed(
         {
           items,
           chunkTargetChars: ctx.limits.CHUNK_TARGET_CHARS,
@@ -206,91 +211,82 @@ export async function runEmbedStage(ctx: StageContext): Promise<boolean> {
           chatStretchMaxGapMs: ctx.limits.CHAT_STRETCH_MAX_GAP_MS,
         },
         async (drafts) => {
-          const allVectors: Array<{
-            readonly id: string;
-            readonly vector: Float32Array;
-            readonly dim: number;
-          }> = [];
-          let modelShortName = '';
-          for (let i = 0; i < drafts.length; i += BACKGROUND_EMBED_SLICE) {
-            const slice = drafts.slice(i, i + BACKGROUND_EMBED_SLICE);
-            const res = await ctx.models.run(
-              'embed',
-              {
-                items: slice.map((d) => ({
-                  id: d.embedId,
-                  text: d.text,
-                  task: 'document' as const,
-                })),
-              },
-              { signal: ctx.signal, priority: 'background' },
-            );
-            modelShortName = res.model_short_name;
-            allVectors.push(...res.output.vectors);
+          // Group drafts by anchor item and commit each anchor immediately after embedding its
+          // chunks, so preemption mid-batch never discards already-embedded items.
+          const byAnchor = new Map<string, PreparedChunkDraft[]>();
+          for (const d of drafts) {
+            const list = byAnchor.get(d.anchorItemId) ?? [];
+            list.push(d);
+            byAnchor.set(d.anchorItemId, list);
           }
-          return {
-            drafts,
-            modelRes: {
-              model_short_name: modelShortName,
-              output: { vectors: allVectors },
-            },
-          };
+          for (const [anchorId, anchorDrafts] of byAnchor) {
+            const anchorStarted = ctx.nowMs();
+            const vecs = new Map<
+              string,
+              { readonly id: string; readonly vector: Float32Array; readonly dim: number }
+            >();
+            let modelShortName = '';
+            for (let i = 0; i < anchorDrafts.length; i += BACKGROUND_EMBED_SLICE) {
+              const slice = anchorDrafts.slice(i, i + BACKGROUND_EMBED_SLICE);
+              const res = await ctx.models.run(
+                'embed',
+                {
+                  items: slice.map((d) => ({
+                    id: d.embedId,
+                    text: d.text,
+                    task: 'document' as const,
+                  })),
+                },
+                { signal: ctx.signal, priority: 'background' },
+              );
+              modelShortName = res.model_short_name;
+              for (const v of res.output.vectors) vecs.set(v.id, v);
+            }
+            const chunks: UpsertChunkInput[] = [];
+            const members = new Set<string>();
+            for (const d of anchorDrafts) {
+              const vec = vecs.get(d.embedId);
+              if (!vec) continue;
+              const buf = vec.vector.buffer;
+              chunks.push({
+                last_item_id: d.lastItemId,
+                chunk_index: d.chunkIndex,
+                start_char: d.startChar,
+                end_char: d.endChar,
+                text: d.text,
+                text_hash: d.textHash,
+                embedding: new Uint8Array(
+                  buf.slice(vec.vector.byteOffset, vec.vector.byteOffset + vec.vector.byteLength),
+                ),
+                embedding_model: modelShortName,
+                embedding_dim: vec.dim,
+                index_version: version,
+                members: d.members,
+              });
+              for (const m of d.members) members.add(m.item_id);
+            }
+            if (chunks.length > 0) {
+              const res = await ctx.store.replaceChunks({
+                item_id: anchorId,
+                expected_body_hash: anchorDrafts[0]!.anchorBodyHash,
+                chunks,
+              });
+              if (res.applied) {
+                for (const id of members) {
+                  await ctx.store.clearWorkFailure(id, 'embed');
+                }
+                ctx.recordCompleted?.(
+                  'embed',
+                  members.size,
+                  Math.max(1, ctx.nowMs() - anchorStarted),
+                );
+              }
+            }
+          }
+          return { committed: true };
         },
         ctx.signal,
       );
-      const vecs = new Map(out.modelRes.output.vectors.map((v) => [v.id, v]));
-      const groups = new Map<
-        string,
-        {
-          readonly hash: string;
-          readonly chunks: UpsertChunkInput[];
-          readonly members: Set<string>;
-        }
-      >();
-      for (const d of out.drafts) {
-        const vec = vecs.get(d.embedId);
-        if (!vec) continue;
-        const g = groups.get(d.anchorItemId) ?? {
-          hash: d.anchorBodyHash,
-          chunks: [],
-          members: new Set<string>(),
-        };
-        const buf = vec.vector.buffer;
-        g.chunks.push({
-          last_item_id: d.lastItemId,
-          chunk_index: d.chunkIndex,
-          start_char: d.startChar,
-          end_char: d.endChar,
-          text: d.text,
-          text_hash: d.textHash,
-          embedding: new Uint8Array(
-            buf.slice(vec.vector.byteOffset, vec.vector.byteOffset + vec.vector.byteLength),
-          ),
-          embedding_model: out.modelRes.model_short_name,
-          embedding_dim: vec.dim,
-          index_version: version,
-          members: d.members,
-        });
-        for (const m of d.members) g.members.add(m.item_id);
-        groups.set(d.anchorItemId, g);
-      }
-      let embeddedItems = 0;
-      for (const [anchorId, g] of groups) {
-        const res = await ctx.store.replaceChunks({
-          item_id: anchorId,
-          expected_body_hash: g.hash,
-          chunks: g.chunks,
-        });
-        if (res.applied) {
-          embeddedItems += g.members.size;
-          for (const id of g.members) {
-            await ctx.store.clearWorkFailure(id, 'embed');
-          }
-        }
-      }
-      if (embeddedItems > 0) {
-        ctx.recordCompleted?.('embed', embeddedItems, Math.max(1, ctx.nowMs() - startedAt));
-      }
     } catch (err) {
       await handleStageErr(
         ctx,

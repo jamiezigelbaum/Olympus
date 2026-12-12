@@ -19,7 +19,7 @@ import type {
 } from '../types.ts';
 
 function statusDotClass(s: StatusSourceEntry): string {
-  if (s.status === 'active') return 'on';
+  if (s.status === 'active') return s.pending_extract + s.pending_judge > 0 ? 'syncing' : 'on';
   if (s.status === 'paused') return 'off';
   if (s.status === 'auth_error' || s.status === 'error') return 'bad';
   return 'attn';

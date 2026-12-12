@@ -38,6 +38,7 @@ export const tinfoilDescriptor: ProviderDescriptor = {
   trustKind: 'sealed_hardware',
   trustLabel: 'sealed hardware, checked by Olympus on each connection',
   billed: true,
+  billingUrl: 'https://dash.tinfoil.sh',
   supportedJobs: ['answer', 'sort', 'see', 'transcribe'],
   admitModel: (spec) => admitBaseModel(tinfoilDescriptor, spec),
   admit(spec, job, context) {

@@ -262,6 +262,7 @@ export interface Store {
     stage: WorkStage,
     options: NextPendingWorkOptions,
   ): Promise<readonly PendingWorkItem[]>;
+  countPendingWork?(stage: WorkStage): Promise<number>;
   recordWorkFailure(input: RecordWorkFailureInput): Promise<WorkFailure>;
   clearWorkFailure(itemId: string, stage: WorkStage): Promise<void>;
   listWorkFailures(filter?: {

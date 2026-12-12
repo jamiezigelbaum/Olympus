@@ -499,10 +499,25 @@ export function createTransportProvider(
         phase = 'body';
         const readBase: ReadBase = { startedMs, firstMs, streamMs, reqAc, signal };
         if (!res.ok) {
+          let errBody = '';
           try {
-            await readText(res, readBase);
+            errBody = await readText(res, readBase);
           } catch (readErr) {
             await endBodyErr(readErr);
+          }
+          const isCreditsExhausted =
+            res.status === 402 ||
+            /\binsufficient_(?:quota|credits|balance)\b/i.test(errBody);
+          if (isCreditsExhausted) {
+            await end('body: nonretryable HTTP error', {
+              detail: 'provider_credits_exhausted',
+              nums: {
+                status: res.status,
+                ...(adapter.descriptor.billingUrl
+                  ? { billingUrl: adapter.descriptor.billingUrl }
+                  : {}),
+              },
+            });
           }
           const retry = res.status === 408 || res.status === 429 || res.status >= 500;
           const ending: FixedEndingKey = retry

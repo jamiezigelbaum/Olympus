@@ -34,6 +34,7 @@ export interface ModelErrorNumbers {
   readonly indices?: readonly number[];
   readonly actual?: number;
   readonly limit?: number;
+  readonly billingUrl?: string;
 }
 
 const DETAIL_MSG = Object.freeze({
@@ -59,6 +60,12 @@ const DETAIL_MSG = Object.freeze({
     `Embed helper fatal: failed to load native library (${s.short_name})`,
   embed_dimension_mismatch: (s: MC.ModelSpec, n: ModelErrorNumbers) =>
     `Local embed (${s.short_name}): embedding dimension ${n.actual ?? 0}, expected ${n.limit ?? 0}`,
+  provider_credits_exhausted: (s: MC.ModelSpec, n: ModelErrorNumbers) =>
+    `${tag(s)}: out of credits (HTTP ${n.status ?? 402}). ${
+      n.billingUrl
+        ? `Top up your account at ${n.billingUrl} and try again.`
+        : 'Check your provider account balance and billing limits before trying again.'
+    }`,
 });
 
 export type ModelErrorDetail = keyof typeof DETAIL_MSG;

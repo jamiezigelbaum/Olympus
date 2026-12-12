@@ -53,7 +53,7 @@ export function renderHomeScreen(status: StatusResponse): string {
   const inp = status.in_progress;
   const activeWork = inp.extracting + inp.judging + inp.embedding + inp.downloading_models;
   const hasAttention = needs.length > 0;
-  const dotClass = hasAttention ? 'attn' : activeWork > 0 ? 'run' : 'on';
+  const dotClass = hasAttention ? 'attn' : 'on';
 
   const needsSection =
     needs.length > 0
@@ -89,7 +89,7 @@ export function renderHomeScreen(status: StatusResponse): string {
       ? `<h2 class="sect">In progress</h2>
          <div class="panel">
            <div class="stitle" style="display:flex;align-items:center;gap:9px;font-weight:600">
-             <span class="dot run" aria-hidden="true"></span>
+             <span class="dot syncing" aria-hidden="true"></span>
              <span>${escapeHtml(progressParts.join(' · '))}</span>
            </div>
            <p class="pnote" style="margin:6px 0 0 18px">${escapeHtml(formatProgressMeta(inp))}</p>

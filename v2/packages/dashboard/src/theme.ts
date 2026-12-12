@@ -178,10 +178,18 @@ code, pre { font-family: var(--mono); }
   flex: none;
 }
 .dot.on { background: var(--good); }
+.dot.syncing { background: var(--good); animation: dot-pulse 1.8s ease-in-out infinite; }
 .dot.run { background: var(--run-fill); }
 .dot.attn { background: var(--warn-fill); }
 .dot.bad { background: var(--bad); }
 .dot.off { background: transparent; border: 2px solid var(--off); }
+@keyframes dot-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.88); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dot.syncing { animation: none; }
+}
 
 .pill {
   display: inline-flex;
