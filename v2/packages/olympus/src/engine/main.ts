@@ -1,6 +1,7 @@
 // L15 composition root: wires all Olympus 2.0 packages into one running engine process.
 
 import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { dropboxConnector } from '@olympus/connector-dropbox';
@@ -10,6 +11,7 @@ import { createLocalFilesHelperTable, localFilesConnector } from '@olympus/conne
 import { createTelegramHelperTable, telegramConnector } from '@olympus/connector-telegram';
 import { createWhatsAppHelperTable, whatsappConnector } from '@olympus/connector-whatsapp';
 import { xConnector } from '@olympus/connector-x';
+import { createDashboardHandler, type DashboardAuditEntry } from '@olympus/dashboard';
 import {
   createBuiltInDocumentReaders,
   createExtractRunner,
@@ -386,8 +388,80 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
   };
 }
 
+async function readRecentAuditEntries(
+  dataDir: string,
+  limit: number,
+): Promise<readonly DashboardAuditEntry[]> {
+  try {
+    const raw = await readFile(join(dataDir, 'audit.jsonl'), 'utf8');
+    const lines = raw.trim().split('\n').filter(Boolean);
+    const slice = lines.slice(-Math.max(1, limit)).reverse();
+    const out: DashboardAuditEntry[] = [];
+    for (const line of slice) {
+      try {
+        const parsed = JSON.parse(line) as Partial<DashboardAuditEntry>;
+        if (
+          typeof parsed.ts === 'number' &&
+          typeof parsed.surface === 'string' &&
+          typeof parsed.event === 'string' &&
+          typeof parsed.mode === 'string'
+        ) {
+          out.push({
+            ts: parsed.ts,
+            mode: parsed.mode,
+            surface: parsed.surface,
+            event: parsed.event,
+            ...(Array.isArray(parsed.item_ids) ? { item_ids: parsed.item_ids } : {}),
+            ...(typeof parsed.chars === 'number' ? { chars: parsed.chars } : {}),
+          });
+        }
+      } catch {
+        // Ignore malformed tail lines.
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export async function startComposedEngine(options: ComposeEngineOptions): Promise<EngineDaemon> {
   const { deps, stopRunners } = composeEngineDependencies(options);
+  let liveDaemon: EngineDaemon | null = null;
+  let dashTokenPromise: Promise<{ readonly token: string; readonly id: string }> | null = null;
+
+  const getDashboardToken = async (): Promise<string> => {
+    if (!dashTokenPromise) {
+      dashTokenPromise = (async () => {
+        const d = liveDaemon;
+        if (!d) throw new Error('Engine is not started yet');
+        const issued = await d.tokens.issue({
+          surface: 'dashboard',
+          label: 'Built-in Dashboard',
+        });
+        return { token: issued.token, id: issued.record.id };
+      })();
+    }
+    return (await dashTokenPromise).token;
+  };
+
+  const dashboardHandler = createDashboardHandler({
+    getEngineUrl: () => {
+      if (!liveDaemon) throw new Error('Engine is not started yet');
+      return liveDaemon.url;
+    },
+    getDashboardToken,
+    getPolicySnapshot: () => {
+      const p = liveDaemon?.policy.get();
+      return {
+        secure_send_mode: p?.secure_send_mode ?? 'ask_me_first',
+        policy_prompt: p?.policy_prompt ?? '',
+      };
+    },
+    readAuditEntries: (limit) => readRecentAuditEntries(options.dataDir, limit),
+    nowMs: options.nowMs,
+  });
+
   const daemon = await startEngineDaemon({
     dataDir: options.dataDir,
     host: options.host,
@@ -398,14 +472,22 @@ export async function startComposedEngine(options: ComposeEngineOptions): Promis
     installSignalHandlers: options.installSignalHandlers,
     onSignalStop: options.onSignalStop,
     diagnosticLog: options.diagnosticLog,
+    dashboardHandler,
     nowMs: options.nowMs,
     deps,
   });
+  liveDaemon = daemon;
 
   return {
     ...daemon,
     async stop() {
       try {
+        if (dashTokenPromise) {
+          const minted = await dashTokenPromise.catch(() => null);
+          if (minted) {
+            await daemon.tokens.revoke(minted.id).catch(() => undefined);
+          }
+        }
         await daemon.stop();
       } finally {
         await stopRunners();

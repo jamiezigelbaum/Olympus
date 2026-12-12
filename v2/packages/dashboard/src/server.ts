@@ -1,0 +1,591 @@
+// Unified HTTP handler for @olympus/dashboard (Plan 10, 11.11, R18, R29, R39).
+// Pure client of /v1/* via DashboardApiClient; never touches SQLite or holds raw data stores.
+
+import {
+  DashboardApiClient,
+  DEFAULT_MAX_PROXY_BODY_BYTES,
+  SESSION_COOKIE_NAME,
+  type RequestAuthForward,
+} from './client.ts';
+import { DASHBOARD_APP_JS } from './client-script.ts';
+import { DASHBOARD_SECURITY_HEADERS, renderLayout } from './html.ts';
+import { renderApprovalScreen, renderExactTextScreen } from './screens/auxiliary.ts';
+import { renderHomeScreen } from './screens/home.ts';
+import {
+  renderPrivacyAuditTab,
+  renderPrivacyItemsTab,
+  renderPrivacyPeopleTab,
+  renderPrivacyRulesTab,
+  type PrivacySubTab,
+} from './screens/privacy.ts';
+import { renderSettingsScreen } from './screens/settings.ts';
+import { renderSourcePickerScreen, renderSourcesScreen } from './screens/sources.ts';
+import { renderUnlockScreen, sanitizeNextPath } from './screens/unlock.ts';
+import type {
+  ApiResult,
+  DashboardHandlerOptions,
+  DashboardHttpHandler,
+  DashboardRequestContext,
+  DashboardResponseSpec,
+  DashboardTab,
+  OwnerRule,
+  UnlockStatusResponse,
+} from './types.ts';
+
+const AUDIT_PAGE_LIMIT = 100; // number-ok: bounded audit display list
+const PICKER_PAGE_LIMIT = 100; // number-ok: bounded picker page size
+const ITEMS_PAGE_LIMIT = 50; // number-ok: bounded privacy item browser page
+
+function htmlResponse(
+  html: string,
+  status = 200,
+  extraHeaders?: Readonly<Record<string, string | readonly string[]>>,
+): DashboardResponseSpec {
+  return {
+    status,
+    html,
+    headers: { ...DASHBOARD_SECURITY_HEADERS, ...extraHeaders },
+  };
+}
+
+function redirectResponse(
+  location: string,
+  setCookie?: readonly string[],
+): DashboardResponseSpec {
+  return {
+    status: 302,
+    headers: {
+      ...DASHBOARD_SECURITY_HEADERS,
+      Location: location,
+      ...(setCookie && setCookie.length > 0 ? { 'Set-Cookie': setCookie } : {}),
+    },
+  };
+}
+
+function jsonProxyResponse<T>(res: ApiResult<T>): DashboardResponseSpec {
+  const headers: Record<string, string | readonly string[]> = {
+    'Cache-Control': 'no-store',
+    ...(res.setCookie && res.setCookie.length > 0 ? { 'Set-Cookie': res.setCookie } : {}),
+  };
+  if (res.ok) {
+    return { status: res.status, body: res.data ?? { ok: true }, headers };
+  }
+  return {
+    status: res.status,
+    body: {
+      ok: false,
+      error: {
+        code: res.errorCode ?? 'internal_error',
+        message: res.errorMessage ?? 'Request failed',
+        ...(res.errorDetail ? { detail: res.errorDetail } : {}),
+      },
+    },
+    headers,
+  };
+}
+
+function authFrom(req: DashboardRequestContext): RequestAuthForward {
+  return {
+    sessionCookie: req.cookies[SESSION_COOKIE_NAME] ?? null,
+    isHttps: req.headers['x-forwarded-proto'] === 'https',
+  };
+}
+
+function hasCsrfHeader(req: DashboardRequestContext): boolean {
+  return req.headers['x-olympus-dashboard'] === '1';
+}
+
+function parseOptionalInt(raw: string | null): number | undefined {
+  if (raw === null || !/^\d+$/.test(raw)) return undefined;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) ? n : undefined;
+}
+
+function decodeSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function createDashboardHandler(options: DashboardHandlerOptions): DashboardHttpHandler {
+  const client = new DashboardApiClient(options);
+  const nowMs = options.nowMs ?? Date.now;
+
+  async function requireUnlock(
+    req: DashboardRequestContext,
+    auth: RequestAuthForward,
+  ): Promise<
+    | { readonly unlocked: true; readonly status: UnlockStatusResponse; readonly setCookie?: readonly string[] }
+    | { readonly unlocked: false; readonly response: DashboardResponseSpec }
+  > {
+    const res = await client.unlockStatus(auth);
+    if (!res.ok || !res.data) {
+      return {
+        unlocked: false,
+        response: htmlResponse(
+          renderLayout({
+            title: 'Unavailable',
+            unlocked: false,
+            bodyHtml: `<h1 class="ptitle">Olympus engine unavailable</h1><p class="pintro">Could not reach the local Olympus engine.</p>`,
+          }),
+          503,
+        ),
+      };
+    }
+    if (!res.data.unlocked) {
+      const nextPath = sanitizeNextPath(
+        req.path + (req.query.toString() ? `?${req.query.toString()}` : ''),
+      );
+      return {
+        unlocked: false,
+        response: htmlResponse(
+          renderLayout({
+            title: res.data.claimed ? 'Unlock' : 'Setup',
+            unlocked: false,
+            bodyHtml: renderUnlockScreen({ unlock: res.data, nextPath }),
+          }),
+          200,
+          res.setCookie && res.setCookie.length > 0 ? { 'Set-Cookie': res.setCookie } : undefined,
+        ),
+      };
+    }
+    return { unlocked: true, status: res.data, setCookie: res.setCookie };
+  }
+
+  async function fetchOwnerRules(auth: RequestAuthForward): Promise<readonly OwnerRule[]> {
+    const res = await client.manage(auth, { action: 'privacy', op: 'list_rules', limit: PICKER_PAGE_LIMIT });
+    return res.ok && res.data?.rules ? res.data.rules : [];
+  }
+
+  function renderAuthedPage(
+    title: string,
+    activeTab: DashboardTab | undefined,
+    unlock: UnlockStatusResponse,
+    bodyHtml: string,
+    setCookie?: readonly string[],
+    statusCode = 200,
+  ): DashboardResponseSpec {
+    return htmlResponse(
+      renderLayout({
+        title,
+        activeTab,
+        unlocked: unlock.unlocked,
+        freshTouch: unlock.fresh_touch,
+        bodyHtml,
+      }),
+      statusCode,
+      setCookie && setCookie.length > 0 ? { 'Set-Cookie': setCookie } : undefined,
+    );
+  }
+
+  return async (req: DashboardRequestContext): Promise<DashboardResponseSpec | null> => {
+    // Only handle non-/v1/* paths; return null for unknown API routes.
+    if (req.path.startsWith('/v1/')) return null;
+
+    // Static browser script (strict CSP script-src 'self')
+    if (req.method === 'GET' && req.path === '/dashboard/app.js') {
+      return {
+        status: 200,
+        binary: {
+          bytes: new TextEncoder().encode(DASHBOARD_APP_JS),
+          contentType: 'application/javascript; charset=utf-8',
+        },
+        headers: {
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      };
+    }
+
+    const auth = authFrom(req);
+
+    // Browser JSON / binary proxy endpoints (CSRF header required)
+    if (req.path.startsWith('/dashboard/api/')) {
+      if (req.method !== 'POST') return { status: 405, body: { ok: false, error: { code: 'bad_request', message: 'POST required' } } };
+      if (!hasCsrfHeader(req)) {
+        return {
+          status: 403,
+          body: { ok: false, error: { code: 'forbidden', message: 'Missing dashboard CSRF header' } },
+        };
+      }
+
+      if (req.path === '/dashboard/api/unlock/challenge') {
+        const body = (await req.readJsonBody(DEFAULT_MAX_PROXY_BODY_BYTES)) as {
+          purpose: 'register' | 'authenticate' | 'fresh_touch';
+          origin: string;
+          label?: string;
+        };
+        return jsonProxyResponse(await client.unlockChallenge(auth, body));
+      }
+      if (req.path === '/dashboard/api/unlock/verify-passkey') {
+        const body = (await req.readJsonBody(DEFAULT_MAX_PROXY_BODY_BYTES)) as {
+          challenge_id: string;
+          response_json: string;
+          label?: string;
+        };
+        return jsonProxyResponse(await client.unlockVerifyPasskey(auth, body));
+      }
+      if (req.path === '/dashboard/api/unlock/verify-phrase') {
+        const body = (await req.readJsonBody(DEFAULT_MAX_PROXY_BODY_BYTES)) as {
+          purpose: 'setup' | 'authenticate' | 'fresh_touch';
+          phrase: string;
+        };
+        return jsonProxyResponse(await client.unlockVerifyPhrase(auth, body));
+      }
+      if (req.path === '/dashboard/api/unlock/revoke') {
+        const body = (await req.readJsonBody(DEFAULT_MAX_PROXY_BODY_BYTES)) as { all?: boolean };
+        return jsonProxyResponse(await client.unlockRevoke(auth, body?.all === true));
+      }
+      if (req.path === '/dashboard/api/manage') {
+        const body = (await req.readJsonBody(DEFAULT_MAX_PROXY_BODY_BYTES)) as {
+          operation?: Readonly<Record<string, unknown>>;
+        };
+        if (!body?.operation || typeof body.operation !== 'object') {
+          return { status: 400, body: { ok: false, error: { code: 'bad_request', message: 'Missing operation' } } };
+        }
+        return jsonProxyResponse(await client.manage(auth, body.operation));
+      }
+      if (req.path === '/dashboard/api/sign-in/secret') {
+        const body = (await req.readJsonBody(DEFAULT_MAX_PROXY_BODY_BYTES)) as {
+          kind: 'oauth_app';
+          source: string;
+          client_id: string;
+          client_secret?: string;
+        };
+        return jsonProxyResponse(await client.storeSignInSecret(auth, body));
+      }
+
+      const approvalMatch = /^\/dashboard\/api\/approvals\/([^/]+)\/decide$/.exec(req.path);
+      if (approvalMatch) {
+        const approvalId = decodeSegment(approvalMatch[1]!);
+        if (!approvalId) return { status: 400, body: { ok: false, error: { code: 'bad_request', message: 'Invalid approval_id' } } };
+        const body = (await req.readJsonBody(DEFAULT_MAX_PROXY_BODY_BYTES)) as {
+          decision?: 'approve' | 'deny';
+        };
+        const decision = body?.decision === 'approve' || body?.decision === 'deny' ? body.decision : null;
+        if (!decision) {
+          return { status: 400, body: { ok: false, error: { code: 'bad_request', message: 'decision must be approve or deny' } } };
+        }
+        return jsonProxyResponse(await client.decideApproval(auth, approvalId, decision, 'dashboard_touch'));
+      }
+
+      const origMatch = /^\/dashboard\/api\/items\/([^/]+)\/original$/.exec(req.path);
+      if (origMatch) {
+        const itemId = decodeSegment(origMatch[1]!);
+        if (!itemId) return { status: 400, body: { ok: false, error: { code: 'bad_request', message: 'Invalid item_id' } } };
+        const exported = await client.exportOriginal(auth, itemId);
+        if (!exported.ok || !exported.data) return jsonProxyResponse(exported);
+        const asciiName = exported.data.filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+        return {
+          status: 200,
+          binary: { bytes: exported.data.bytes, contentType: exported.data.contentType },
+          headers: {
+            'Cache-Control': 'no-store',
+            'Content-Disposition': `attachment; filename="${asciiName || itemId}"`,
+            'X-Olympus-Filename': encodeURIComponent(exported.data.filename),
+            'X-Olympus-Sha256': exported.data.sha256,
+          },
+        };
+      }
+
+      return null;
+    }
+
+    if (req.method !== 'GET') return null;
+
+    // Explicit unlock / setup / fresh-touch page
+    if (req.path === '/unlock') {
+      const st = await client.unlockStatus(auth);
+      if (!st.ok || !st.data) {
+        return htmlResponse(
+          renderLayout({ title: 'Unavailable', unlocked: false, bodyHtml: '<h1 class="ptitle">Engine unavailable</h1>' }),
+          503,
+        );
+      }
+      const nextPath = sanitizeNextPath(req.query.get('next'));
+      const freshTouchMode = req.query.get('fresh') === '1';
+      return htmlResponse(
+        renderLayout({
+          title: st.data.claimed ? (freshTouchMode ? 'Confirm touch' : 'Unlock') : 'Setup',
+          unlocked: st.data.unlocked,
+          freshTouch: st.data.fresh_touch,
+          bodyHtml: renderUnlockScreen({ unlock: st.data, nextPath, freshTouchMode }),
+        }),
+        200,
+        st.setCookie && st.setCookie.length > 0 ? { 'Set-Cookie': st.setCookie } : undefined,
+      );
+    }
+
+    // One-time dashboard link handling (`/?link=<token>`) — never unlocks a locked browser (Plan 11.11)
+    if (req.path === '/' && req.query.get('link')) {
+      const token = req.query.get('link')!;
+      const redeemed = await client.unlockRedeemLink(auth, token);
+      if (redeemed.ok && redeemed.data?.valid) {
+        const target = sanitizeNextPath(redeemed.data.target_path);
+        if (redeemed.data.unlocked) {
+          const dest = redeemed.data.fresh_touch_required
+            ? `/unlock?fresh=1&next=${encodeURIComponent(target)}`
+            : target;
+          return redirectResponse(dest, redeemed.setCookie);
+        }
+        const st = await client.unlockStatus(auth);
+        if (st.ok && st.data) {
+          return htmlResponse(
+            renderLayout({
+              title: st.data.claimed ? 'Unlock' : 'Setup',
+              unlocked: false,
+              bodyHtml: renderUnlockScreen({
+                unlock: st.data,
+                nextPath: target,
+                linkNotice: 'Link verified. Unlock this browser to open the requested page.',
+              }),
+            }),
+          );
+        }
+      }
+      // Invalid/expired link falls through to locked/home view cleanly without leaking details
+    }
+
+    // All remaining screens require an unlocked dashboard session
+    const gate = await requireUnlock(req, auth);
+    if (!gate.unlocked) return gate.response;
+
+    // 1. Home
+    if (req.path === '/') {
+      const st = await client.status(auth);
+      if (!st.ok || !st.data) {
+        return renderAuthedPage('Home', 'home', gate.status, `<div class="panel err">Could not load status: ${st.errorMessage ?? 'error'}</div>`, gate.setCookie, 502);
+      }
+      return renderAuthedPage('Home', 'home', gate.status, renderHomeScreen(st.data), gate.setCookie);
+    }
+
+    // 2. Sources
+    if (req.path === '/sources') {
+      const [st, rules] = await Promise.all([client.status(auth), fetchOwnerRules(auth)]);
+      if (!st.ok || !st.data) {
+        return renderAuthedPage('Sources', 'sources', gate.status, '<div class="panel err">Could not load sources.</div>', gate.setCookie, 502);
+      }
+      return renderAuthedPage(
+        'Sources',
+        'sources',
+        gate.status,
+        renderSourcesScreen({ status: st.data, rules, nowMs: nowMs() }),
+        gate.setCookie,
+      );
+    }
+
+    // 2b. Source Picker (/sources/:account_id/picker)
+    const pickerMatch = /^\/sources\/([^/]+)\/picker$/.exec(req.path);
+    if (pickerMatch) {
+      const accountId = decodeSegment(pickerMatch[1]!);
+      if (!accountId) return null;
+      const viewParam = req.query.get('view') === 'folders' ? 'folders' : 'conversations';
+      const cursor = req.query.get('cursor') ?? undefined;
+      const [st, rules, convRes, foldRes] = await Promise.all([
+        client.status(auth),
+        fetchOwnerRules(auth),
+        client.list(auth, {
+          account_id: accountId,
+          kind: 'conversations',
+          limit: PICKER_PAGE_LIMIT,
+          ...(viewParam === 'conversations' && cursor ? { cursor } : {}),
+        }),
+        client.list(auth, {
+          account_id: accountId,
+          kind: 'folders',
+          limit: PICKER_PAGE_LIMIT,
+          ...(viewParam === 'folders' && cursor ? { cursor } : {}),
+        }),
+      ]);
+      const account = st.data?.sources.find((s) => s.account_id === accountId);
+      if (!account) {
+        return renderAuthedPage(
+          'Source not found',
+          'sources',
+          gate.status,
+          '<h1 class="ptitle">Source not found</h1><p><a class="btn sm" href="/sources">Back to Sources</a></p>',
+          gate.setCookie,
+          404,
+        );
+      }
+      const emptyList = { kind: 'conversations' as const, total_matching: 0, next_cursor: null };
+      const convs = convRes.ok && convRes.data?.status === 'done' ? convRes.data : emptyList;
+      const folders =
+        foldRes.ok && foldRes.data?.status === 'done'
+          ? foldRes.data
+          : { kind: 'folders' as const, total_matching: 0, next_cursor: null };
+      return renderAuthedPage(
+        `Picker — ${account.display_name || account.source}`,
+        'sources',
+        gate.status,
+        renderSourcePickerScreen({
+          account,
+          conversations: convs,
+          folders,
+          rules,
+          mode: viewParam,
+          nowMs: nowMs(),
+        }),
+        gate.setCookie,
+      );
+    }
+
+    // 3. Privacy (Rules | Your items | What AI apps received | People)
+    if (req.path === '/privacy') {
+      const rawTab = req.query.get('tab');
+      const subTab: PrivacySubTab =
+        rawTab === 'items' || rawTab === 'audit' || rawTab === 'people' ? rawTab : 'rules';
+
+      if (subTab === 'audit') {
+        const entries = options.readAuditEntries
+          ? await options.readAuditEntries(AUDIT_PAGE_LIMIT)
+          : [];
+        return renderAuthedPage(
+          'Privacy — Audit',
+          'privacy',
+          gate.status,
+          renderPrivacyAuditTab(entries),
+          gate.setCookie,
+        );
+      }
+      if (subTab === 'people') {
+        const res = await client.list(auth, {
+          kind: 'count',
+          group_by: 'person',
+          limit: PICKER_PAGE_LIMIT,
+        });
+        const list =
+          res.ok && res.data?.status === 'done'
+            ? res.data
+            : { kind: 'count' as const, total_matching: 0, counts: [], next_cursor: null };
+        return renderAuthedPage(
+          'Privacy — People',
+          'privacy',
+          gate.status,
+          renderPrivacyPeopleTab(list),
+          gate.setCookie,
+        );
+      }
+      if (subTab === 'items') {
+        const activeSource = req.query.get('source') ?? '';
+        const activeMediaKind = req.query.get('media_kind') ?? '';
+        const cursor = req.query.get('cursor') ?? undefined;
+        const [st, listRes] = await Promise.all([
+          client.status(auth),
+          client.list(auth, {
+            kind: 'items',
+            sort: 'newest_authored',
+            limit: ITEMS_PAGE_LIMIT,
+            ...(activeSource ? { source: activeSource } : {}),
+            ...(activeMediaKind ? { media_kind: activeMediaKind as 'text' } : {}),
+            ...(cursor ? { cursor } : {}),
+          }),
+        ]);
+        const sources = [...new Set((st.data?.sources ?? []).map((s) => s.source))].sort();
+        const list =
+          listRes.ok && listRes.data?.status === 'done'
+            ? listRes.data
+            : { kind: 'items' as const, total_matching: 0, items: [], next_cursor: null };
+        return renderAuthedPage(
+          'Privacy — Your items',
+          'privacy',
+          gate.status,
+          renderPrivacyItemsTab({ list, sources, activeSource, activeMediaKind }),
+          gate.setCookie,
+        );
+      }
+
+      // Default: Rules
+      const [st, rules] = await Promise.all([client.status(auth), fetchOwnerRules(auth)]);
+      const policy = options.getPolicySnapshot?.() ?? {
+        secure_send_mode: 'ask_me_first',
+        policy_prompt: '',
+      };
+      if (!st.ok || !st.data) {
+        return renderAuthedPage('Privacy', 'privacy', gate.status, '<div class="panel err">Could not load privacy state.</div>', gate.setCookie, 502);
+      }
+      return renderAuthedPage(
+        'Privacy — Rules',
+        'privacy',
+        gate.status,
+        renderPrivacyRulesTab({ policy, rules, status: st.data }),
+        gate.setCookie,
+      );
+    }
+
+    // 4. Settings
+    if (req.path === '/settings') {
+      const [st, doc] = await Promise.all([
+        client.status(auth),
+        client.manage(auth, { action: 'doctor' }),
+      ]);
+      if (!st.ok || !st.data) {
+        return renderAuthedPage('Settings', 'settings', gate.status, '<div class="panel err">Could not load settings.</div>', gate.setCookie, 502);
+      }
+      return renderAuthedPage(
+        'Settings',
+        'settings',
+        gate.status,
+        renderSettingsScreen({
+          status: st.data,
+          unlock: gate.status,
+          doctorChecks: doc.ok && doc.data?.checks ? doc.data.checks : [],
+          passkeys: doc.ok && doc.data?.passkeys ? doc.data.passkeys : gate.status.passkeys,
+        }),
+        gate.setCookie,
+      );
+    }
+
+    // 5. Approval page (/approvals/:approval_id)
+    const approvalPageMatch = /^\/approvals\/([^/]+)$/.exec(req.path);
+    if (approvalPageMatch) {
+      const approvalId = decodeSegment(approvalPageMatch[1]!);
+      if (!approvalId) return null;
+      const res = await client.getApproval(auth, approvalId);
+      const approval = res.ok && res.data ? res.data.approval : null;
+      return renderAuthedPage(
+        'Approval',
+        'home',
+        gate.status,
+        renderApprovalScreen({ approval, freshTouch: gate.status.fresh_touch, nowMs: nowMs() }),
+        gate.setCookie,
+        approval ? 200 : 404,
+      );
+    }
+
+    // 6. Exact-text viewer (/items/:item_id/exact or /items/:item_id)
+    const itemMatch = /^\/items\/([^/]+)(?:\/exact)?$/.exec(req.path);
+    if (itemMatch) {
+      const itemId = decodeSegment(itemMatch[1]!);
+      if (!itemId) return null;
+      const start = parseOptionalInt(req.query.get('start'));
+      const end = parseOptionalInt(req.query.get('end'));
+      const readRes =
+        start !== undefined && end !== undefined && end >= start
+          ? await client.read(auth, {
+              span: { item_id: itemId, start_char: start, end_char: end, widen: 'section' },
+            })
+          : await client.read(auth, { item_ids: [itemId] });
+      const result = readRes.ok && readRes.data?.status === 'done' ? readRes.data : null;
+      const found = Boolean(result?.items && result.items.length > 0);
+      return renderAuthedPage(
+        found ? result!.items[0]!.title || 'Exact text' : 'Item not found',
+        'privacy',
+        gate.status,
+        renderExactTextScreen({
+          itemId,
+          result,
+          startChar: start,
+          endChar: end,
+          errorMessage: !readRes.ok ? readRes.errorMessage : undefined,
+        }),
+        gate.setCookie,
+        found ? 200 : 404,
+      );
+    }
+
+    return null;
+  };
+}

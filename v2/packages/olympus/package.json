@@ -20,6 +20,7 @@
     "@olympus/connector-telegram": "workspace:*",
     "@olympus/connector-whatsapp": "workspace:*",
     "@olympus/connector-x": "workspace:*",
+    "@olympus/dashboard": "workspace:*",
     "@olympus/extract": "workspace:*",
     "@olympus/lifecycle": "workspace:*",
     "@olympus/memory-core": "workspace:*",

@@ -1,0 +1,450 @@
+// Progressive-enhancement browser script served at /dashboard/app.js.
+// Strict CSP compatible (script-src 'self', zero inline scripts, zero external deps).
+
+export const DASHBOARD_APP_JS = `(function () {
+  'use strict';
+
+  var CSRF_HEADER = { 'X-Olympus-Dashboard': '1', 'Content-Type': 'application/json' };
+
+  function b64uToBuf(s) {
+    var pad = s.length % 4 === 0 ? '' : '='.repeat(4 - (s.length % 4));
+    var b64 = s.replace(/-/g, '+').replace(/_/g, '/') + pad;
+    var bin = atob(b64);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out.buffer;
+  }
+
+  function bufToB64u(buf) {
+    var bytes = new Uint8Array(buf);
+    var bin = '';
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+  }
+
+  function postJson(url, body) {
+    return fetch(url, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: CSRF_HEADER,
+      body: JSON.stringify(body || {}),
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        return { ok: res.ok, status: res.status, data: data };
+      });
+    });
+  }
+
+  function setMsg(el, text, state) {
+    if (!el) return;
+    el.textContent = text || '';
+    if (state) el.setAttribute('data-state', state);
+    else el.removeAttribute('data-state');
+  }
+
+  function showBanner(text, changeId) {
+    var banner = document.getElementById('global-banner');
+    var msg = document.getElementById('global-banner-text');
+    var undoBtn = document.getElementById('global-undo-btn');
+    if (!banner || !msg) return;
+    msg.textContent = text;
+    if (undoBtn) {
+      if (changeId) {
+        undoBtn.hidden = false;
+        undoBtn.dataset.changeId = changeId;
+      } else {
+        undoBtn.hidden = true;
+        delete undoBtn.dataset.changeId;
+      }
+    }
+    banner.hidden = false;
+  }
+
+  function redirectFreshTouch() {
+    var next = window.location.pathname + window.location.search;
+    window.location.href = '/unlock?fresh=1&next=' + encodeURIComponent(next);
+  }
+
+  function handleErrorRedirect(res) {
+    var code = res && res.data && res.data.error && res.data.error.code;
+    if (code === 'unlock_required') {
+      var next = window.location.pathname + window.location.search;
+      window.location.href = '/unlock?next=' + encodeURIComponent(next);
+      return true;
+    }
+    if (code === 'fresh_touch_required') {
+      redirectFreshTouch();
+      return true;
+    }
+    return false;
+  }
+
+  // Banner dismiss + Undo
+  var dismissBtn = document.getElementById('global-dismiss-btn');
+  if (dismissBtn) {
+    dismissBtn.addEventListener('click', function () {
+      var b = document.getElementById('global-banner');
+      if (b) b.hidden = true;
+    });
+  }
+  var undoBtn = document.getElementById('global-undo-btn');
+  if (undoBtn) {
+    undoBtn.addEventListener('click', function () {
+      var cid = undoBtn.dataset.changeId;
+      if (!cid) return;
+      undoBtn.disabled = true;
+      postJson('/dashboard/api/manage', { operation: { action: 'undo', change_id: cid } }).then(function (res) {
+        undoBtn.disabled = false;
+        if (handleErrorRedirect(res)) return;
+        if (res.ok) {
+          showBanner('Undone.', null);
+          window.setTimeout(function () { window.location.reload(); }, 450);
+        } else {
+          var m = (res.data && res.data.error && res.data.error.message) || 'Undo failed';
+          showBanner(m, null);
+        }
+      });
+    });
+  }
+
+  // Lock & Revoke all
+  document.addEventListener('click', function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest('[data-action]') : null;
+    if (!btn) return;
+    var act = btn.getAttribute('data-action');
+    if (act === 'lock' || act === 'revoke-all') {
+      btn.disabled = true;
+      postJson('/dashboard/api/unlock/revoke', { all: act === 'revoke-all' }).then(function () {
+        window.location.href = '/unlock';
+      });
+    }
+  });
+
+  // WebAuthn passkey registration / authentication / fresh touch
+  document.addEventListener('click', function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest('[data-passkey-action]') : null;
+    if (!btn) return;
+    var purpose = btn.getAttribute('data-passkey-action');
+    var container = btn.closest('[data-unlock-next]');
+    var nextPath = (container && container.getAttribute('data-unlock-next')) || '/';
+    var msgEl = container ? container.querySelector('[data-passkey-msg]') : null;
+    var labelEl = document.getElementById('passkey-label');
+    var label = (labelEl && labelEl.value && labelEl.value.trim()) || 'Owner passkey';
+
+    if (!window.PublicKeyCredential || !navigator.credentials) {
+      setMsg(msgEl, 'Passkeys are not supported in this browser; use the unlock phrase option.', 'error');
+      return;
+    }
+    btn.disabled = true;
+    setMsg(msgEl, 'Waiting for your device touch…', '');
+    postJson('/dashboard/api/unlock/challenge', {
+      purpose: purpose,
+      origin: window.location.origin,
+      label: label,
+    })
+      .then(function (ch) {
+        if (!ch.ok) throw new Error((ch.data && ch.data.error && ch.data.error.message) || 'Challenge failed');
+        var opts = JSON.parse(ch.data.options_json);
+        if (purpose === 'register') {
+          opts.challenge = b64uToBuf(opts.challenge);
+          if (opts.user && opts.user.id) opts.user.id = b64uToBuf(opts.user.id);
+          if (Array.isArray(opts.excludeCredentials)) {
+            opts.excludeCredentials = opts.excludeCredentials.map(function (c) {
+              return Object.assign({}, c, { id: b64uToBuf(c.id) });
+            });
+          }
+          return navigator.credentials.create({ publicKey: opts }).then(function (cred) {
+            if (!cred) throw new Error('Passkey creation cancelled');
+            var payload = {
+              id: cred.id,
+              rawId: bufToB64u(cred.rawId),
+              type: cred.type,
+              response: {
+                clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+                attestationObject: bufToB64u(cred.response.attestationObject),
+                transports: typeof cred.response.getTransports === 'function' ? cred.response.getTransports() : [],
+              },
+              clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+            };
+            return postJson('/dashboard/api/unlock/verify-passkey', {
+              challenge_id: ch.data.challenge_id,
+              response_json: JSON.stringify(payload),
+              label: label,
+            });
+          });
+        }
+        opts.challenge = b64uToBuf(opts.challenge);
+        if (Array.isArray(opts.allowCredentials)) {
+          opts.allowCredentials = opts.allowCredentials.map(function (c) {
+            return Object.assign({}, c, { id: b64uToBuf(c.id) });
+          });
+        }
+        return navigator.credentials.get({ publicKey: opts }).then(function (cred) {
+          if (!cred) throw new Error('Passkey touch cancelled');
+          var payload = {
+            id: cred.id,
+            rawId: bufToB64u(cred.rawId),
+            type: cred.type,
+            response: {
+              clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+              authenticatorData: bufToB64u(cred.response.authenticatorData),
+              signature: bufToB64u(cred.response.signature),
+              userHandle: cred.response.userHandle ? bufToB64u(cred.response.userHandle) : undefined,
+            },
+            clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+          };
+          return postJson('/dashboard/api/unlock/verify-passkey', {
+            challenge_id: ch.data.challenge_id,
+            response_json: JSON.stringify(payload),
+            label: label,
+          });
+        });
+      })
+      .then(function (vr) {
+        btn.disabled = false;
+        if (!vr.ok) {
+          setMsg(msgEl, (vr.data && vr.data.error && vr.data.error.message) || 'Verification failed', 'error');
+          return;
+        }
+        setMsg(msgEl, 'Unlocked.', 'ok');
+        window.location.href = nextPath;
+      })
+      .catch(function (err) {
+        btn.disabled = false;
+        setMsg(msgEl, (err && err.message) || 'Passkey failed', 'error');
+      });
+  });
+
+  // Phrase setup / authenticate / fresh_touch
+  document.addEventListener('submit', function (ev) {
+    var form = ev.target && ev.target.closest ? ev.target.closest('[data-phrase-form]') : null;
+    if (!form) return;
+    ev.preventDefault();
+    var purpose = form.getAttribute('data-phrase-form');
+    var nextPath = form.getAttribute('data-unlock-next') || '/';
+    var msgEl = form.querySelector('[data-phrase-msg]');
+    var input = form.querySelector('input[name="phrase"]');
+    var phrase = input ? input.value : '';
+    setMsg(msgEl, 'Checking…', '');
+    postJson('/dashboard/api/unlock/verify-phrase', { purpose: purpose, phrase: phrase }).then(function (res) {
+      if (!res.ok) {
+        setMsg(msgEl, (res.data && res.data.error && res.data.error.message) || 'Invalid phrase', 'error');
+        return;
+      }
+      setMsg(msgEl, 'Unlocked.', 'ok');
+      window.location.href = nextPath;
+    });
+  });
+
+  // Manage operation buttons (Sync now, Send-it / Ask-me, Disconnect, Reconnect, One-time link, Remove rule)
+  document.addEventListener('click', function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest('[data-manage-op]') : null;
+    if (!btn) return;
+    var confirmText = btn.getAttribute('data-confirm');
+    if (confirmText && !window.confirm(confirmText)) return;
+    var op;
+    try { op = JSON.parse(btn.getAttribute('data-manage-op') || '{}'); } catch (_) { return; }
+    var row = btn.closest('.sact, .pbuttons, .panel') || btn.parentElement;
+    var msgEl = row ? row.querySelector('.actmsg') : null;
+    btn.disabled = true;
+    setMsg(msgEl, 'Working…', '');
+    postJson('/dashboard/api/manage', { operation: op }).then(function (res) {
+      btn.disabled = false;
+      if (handleErrorRedirect(res)) return;
+      if (!res.ok) {
+        setMsg(msgEl, (res.data && res.data.error && res.data.error.message) || 'Action failed', 'error');
+        return;
+      }
+      var d = res.data || {};
+      if (d.approval_required && d.approval_required.approval_url) {
+        window.location.href = d.approval_required.approval_url;
+        return;
+      }
+      if (d.sign_in && d.sign_in.kind === 'open_address' && d.sign_in.address) {
+        window.open(d.sign_in.address, '_blank', 'noopener');
+      }
+      if (d.dashboard_url) {
+        var out = document.querySelector('[data-link-output]');
+        if (out) out.textContent = d.dashboard_url;
+        showBanner('One-time link ready (valid 5 minutes).', null);
+        setMsg(msgEl, 'Created.', 'ok');
+        return;
+      }
+      setMsg(msgEl, d.summary || 'Done.', 'ok');
+      if (d.change_id) {
+        showBanner(d.summary || 'Updated.', d.change_id);
+      }
+      if (op.op === 'set_policy' || op.op === 'disconnect_source' || op.op === 'remove_rule') {
+        window.setTimeout(function () { window.location.reload(); }, 500);
+      }
+    });
+  });
+
+  // Per-row / per-source privacy selector (R29)
+  document.addEventListener('change', function (ev) {
+    var sel = ev.target && ev.target.closest ? ev.target.closest('[data-privacy-select]') : null;
+    if (!sel) return;
+    var val = sel.value;
+    var kind = sel.getAttribute('data-target-kind');
+    var targetId = sel.getAttribute('data-target-id');
+    var ruleId = sel.getAttribute('data-rule-id');
+    var row = sel.closest('.sact') || sel.parentElement;
+    var msgEl = row ? row.querySelector('.actmsg') : null;
+    var op =
+      val === 'default'
+        ? ruleId
+          ? { action: 'privacy', op: 'remove_rule', rule_id: ruleId }
+          : null
+        : {
+            action: 'privacy',
+            op: 'set_rule',
+            target_kind: kind,
+            target_id: targetId,
+            level: Number(val),
+          };
+    if (!op) return;
+    sel.disabled = true;
+    setMsg(msgEl, 'Saving…', '');
+    postJson('/dashboard/api/manage', { operation: op }).then(function (res) {
+      sel.disabled = false;
+      if (handleErrorRedirect(res)) return;
+      if (!res.ok) {
+        setMsg(msgEl, (res.data && res.data.error && res.data.error.message) || 'Failed', 'error');
+        return;
+      }
+      var d = res.data || {};
+      if (d.approval_required && d.approval_required.approval_url) {
+        window.location.href = d.approval_required.approval_url;
+        return;
+      }
+      setMsg(msgEl, 'Saved.', 'ok');
+      if (d.change_id) showBanner(d.summary || 'Privacy rule updated.', d.change_id);
+    });
+  });
+
+  // Approval Approve / Decline buttons
+  document.addEventListener('click', function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest('[data-approval-decision]') : null;
+    if (!btn) return;
+    var id = btn.getAttribute('data-approval-id');
+    var decision = btn.getAttribute('data-approval-decision');
+    var msgEl = document.querySelector('[data-approval-msg]');
+    btn.disabled = true;
+    setMsg(msgEl, 'Recording decision…', '');
+    postJson('/dashboard/api/approvals/' + encodeURIComponent(id) + '/decide', {
+      decision: decision,
+    }).then(function (res) {
+      btn.disabled = false;
+      if (handleErrorRedirect(res)) return;
+      if (!res.ok) {
+        setMsg(msgEl, (res.data && res.data.error && res.data.error.message) || 'Decision failed', 'error');
+        return;
+      }
+      setMsg(msgEl, decision === 'approve' ? 'Approved.' : 'Declined.', 'ok');
+      window.setTimeout(function () { window.location.reload(); }, 400);
+    });
+  });
+
+  // Picker row filter
+  document.addEventListener('input', function (ev) {
+    var inp = ev.target && ev.target.closest ? ev.target.closest('[data-picker-filter]') : null;
+    if (!inp) return;
+    var q = (inp.value || '').trim().toLowerCase();
+    var rows = document.querySelectorAll('[data-picker-row]');
+    for (var i = 0; i < rows.length; i++) {
+      var hay = rows[i].getAttribute('data-picker-row') || '';
+      rows[i].style.display = !q || hay.indexOf(q) >= 0 ? '' : 'none';
+    }
+  });
+
+  // Connect source & BYO OAuth secret forms
+  document.addEventListener('submit', function (ev) {
+    var form = ev.target && ev.target.closest ? ev.target.closest('[data-connect-source-form]') : null;
+    if (!form) return;
+    ev.preventDefault();
+    var src = (form.querySelector('input[name="source"]').value || '').trim();
+    var msgEl = form.querySelector('.actmsg');
+    if (!src) return;
+    setMsg(msgEl, 'Starting sign-in…', '');
+    postJson('/dashboard/api/manage', { operation: { action: 'setup', op: 'connect_source', source: src } }).then(function (res) {
+      if (handleErrorRedirect(res)) return;
+      if (!res.ok) {
+        setMsg(msgEl, (res.data && res.data.error && res.data.error.message) || 'Failed', 'error');
+        return;
+      }
+      var d = res.data || {};
+      if (d.sign_in && d.sign_in.kind === 'open_address' && d.sign_in.address) {
+        window.open(d.sign_in.address, '_blank', 'noopener');
+      }
+      setMsg(msgEl, d.summary || 'Sign-in started.', 'ok');
+    });
+  });
+
+  document.addEventListener('submit', function (ev) {
+    var form = ev.target && ev.target.closest ? ev.target.closest('[data-oauth-secret-form]') : null;
+    if (!form) return;
+    ev.preventDefault();
+    var src = (form.querySelector('input[name="source"]').value || '').trim();
+    var cid = (form.querySelector('input[name="client_id"]').value || '').trim();
+    var csec = (form.querySelector('input[name="client_secret"]').value || '').trim();
+    var msgEl = form.querySelector('.actmsg');
+    setMsg(msgEl, 'Saving…', '');
+    postJson('/dashboard/api/sign-in/secret', {
+      kind: 'oauth_app',
+      source: src,
+      client_id: cid,
+      client_secret: csec || undefined,
+    }).then(function (res) {
+      if (handleErrorRedirect(res)) return;
+      if (!res.ok) {
+        setMsg(msgEl, (res.data && res.data.error && res.data.error.message) || 'Save failed', 'error');
+        return;
+      }
+      setMsg(msgEl, 'Credentials stored.', 'ok');
+      form.reset();
+    });
+  });
+
+  // Download original binary button
+  document.addEventListener('click', function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest('[data-download-original]') : null;
+    if (!btn) return;
+    var itemId = btn.getAttribute('data-download-original');
+    var msgEl = document.querySelector('[data-download-msg]');
+    btn.disabled = true;
+    setMsg(msgEl, 'Fetching original…', '');
+    fetch('/dashboard/api/items/' + encodeURIComponent(itemId) + '/original', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: CSRF_HEADER,
+      body: '{}',
+    })
+      .then(function (res) {
+        if (!res.ok) {
+          return res.json().catch(function () { return {}; }).then(function (j) {
+            throw new Error((j && j.error && j.error.message) || 'Original file unavailable');
+          });
+        }
+        var rawName = res.headers.get('x-olympus-filename');
+        var filename = rawName ? decodeURIComponent(rawName) : itemId + '.bin';
+        return res.blob().then(function (blob) { return { blob: blob, filename: filename }; });
+      })
+      .then(function (out) {
+        btn.disabled = false;
+        var url = URL.createObjectURL(out.blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = out.filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+        setMsg(msgEl, 'Downloaded ' + out.filename, 'ok');
+      })
+      .catch(function (err) {
+        btn.disabled = false;
+        setMsg(msgEl, (err && err.message) || 'Download failed', 'error');
+      });
+  });
+})();
+`;

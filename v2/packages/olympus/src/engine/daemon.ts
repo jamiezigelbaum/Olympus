@@ -28,7 +28,12 @@ import type {
   HoldDataFolder,
 } from './deps.ts';
 import { createDiagnosticLogger } from './diagnostics.ts';
-import { type LoopbackHttpServer, startLoopbackHttpServer } from './http-server.ts';
+import {
+  type HttpRequestContext,
+  type HttpResponseSpec,
+  type LoopbackHttpServer,
+  startLoopbackHttpServer,
+} from './http-server.ts';
 import { createPolicyStore, type PolicyStore, reconcileApprovedLimitRaises } from './policy.ts';
 import { createEngineRouter } from './routes.ts';
 import { createEngineSettingsExecutor } from './settings.ts';
@@ -74,6 +79,7 @@ export interface EngineDaemonConfig {
   readonly onSignalStop?: () => void;
   readonly restart?: () => Promise<void> | void;
   readonly diagnosticLog?: boolean;
+  readonly dashboardHandler?: (req: HttpRequestContext) => Promise<HttpResponseSpec | null>;
   readonly nowMs?: () => number;
 }
 
@@ -437,6 +443,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       getHealth,
       isAllowedHost,
       diagnostics,
+      dashboardHandler: config.dashboardHandler,
     });
 
     server = await startLoopbackHttpServer(host, requestedPort, router);

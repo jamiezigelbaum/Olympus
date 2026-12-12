@@ -8,7 +8,6 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@olympus/memory-core": "workspace:*",
-    "@olympus/olympus": "workspace:*"
+    "@olympus/memory-core": "workspace:*"
   }
 }

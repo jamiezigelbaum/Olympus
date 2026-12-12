@@ -70,6 +70,7 @@ export interface RouteRuntime {
   readonly getHealth: () => HealthResponse;
   readonly isAllowedHost: (hostHeader: string | undefined) => boolean;
   readonly diagnostics?: DiagnosticLogger;
+  readonly dashboardHandler?: (req: HttpRequestContext) => Promise<HttpResponseSpec | null>;
 }
 
 interface TokenRuleProof {
@@ -590,6 +591,13 @@ export function createEngineRouter(
         return finalSpec;
       }
       if (!matched) {
+        if (rt.dashboardHandler) {
+          const dashRes = await rt.dashboardHandler(req);
+          if (dashRes) {
+            finalSpec = dashRes;
+            return finalSpec;
+          }
+        }
         finalSpec = errorResponse('not_found', 'Not found');
         return finalSpec;
       }

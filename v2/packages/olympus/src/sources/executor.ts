@@ -179,7 +179,7 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
     const descriptor = getDescriptor(sourceId);
     if (!descriptor) throw new EngineApiError('not_found', 'Unknown source.');
 
-    if (tap !== 'given' && descriptor.auth.kind === 'custom_session') {
+    if (descriptor.auth.kind === 'custom_session') {
       const pending = lifecycle.findLive(
         (r) =>
           r.sourceId === descriptor.sourceId &&

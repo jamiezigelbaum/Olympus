@@ -67,7 +67,7 @@ export const ASKER_PERMISSIONS: Readonly<Record<AskerColumn, AskerPermissions>> 
   owner_turn_private: p('private', 'secure', true, true, true, 'held_channel', true),
   owner_job_secure: p('secure', 'secure', false, false, false, 'none', false),
   owner_turn_secure: p('secure', 'secure', false, false, true, 'held_channel', true),
-  owner_at_dashboard: p('private', 'private', false, false, true, 'fresh_touch', false),
+  owner_at_dashboard: p('private', 'secure', false, false, true, 'fresh_touch', false),
 });
 
 export interface Asker {
