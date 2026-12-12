@@ -9,6 +9,7 @@ import {
 } from './client.ts';
 import { DASHBOARD_APP_JS } from './client-script.ts';
 import { DASHBOARD_SECURITY_HEADERS, renderLayout } from './html.ts';
+import { renderAdvancedScreen } from './screens/advanced.ts';
 import { renderApprovalScreen, renderExactTextScreen } from './screens/auxiliary.ts';
 import { renderHomeScreen } from './screens/home.ts';
 import {
@@ -16,6 +17,7 @@ import {
   renderPrivacyItemsTab,
   renderPrivacyPeopleTab,
   renderPrivacyRulesTab,
+  type PrivacyItemRow,
   type PrivacySubTab,
   type RuleFilterKind,
 } from './screens/privacy.ts';
@@ -30,6 +32,7 @@ import type {
   DashboardResponseSpec,
   DashboardTab,
   OwnerRule,
+  PersonListEntry,
   RuleTargetInfo,
   UnlockStatusResponse,
 } from './types.ts';
@@ -548,56 +551,120 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         );
       }
       if (subTab === 'people') {
-        const [res, personRulesPage] = await Promise.all([
-          client.list(auth, {
-            kind: 'count',
-            group_by: 'person',
+        const [peopleRes, personRulesPage] = await Promise.all([
+          client.manage(auth, {
+            action: 'people',
+            op: 'list',
             limit: PICKER_PAGE_LIMIT,
           }),
           fetchOwnerRulesPage(auth, { targetKind: 'person', limit: PICKER_PAGE_LIMIT }),
         ]);
-        const list =
-          res.ok && res.data?.status === 'done'
-            ? res.data
-            : { kind: 'count' as const, total_matching: 0, counts: [], next_cursor: null };
+        let people: readonly PersonListEntry[] = [];
+        const rawPeople = (peopleRes.data?.detail as { readonly people?: unknown } | undefined)
+          ?.people;
+        if (peopleRes.ok && Array.isArray(rawPeople)) {
+          people = rawPeople as readonly PersonListEntry[];
+        } else {
+          const fallback = await client.list(auth, {
+            kind: 'count',
+            group_by: 'person',
+            limit: PICKER_PAGE_LIMIT,
+          });
+          if (fallback.ok && fallback.data?.status === 'done') {
+            people = (fallback.data.counts ?? []).map((b) => ({
+              person_id: b.key,
+              display_name: b.label,
+              is_owner: false,
+              item_count: b.count,
+              sources: [],
+              identities: [],
+            }));
+          }
+        }
         return renderAuthedPage(
           'Privacy — People',
           'privacy',
           gate.status,
-          renderPrivacyPeopleTab({ list, rules: personRulesPage.rules }),
+          renderPrivacyPeopleTab({ people, rules: personRulesPage.rules }),
           gate.setCookie,
         );
       }
       if (subTab === 'items') {
+        const activeQuery = (req.query.get('q') ?? '').trim();
         const activeSource = req.query.get('source') ?? '';
         const activeMediaKind = req.query.get('media_kind') ?? '';
         const activePerson = req.query.get('person') ?? '';
         const activePersonLabel = req.query.get('person_label') ?? '';
         const cursor = req.query.get('cursor') ?? undefined;
-        const [st, listRes] = await Promise.all([
+
+        const filter = {
+          ...(activeSource ? { source: activeSource } : {}),
+          ...(activeMediaKind ? { media_kind: activeMediaKind as 'text' } : {}),
+          ...(activePerson ? { person: activePerson } : {}),
+        };
+
+        const [st, itemRulesPage] = await Promise.all([
           client.status(auth),
-          client.list(auth, {
+          fetchOwnerRulesPage(auth, { targetKind: 'item', limit: PICKER_PAGE_LIMIT }),
+        ]);
+
+        let items: PrivacyItemRow[] = [];
+        let nextCursor: string | null = null;
+        if (activeQuery) {
+          const searchRes = await client.search(auth, {
+            query: activeQuery,
+            ...(Object.keys(filter).length > 0 ? { filter } : {}),
+            limit: ITEMS_PAGE_LIMIT,
+            ...(cursor ? { cursor } : {}),
+          });
+          if (searchRes.ok && searchRes.data?.status === 'done') {
+            items = searchRes.data.hits.map((h) => ({
+              item_id: h.item_id,
+              title: h.title || h.conversation_title || `Untitled ${h.media_kind}`,
+              source: h.source,
+              media_kind: h.media_kind,
+              timestamp: h.authored_at ?? h.saved_at,
+              secure: h.secure,
+              snippet: h.snippet,
+            }));
+            nextCursor = searchRes.data.next_cursor ?? null;
+          }
+        } else {
+          const listRes = await client.list(auth, {
             kind: 'items',
             sort: 'newest_authored',
             limit: ITEMS_PAGE_LIMIT,
-            ...(activeSource ? { source: activeSource } : {}),
-            ...(activeMediaKind ? { media_kind: activeMediaKind as 'text' } : {}),
-            ...(activePerson ? { person: activePerson } : {}),
+            ...filter,
             ...(cursor ? { cursor } : {}),
-          }),
-        ]);
+          });
+          if (listRes.ok && listRes.data?.status === 'done') {
+            items = (listRes.data.items ?? []).map((it) => ({
+              item_id: it.item_id,
+              title: it.title || it.conversation_title || `Untitled ${it.media_kind}`,
+              source: it.source,
+              media_kind: it.media_kind,
+              timestamp: it.authored_at ?? it.saved_at,
+              secure: it.secure,
+            }));
+            nextCursor = listRes.data.next_cursor ?? null;
+          }
+        }
+
+        const itemRulesMap = new Map<string, OwnerRule>();
+        for (const r of itemRulesPage.rules) {
+          if (r.target_kind === 'item') itemRulesMap.set(r.target_id, r);
+        }
         const sources = [...new Set((st.data?.sources ?? []).map((s) => s.source))].sort();
-        const list =
-          listRes.ok && listRes.data?.status === 'done'
-            ? listRes.data
-            : { kind: 'items' as const, total_matching: 0, items: [], next_cursor: null };
         return renderAuthedPage(
           'Privacy — Your items',
           'privacy',
           gate.status,
           renderPrivacyItemsTab({
-            list,
+            items,
+            itemRules: itemRulesMap,
+            nextCursor,
             sources,
+            activeQuery,
             activeSource,
             activeMediaKind,
             ...(activePerson ? { activePerson } : {}),
@@ -660,13 +727,12 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           targetInfo,
           activeFilter,
           nextItemCursor: itemRulesPage.nextCursor,
-          status: st.data,
         }),
         gate.setCookie,
       );
     }
 
-    // 4. Settings
+    // 4. Settings (minimal everyday settings)
     if (req.path === '/settings') {
       const [st, doc] = await Promise.all([
         client.status(auth),
@@ -689,8 +755,35 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         renderSettingsScreen({
           status: st.data,
           unlock: gate.status,
-          doctorChecks: doc.ok && doc.data?.checks ? doc.data.checks : [],
           passkeys: doc.ok && doc.data?.passkeys ? doc.data.passkeys : gate.status.passkeys,
+        }),
+        gate.setCookie,
+      );
+    }
+
+    // 4b. Advanced (models, diagnostics, spend, limits, BYO OAuth, CLI ops)
+    if (req.path === '/advanced') {
+      const [st, doc] = await Promise.all([
+        client.status(auth),
+        client.manage(auth, { action: 'doctor' }),
+      ]);
+      if (!st.ok || !st.data) {
+        return renderAuthedPage(
+          'Advanced',
+          'advanced',
+          gate.status,
+          '<div class="panel err">Could not load advanced details.</div>',
+          gate.setCookie,
+          502,
+        );
+      }
+      return renderAuthedPage(
+        'Advanced',
+        'advanced',
+        gate.status,
+        renderAdvancedScreen({
+          status: st.data,
+          doctorChecks: doc.ok && doc.data?.checks ? doc.data.checks : [],
         }),
         gate.setCookie,
       );

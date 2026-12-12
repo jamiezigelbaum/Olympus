@@ -13,6 +13,7 @@ import type {
   QueueDeps,
   QueueStageCounts,
   QueueState,
+  QueueThroughput,
 } from '../contracts/queue.ts';
 import type { OwnedDir } from '../owned-dir.ts';
 import {
@@ -43,6 +44,16 @@ import { createWorkerSupervisor } from './spawn.ts';
 import { runEmbedStage, runJudgeStage, runScreenStage, type StageContext } from './stages.ts';
 
 const STAGES: readonly WorkStage[] = ['extract', 'screen', 'judge', 'embed'];
+const THROUGHPUT_WINDOW_MS = 10 * 60 * 1000; // number-ok: 10-minute rolling throughput window
+const THROUGHPUT_MAX_SAMPLES = 256; // number-ok: bounded ring buffer of completion samples per stage
+const MS_PER_MINUTE = 60_000; // number-ok: milliseconds in one minute
+const MIN_THROUGHPUT_SPAN_MS = 1_000; // number-ok: floor divisor to avoid noisy sub-second spikes
+
+interface ThroughputSample {
+  readonly ts: number;
+  readonly count: number;
+  readonly durationMs: number;
+}
 
 export interface QueueRuntimeDeps extends Omit<QueueDeps, 'dataDir' | 'installBinDir'> {
   readonly dataDir?: string;
@@ -113,6 +124,73 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   let journalClearOwedSince: number | null = null;
   let settlePending = false;
   const stageInFlight: Record<WorkStage, number> = { extract: 0, screen: 0, judge: 0, embed: 0 };
+  const stageSamples: Record<WorkStage, ThroughputSample[]> = {
+    extract: [],
+    screen: [],
+    judge: [],
+    embed: [],
+  };
+
+  function pruneSamples(stage: WorkStage, now: number): ThroughputSample[] {
+    const list = stageSamples[stage];
+    const cutoff = now - THROUGHPUT_WINDOW_MS;
+    while (list.length > 0 && list[0]!.ts < cutoff) list.shift();
+    return list;
+  }
+
+  function recordCompleted(stage: WorkStage, count: number, durationMs: number): void {
+    if (count <= 0) return;
+    const now = nowMs();
+    const list = pruneSamples(stage, now);
+    list.push({ ts: now, count, durationMs: Math.max(1, durationMs) });
+    if (list.length > THROUGHPUT_MAX_SAMPLES) list.shift();
+  }
+
+  function stageRatePerMin(stage: WorkStage, now: number): number | null {
+    const list = pruneSamples(stage, now);
+    if (list.length === 0) return null;
+    let totalCount = 0;
+    for (const s of list) totalCount += s.count;
+    const first = list[0]!;
+    const windowStart = first.ts - first.durationMs;
+    const spanMs = Math.max(MIN_THROUGHPUT_SPAN_MS, now - windowStart);
+    return (totalCount / spanMs) * MS_PER_MINUTE;
+  }
+
+  function computeThroughput(
+    stages: Readonly<Record<WorkStage, QueueStageCounts>>,
+    now: number,
+  ): QueueThroughput {
+    const extractRate = stageRatePerMin('extract', now);
+    const judgeRate = stageRatePerMin('judge', now);
+    const embedRate = stageRatePerMin('embed', now);
+    const activeRates: number[] = [];
+    const remainingCandidates: number[] = [];
+    const consider = (stage: WorkStage, rate: number | null) => {
+      if (rate !== null && rate > 0) {
+        activeRates.push(rate);
+        const rem = stages[stage].pending + stages[stage].in_flight + stages[stage].retrying;
+        if (rem > 0) {
+          remainingCandidates.push(Math.round((rem / rate) * MS_PER_MINUTE));
+        }
+      }
+    };
+    consider('extract', extractRate);
+    consider('judge', judgeRate);
+    consider('embed', embedRate);
+    const round1 = (v: number | null): number | null =>
+      v === null ? null : Math.round(v * 10) / 10; // number-ok: 1 decimal place rate formatting
+    const totalRate = activeRates.length > 0 ? activeRates.reduce((a, b) => a + b, 0) : null;
+    const estimatedRemainingMs =
+      remainingCandidates.length > 0 ? Math.max(...remainingCandidates) : null;
+    return {
+      extract_per_min: round1(extractRate),
+      judge_per_min: round1(judgeRate),
+      embed_per_min: round1(embedRate),
+      total_per_min: round1(totalRate),
+      estimated_remaining_ms: estimatedRemainingMs,
+    };
+  }
 
   let wakeResolve: (() => void) | null = null;
   let wakeupQueued = false;
@@ -292,6 +370,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       setStageInFlight: (stage, count) => {
         stageInFlight[stage] = count;
       },
+      recordCompleted,
       recordFailure,
       onPreempted: () => {
         preemptedCount += 1;
@@ -456,6 +535,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
         preempted_count: preemptedCount,
         journal_clear_owed_since: journalClearOwedSince,
         pacing: (await pacing.current()).status,
+        throughput: computeThroughput(stages, now),
       };
     },
   };

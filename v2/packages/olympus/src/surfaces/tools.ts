@@ -106,7 +106,14 @@ const RULE_TARGET_KINDS: readonly OwnerRuleTargetKind[] = [
   'person',
   'item',
 ];
-const MANAGE_ACTIONS: readonly ManageAction[] = ['status', 'doctor', 'setup', 'privacy', 'undo'];
+const MANAGE_ACTIONS: readonly ManageAction[] = [
+  'status',
+  'doctor',
+  'setup',
+  'privacy',
+  'people',
+  'undo',
+];
 const LEVEL_VALUES = [LEVEL_PRIVATE, LEVEL_SECURE, LEVEL_SECRET] as const;
 
 const scalar =
@@ -178,6 +185,7 @@ export const MANAGE_OP_FIELDS: ManageOpFieldTable = Object.freeze({
       connect_source: fieldSpec(['source'], ['source', 'account_id']),
       disconnect_source: fieldSpec([], ['source', 'account_id']),
       delete_source: fieldSpec([], ['source', 'account_id', 'remove_accounts']),
+      rename_source: fieldSpec(['account_id', 'display_name']),
       sync_now: fieldSpec([], ['source', 'account_id']),
       open_dashboard_link: fieldSpec([]),
       set_limit: fieldSpec(['limit_name', 'limit_value']),
@@ -208,6 +216,22 @@ export const MANAGE_OP_FIELDS: ManageOpFieldTable = Object.freeze({
         [],
         ['target_kind', 'target', 'target_id', 'limit', 'cursor'],
         [pair('target', 'target_id', false)],
+      ),
+    }),
+  }),
+  people: Object.freeze({
+    requiresOp: true,
+    ops: Object.freeze({
+      list: fieldSpec([], ['limit']),
+      rename: fieldSpec(
+        ['display_name'],
+        ['person', 'person_id', 'display_name'],
+        [pair('person', 'person_id')],
+      ),
+      merge: fieldSpec(
+        [],
+        ['person', 'person_id', 'other_person', 'other_person_id', 'display_name'],
+        [pair('person', 'person_id'), pair('other_person', 'other_person_id')],
       ),
     }),
   }),
@@ -313,6 +337,7 @@ function buildManageProperties(sourceIds: readonly string[]): Record<ManageFlatK
     fix: bool('For doctor.'),
     source: str(sourceDescription(sourceIds, false)),
     account_id: str(),
+    display_name: str('New display name.'),
     remove_accounts: bool('Remove account rows as well when deleting source data.'),
     limit_name: str(),
     limit_value: int(undefined, 0),
@@ -337,6 +362,10 @@ function buildManageProperties(sourceIds: readonly string[]): Record<ManageFlatK
     target_kind: strEnum(RULE_TARGET_KINDS, 'Rule target kind.'),
     target: str('Target name.'),
     target_id: priorId('target', 'target'),
+    person: str('Person name.'),
+    person_id: priorId('person', 'person'),
+    other_person: str('Second person name for merge.'),
+    other_person_id: priorId('second person', 'other_person'),
     rule_id: str(),
     limit: int('Page size for list_rules.', 1),
     cursor: str('Next page cursor for list_rules.'),

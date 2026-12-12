@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import {
   type ApprovedLimitRaises,
   type CallerContext,
+  type ConnectorRegistryView,
   type LimitName,
   loadLimitsFromDataDir,
   mergeLimitsOverrides,
@@ -29,6 +30,7 @@ import type {
   HealthResponse,
   ManageOperation,
   ManageSetupOp,
+  StatusAvailableConnector,
   StatusResponse,
 } from './api-types.ts';
 import type { BackgroundStartPart } from './deps.ts';
@@ -54,6 +56,7 @@ export interface SettingsExecutorDeps {
   readonly unlock: UnlockManager;
   readonly queue: Queue;
   readonly models: ModelRouter;
+  readonly connectorRegistry?: ConnectorRegistryView;
   readonly getGate: () => Gate;
   readonly getStatusParts: () => StatusParts;
   readonly getHealth: () => HealthResponse;
@@ -221,6 +224,23 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
         action_label: 'Continue',
       });
     }
+    const connectedBySource = new Map<string, number>();
+    for (const src of sources) {
+      connectedBySource.set(src.source, (connectedBySource.get(src.source) ?? 0) + 1);
+    }
+    const available_connectors: readonly StatusAvailableConnector[] | undefined =
+      deps.connectorRegistry
+        ? deps.connectorRegistry.descriptors
+            .map((d) => ({
+              source_id: d.sourceId,
+              display_name: d.displayName,
+              auth_kind: d.auth.kind,
+              connected_count: connectedBySource.get(d.sourceId) ?? 0,
+            }))
+            .sort((a, b) => a.display_name.localeCompare(b.display_name))
+        : undefined;
+    const tp = qs.throughput;
+    const effectiveRemainingMs = estimated_remaining_ms ?? tp?.estimated_remaining_ms ?? null;
     return {
       engine_version: deps.engineVersion,
       uptime_ms: health.uptime_ms,
@@ -231,13 +251,22 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
             ? `${needs_you.length} items need you`
             : 'All sources healthy',
       sources,
+      ...(available_connectors ? { available_connectors } : {}),
       needs_you,
       in_progress: {
         extracting: stageActive(qs.stages.extract),
         judging: stageActive(qs.stages.judge),
         embedding: stageActive(qs.stages.embed),
         downloading_models,
-        estimated_remaining_ms,
+        estimated_remaining_ms: effectiveRemainingMs,
+        ...(tp
+          ? {
+              extract_per_min: tp.extract_per_min,
+              judge_per_min: tp.judge_per_min,
+              embed_per_min: tp.embed_per_min,
+              total_per_min: tp.total_per_min,
+            }
+          : {}),
       },
       spending,
       models: deps.models.listJobAssignments(),

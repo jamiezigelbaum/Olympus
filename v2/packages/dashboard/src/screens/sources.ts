@@ -1,14 +1,22 @@
-// Sources screen & non-regressing Pickers with per-row privacy choice (Plan 10 #2, R29, R39).
+// Minimal Sources screen & Pickers with per-row privacy choice, clickable connector picker,
+// and inline account renaming (Plan 10 #2, R29, R39).
 
 import { LEVEL_PRIVATE, LEVEL_SECRET, LEVEL_SECURE } from '@olympus/memory-core';
 import {
   escapeHtml,
+  formatAccountLabel,
   formatCount,
   formatRelativeTime,
   formatSourceTitle,
   tierName,
 } from '../html.ts';
-import type { ListResult, OwnerRule, StatusResponse, StatusSourceEntry } from '../types.ts';
+import type {
+  ListResult,
+  OwnerRule,
+  StatusAvailableConnector,
+  StatusResponse,
+  StatusSourceEntry,
+} from '../types.ts';
 
 function statusDotClass(s: StatusSourceEntry): string {
   if (s.status === 'active') return 'on';
@@ -17,13 +25,13 @@ function statusDotClass(s: StatusSourceEntry): string {
   return 'attn';
 }
 
-function statusWord(s: StatusSourceEntry): string {
-  if (s.status === 'active') return 'Connected';
+function statusNote(s: StatusSourceEntry): string | null {
+  if (s.status === 'active') return null;
   if (s.status === 'paused') return 'Paused';
   if (s.status === 'auth_error') return 'Needs sign-in';
   if (s.status === 'rate_limited') return 'Rate limited';
   if (s.status === 'stale') return 'Stale';
-  return 'Error';
+  return 'Needs attention';
 }
 
 function renderPrivacySelect(input: {
@@ -38,7 +46,7 @@ function renderPrivacySelect(input: {
       : 'default';
   const ruleIdAttr = input.currentRule ? ` data-rule-id="${escapeHtml(input.currentRule.id)}"` : '';
   const opts = [
-    ['default', 'Default (auto)'],
+    ['default', 'Auto'],
     [String(LEVEL_PRIVATE), 'Private'],
     [String(LEVEL_SECURE), 'Secure'],
     [String(LEVEL_SECRET), 'Secret'],
@@ -49,9 +57,54 @@ function renderPrivacySelect(input: {
     )
     .join('');
 
-  return `<select aria-label="${escapeHtml(input.label)}" data-privacy-select
+  return `<select class="compact-select" aria-label="${escapeHtml(input.label)}" data-privacy-select
     data-target-kind="${escapeHtml(input.targetKind)}"
     data-target-id="${escapeHtml(input.targetId)}"${ruleIdAttr}>${opts}</select>`;
+}
+
+function renderConnectorPicker(connectors: readonly StatusAvailableConnector[] | undefined): string {
+  if (!connectors || connectors.length === 0) {
+    return `<form class="rowform" data-connect-source-form style="margin-bottom:8px">
+      <input type="text" name="source" required placeholder="Source ID" autocomplete="off">
+      <button class="btn primary sm" type="submit">Connect</button>
+      <span class="actmsg" role="status"></span>
+    </form>`;
+  }
+
+  const interactive = connectors.filter(
+    (c) => c.auth_kind === 'oauth2' || c.auth_kind === 'custom_session',
+  );
+  const localOrImport = connectors.filter(
+    (c) => c.auth_kind !== 'oauth2' && c.auth_kind !== 'custom_session',
+  );
+
+  const cardsHtml = interactive
+    .map((c) => {
+      const payload = JSON.stringify({
+        action: 'setup',
+        op: 'connect_source',
+        source: c.source_id,
+      });
+      const badge = c.connected_count > 0 ? 'Add another' : 'Connect';
+      return `<button class="ccard" type="button" data-manage-op='${escapeHtml(payload)}'>
+        <span>${escapeHtml(c.display_name)}</span>
+        <span class="ccard-meta">${escapeHtml(badge)}</span>
+      </button>`;
+    })
+    .join('');
+
+  const localNames = localOrImport.map((c) => c.display_name).join(', ');
+  const localNote = localNames
+    ? `<p class="pnote" style="margin:10px 0 0">${escapeHtml(localNames)} can be added from your agent or the CLI. Need custom OAuth app credentials? See <a href="/advanced#oauth">Advanced</a>.</p>`
+    : '<p class="pnote" style="margin:10px 0 0">Need custom OAuth app credentials? See <a href="/advanced#oauth">Advanced</a>.</p>';
+
+  return `
+    <div class="panel" style="margin:0;padding:12px 14px">
+      <div class="cgrid">${cardsHtml}</div>
+      <div class="actmsg" style="margin-top:8px" role="status"></div>
+    </div>
+    ${localNote}
+  `;
 }
 
 export function renderSourcesScreen(input: {
@@ -68,14 +121,18 @@ export function renderSourcesScreen(input: {
     .map((src) => {
       const rule = accountRules.get(src.account_id);
       const pending = src.pending_extract + src.pending_judge;
-      const metaParts = [
-        statusWord(src),
-        `${formatCount(src.item_count)} items`,
-        `Last synced ${formatRelativeTime(src.last_success_at, input.nowMs)}`,
-      ];
+      const friendlyLabel = formatAccountLabel(src);
+      const titleText = formatSourceTitle(src.source);
+      const showSublabel = friendlyLabel.toLowerCase() !== titleText.toLowerCase();
+      const metaParts: string[] = [];
+      const problem = statusNote(src);
+      if (problem) metaParts.push(problem);
+      metaParts.push(`${formatCount(src.item_count)} items`);
+      if (src.last_success_at !== null) {
+        metaParts.push(`Synced ${formatRelativeTime(src.last_success_at, input.nowMs)}`);
+      }
       if (pending > 0) metaParts.push(`${formatCount(pending)} sorting`);
-      if (src.parked_failures > 0) metaParts.push(`${formatCount(src.parked_failures)} skipped`);
-      if (rule && rule.tier !== null) metaParts.push(`Rule: ${tierName(rule.tier)}`);
+      if (rule && rule.tier !== null) metaParts.push(tierName(rule.tier));
 
       const syncPayload = JSON.stringify({
         action: 'setup',
@@ -104,34 +161,45 @@ export function renderSourcesScreen(input: {
               }),
             )}'>Reconnect</button>`
           : '';
+      const pickerHref = `/sources/${encodeURIComponent(src.account_id)}/picker`;
+      const drawerId = `rename-src-${src.account_id}`;
 
       return `<div class="srow">
         <div class="smain">
           <div class="stitle">
             <span class="dot ${statusDotClass(src)}" aria-hidden="true"></span>
-            <span>${escapeHtml(formatSourceTitle(src.source))}</span>
-            <span class="pill">${escapeHtml(src.display_name || src.part)}</span>
+            <a class="rowlink" href="${pickerHref}">${escapeHtml(titleText)}</a>
+            ${showSublabel ? `<span class="sublabel">${escapeHtml(friendlyLabel)}</span>` : ''}
           </div>
           <div class="sline">${escapeHtml(metaParts.join(' · '))}</div>
         </div>
         <div class="sact">
           ${reconnectBtn}
-          <button class="btn sm" type="button" data-manage-op='${escapeHtml(syncPayload)}'>Sync now</button>
-          <a class="btn sm" href="/sources/${encodeURIComponent(src.account_id)}/picker">Choose chats / folders</a>
           ${renderPrivacySelect({
             targetKind: 'account',
             targetId: src.account_id,
             currentRule: rule,
-            label: `Privacy choice for ${src.display_name || src.source}`,
+            label: `Privacy choice for ${titleText} ${friendlyLabel}`,
           })}
           <details class="rowmenu">
-            <summary class="btn sm" aria-label="More actions for ${escapeHtml(src.display_name || src.source)}">⋯</summary>
+            <summary class="btn sm" aria-label="Actions for ${escapeHtml(titleText)} ${escapeHtml(friendlyLabel)}">⋯</summary>
             <div class="rowmenu-pop">
+              <button class="btn sm" type="button" data-manage-op='${escapeHtml(syncPayload)}'>Sync now</button>
+              <a class="btn sm" href="${pickerHref}">Chats &amp; folders</a>
+              <button class="btn sm" type="button" data-toggle-drawer="${escapeHtml(drawerId)}">Rename</button>
               <button class="btn sm danger" type="button" data-confirm="Disconnect this source?" data-manage-op='${escapeHtml(disconnectPayload)}'>Disconnect</button>
               <button class="btn sm danger" type="button" data-confirm="Delete all indexed data for this source? This cannot be undone." data-manage-op='${escapeHtml(deletePayload)}'>Delete indexed data</button>
             </div>
           </details>
           <span class="actmsg" role="status"></span>
+        </div>
+        <div class="inline-drawer" id="${escapeHtml(drawerId)}" hidden>
+          <form class="rowform" data-rename-source-form data-account-id="${escapeHtml(src.account_id)}">
+            <input type="text" name="display_name" required value="${escapeHtml(friendlyLabel)}" placeholder="Friendly name" style="flex:1 1 220px" autocomplete="off">
+            <button class="btn primary sm" type="submit">Save name</button>
+            <button class="btn sm" type="button" data-close-drawer="${escapeHtml(drawerId)}">Cancel</button>
+            <span class="actmsg" role="status"></span>
+          </form>
         </div>
       </div>`;
     })
@@ -139,7 +207,7 @@ export function renderSourcesScreen(input: {
 
   return `
     <h1 class="ptitle">Sources</h1>
-    <p class="pintro">Connected accounts, live sync state, per-source privacy choices, and chat/folder pickers.</p>
+    <p class="pintro">Connected accounts and per-source privacy defaults. Click any source to choose chats or folders.</p>
     <div class="srows">
       ${rows || '<div class="srow nodot"><div class="smain"><div class="sline">No sources connected yet.</div></div></div>'}
     </div>
@@ -147,24 +215,7 @@ export function renderSourcesScreen(input: {
     <details class="sheet">
       <summary>Add a source</summary>
       <div class="sheet-body">
-        <p class="pnote">Start sign-in for a built-in connector, or store OAuth app credentials before signing in.</p>
-        <form class="rowform" data-connect-source-form style="margin-bottom:12px">
-          <input type="text" name="source" required placeholder="Source ID (e.g. email, files, notes)" autocomplete="off">
-          <button class="btn primary sm" type="submit">Connect source</button>
-          <span class="actmsg" role="status"></span>
-        </form>
-        <details class="sheet" style="margin:8px 0 0">
-          <summary>Store custom OAuth app credentials (BYO)</summary>
-          <div class="sheet-body">
-            <form class="rowform" data-oauth-secret-form>
-              <input type="text" name="source" required placeholder="Source ID" autocomplete="off">
-              <input type="text" name="client_id" required placeholder="OAuth Client ID" autocomplete="off">
-              <input type="password" name="client_secret" placeholder="OAuth Client Secret (optional)" autocomplete="new-password">
-              <button class="btn sm" type="submit">Save credentials</button>
-              <span class="actmsg" role="status"></span>
-            </form>
-          </div>
-        </details>
+        ${renderConnectorPicker(input.status.available_connectors)}
       </div>
     </details>
   `;
@@ -196,8 +247,8 @@ export function renderSourcePickerScreen(input: {
         : input.mode;
 
   const tabs = `<div class="subtabs">
-    <a class="subtab${activeMode === 'conversations' ? ' on' : ''}" href="${baseHref}?view=conversations">Chats / threads (${formatCount(input.conversations.conversations?.length ?? 0)})</a>
-    <a class="subtab${activeMode === 'folders' ? ' on' : ''}" href="${baseHref}?view=folders">Folders / labels (${formatCount(input.folders.folders?.length ?? 0)})</a>
+    <a class="subtab${activeMode === 'conversations' ? ' on' : ''}" href="${baseHref}?view=conversations">Chats (${formatCount(input.conversations.conversations?.length ?? 0)})</a>
+    <a class="subtab${activeMode === 'folders' ? ' on' : ''}" href="${baseHref}?view=folders">Folders &amp; labels (${formatCount(input.folders.folders?.length ?? 0)})</a>
   </div>`;
 
   let listHtml = '';
@@ -217,9 +268,8 @@ export function renderSourcePickerScreen(input: {
                 <div class="smain">
                   <div class="stitle">
                     <span>${escapeHtml(c.title || c.conversation_id)}</span>
-                    <span class="pill">${escapeHtml(c.kind)}</span>
                   </div>
-                  <div class="sline">${formatCount(c.item_count)} items · Last active ${formatRelativeTime(c.last_item_at, input.nowMs)}</div>
+                  <div class="sline">${formatCount(c.item_count)} items · ${formatRelativeTime(c.last_item_at, input.nowMs)}</div>
                 </div>
                 <div class="sact">
                   ${renderPrivacySelect({
@@ -248,7 +298,6 @@ export function renderSourcePickerScreen(input: {
                 <div class="smain">
                   <div class="stitle">
                     <span>${escapeHtml(label)}</span>
-                    <span class="pill">${escapeHtml(f.grouping_kind)}</span>
                   </div>
                   <div class="sline">${formatCount(f.item_count)} items</div>
                 </div>
@@ -269,14 +318,15 @@ export function renderSourcePickerScreen(input: {
   const nextLink = nextCursor
     ? `<div class="pbuttons"><a class="btn sm" href="${baseHref}?view=${activeMode}&cursor=${encodeURIComponent(nextCursor)}">Next page</a></div>`
     : '';
+  const acctLabel = formatAccountLabel(input.account);
 
   return `
     <p class="pnote"><a href="/sources">&larr; Back to Sources</a></p>
-    <h1 class="ptitle">${escapeHtml(formatSourceTitle(input.account.source))} — ${escapeHtml(input.account.display_name || input.account.part)}</h1>
-    <p class="pintro">Set per-row privacy choices for individual chats, threads, folders, or labels. Lowering a level requires a fresh touch.</p>
+    <h1 class="ptitle">${escapeHtml(formatSourceTitle(input.account.source))} <span class="sublabel">${escapeHtml(acctLabel)}</span></h1>
+    <p class="pintro">Set privacy defaults for individual chats, threads, folders, or labels.</p>
     ${tabs}
     <div class="rowform" style="margin-bottom:12px">
-      <input type="text" data-picker-filter placeholder="Filter listed rows…" style="flex:1 1 240px" autocomplete="off">
+      <input type="text" data-picker-filter placeholder="Filter…" style="flex:1 1 240px" autocomplete="off">
     </div>
     <div class="srows">${listHtml}</div>
     ${nextLink}

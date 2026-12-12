@@ -70,6 +70,14 @@ export interface QueuePacingStatus {
   readonly idle_ms: number | null;
 }
 
+export interface QueueThroughput {
+  readonly extract_per_min: number | null;
+  readonly judge_per_min: number | null;
+  readonly embed_per_min: number | null;
+  readonly total_per_min: number | null;
+  readonly estimated_remaining_ms: number | null;
+}
+
 export interface QueueStatus {
   readonly state: QueueState;
   readonly stages: Readonly<Record<WorkStage, QueueStageCounts>>;
@@ -80,6 +88,7 @@ export interface QueueStatus {
   readonly preempted_count: number;
   readonly journal_clear_owed_since: number | null;
   readonly pacing?: QueuePacingStatus;
+  readonly throughput?: QueueThroughput;
 }
 
 export interface Queue {

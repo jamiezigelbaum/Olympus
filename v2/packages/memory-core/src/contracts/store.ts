@@ -196,11 +196,13 @@ export interface Store {
     readonly status?: AccountStatus;
   }): Promise<readonly Account[]>;
   updateAccountHealth(accountId: string, patch: AccountHealthPatch): Promise<Account>;
+  renameAccount?(accountId: string, displayName: string): Promise<Account | null>;
   upsertConversation(input: UpsertConversationInput): Promise<Conversation>;
   findConversation(accountId: string, externalId: string): Promise<Conversation | null>;
   upsertFolder(input: UpsertFolderInput): Promise<Folder>;
   applyFolderMembers(input: ApplyFolderMembersInput): Promise<ApplyFolderMembersResult>;
   upsertPerson(input: UpsertPersonInput): Promise<Person>;
+  renamePerson?(personId: string, displayName: string): Promise<Person | null>;
   upsertIdentity(input: UpsertIdentityInput): Promise<Identity>;
   findIdentity(key: IdentityKey): Promise<Identity | null>;
   joinPeople(

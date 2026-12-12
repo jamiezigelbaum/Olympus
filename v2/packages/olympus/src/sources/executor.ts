@@ -48,6 +48,7 @@ export interface SourceOperations {
 const HANDLED_OPS = new Set<ManageSetupOp['op']>([
   'connect_source',
   'disconnect_source',
+  'rename_source',
   'sync_now',
 ]);
 
@@ -323,6 +324,24 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
     return settledSetup(summary, { detail: { accounts: entries } });
   }
 
+  async function handleRenameSource(op: ManageSetupOp, tap: TapProof): Promise<ManageExecution> {
+    if (tap === 'check') return { status: 'no_tap_needed' };
+    const accountId = typeof op.account_id === 'string' ? op.account_id.trim() : '';
+    const displayName = typeof op.display_name === 'string' ? op.display_name.trim() : '';
+    if (!accountId) throw new EngineApiError('bad_request', 'rename_source requires account_id.');
+    if (!displayName) {
+      throw new EngineApiError('bad_request', 'rename_source requires a non-empty display_name.');
+    }
+    if (!deps.store.renameAccount) {
+      throw new EngineApiError('engine_unavailable', 'Account rename is not supported by store.');
+    }
+    const updated = await deps.store.renameAccount(accountId, displayName);
+    if (!updated) throw new EngineApiError('not_found', 'Account not found.');
+    return settledSetup(`Renamed source to "${updated.display_name}".`, {
+      detail: { account_id: updated.id, display_name: updated.display_name },
+    });
+  }
+
   const executor: ManageExecutor = {
     handles: (op: ManageOperation) => op.action === 'setup' && HANDLED_OPS.has(op.op),
     async execute(op: ManageOperation, caller: CallerContext, tap: TapProof) {
@@ -334,6 +353,7 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
       }
       if (op.op === 'connect_source') return handleConnect(op, tap);
       if (op.op === 'disconnect_source') return handleDisconnect(op, tap);
+      if (op.op === 'rename_source') return handleRenameSource(op, tap);
       return handleSyncNow(op, tap);
     },
   };

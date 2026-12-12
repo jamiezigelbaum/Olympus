@@ -248,6 +248,8 @@ export const DASHBOARD_APP_JS = `(function () {
   document.addEventListener('click', function (ev) {
     var btn = ev.target && ev.target.closest ? ev.target.closest('[data-manage-op]') : null;
     if (!btn) return;
+    var menu = btn.closest('details.rowmenu');
+    if (menu) menu.removeAttribute('open');
     var confirmText = btn.getAttribute('data-confirm');
     if (confirmText && !window.confirm(confirmText)) return;
     var op;
@@ -392,8 +394,115 @@ export const DASHBOARD_APP_JS = `(function () {
     if (cnt) {
       cnt.textContent = q
         ? shown + ' matching of ' + rows.length
-        : 'Showing top ' + rows.length + ' people by indexed activity';
+        : 'Showing ' + rows.length + ' people';
     }
+  });
+
+  // Inline drawers (Rename source, Rename person, Merge person)
+  document.addEventListener('click', function (ev) {
+    var openBtn = ev.target && ev.target.closest ? ev.target.closest('[data-toggle-drawer]') : null;
+    if (openBtn) {
+      var id = openBtn.getAttribute('data-toggle-drawer');
+      var drawer = id ? document.getElementById(id) : null;
+      var menu = openBtn.closest('details.rowmenu');
+      if (menu) menu.removeAttribute('open');
+      if (drawer) {
+        var row = drawer.closest('.srow');
+        if (row) {
+          var siblings = row.querySelectorAll('.inline-drawer');
+          for (var i = 0; i < siblings.length; i++) {
+            if (siblings[i] !== drawer) siblings[i].hidden = true;
+          }
+        }
+        drawer.hidden = !drawer.hidden;
+        if (!drawer.hidden) {
+          var firstInput = drawer.querySelector('input, select');
+          if (firstInput) firstInput.focus();
+        }
+      }
+      return;
+    }
+    var closeBtn = ev.target && ev.target.closest ? ev.target.closest('[data-close-drawer]') : null;
+    if (closeBtn) {
+      var cid = closeBtn.getAttribute('data-close-drawer');
+      var target = cid ? document.getElementById(cid) : null;
+      if (target) target.hidden = true;
+    }
+  });
+
+  // Rename source form
+  document.addEventListener('submit', function (ev) {
+    var form = ev.target && ev.target.closest ? ev.target.closest('[data-rename-source-form]') : null;
+    if (!form) return;
+    ev.preventDefault();
+    var accountId = form.getAttribute('data-account-id');
+    var nameInput = form.querySelector('input[name="display_name"]');
+    var displayName = nameInput ? nameInput.value.trim() : '';
+    var msgEl = form.querySelector('.actmsg');
+    if (!accountId || !displayName) return;
+    setMsg(msgEl, 'Saving…', '');
+    postJson('/dashboard/api/manage', {
+      operation: { action: 'setup', op: 'rename_source', account_id: accountId, display_name: displayName },
+    }).then(function (res) {
+      if (handleErrorRedirect(res)) return;
+      if (!res.ok) {
+        setMsg(msgEl, (res.data && res.data.error && res.data.error.message) || 'Rename failed', 'error');
+        return;
+      }
+      setMsg(msgEl, 'Saved.', 'ok');
+      window.setTimeout(function () { window.location.reload(); }, 350);
+    });
+  });
+
+  // Rename person form
+  document.addEventListener('submit', function (ev) {
+    var form = ev.target && ev.target.closest ? ev.target.closest('[data-rename-person-form]') : null;
+    if (!form) return;
+    ev.preventDefault();
+    var personId = form.getAttribute('data-person-id');
+    var nameInput = form.querySelector('input[name="display_name"]');
+    var displayName = nameInput ? nameInput.value.trim() : '';
+    var msgEl = form.querySelector('.actmsg');
+    if (!personId || !displayName) return;
+    setMsg(msgEl, 'Saving…', '');
+    postJson('/dashboard/api/manage', {
+      operation: { action: 'people', op: 'rename', person_id: personId, display_name: displayName },
+    }).then(function (res) {
+      if (handleErrorRedirect(res)) return;
+      if (!res.ok) {
+        setMsg(msgEl, (res.data && res.data.error && res.data.error.message) || 'Rename failed', 'error');
+        return;
+      }
+      setMsg(msgEl, 'Saved.', 'ok');
+      window.setTimeout(function () { window.location.reload(); }, 350);
+    });
+  });
+
+  // Merge person form
+  document.addEventListener('submit', function (ev) {
+    var form = ev.target && ev.target.closest ? ev.target.closest('[data-merge-person-form]') : null;
+    if (!form) return;
+    ev.preventDefault();
+    var personId = form.getAttribute('data-person-id');
+    var otherSel = form.querySelector('select[name="other_person_id"]');
+    var otherId = otherSel ? otherSel.value : '';
+    var nameInput = form.querySelector('input[name="display_name"]');
+    var displayName = nameInput ? nameInput.value.trim() : '';
+    var msgEl = form.querySelector('.actmsg');
+    if (!personId || !otherId) return;
+    if (!window.confirm('Merge these two people into one? All items and linked handles will be combined.')) return;
+    setMsg(msgEl, 'Merging…', '');
+    var op = { action: 'people', op: 'merge', person_id: personId, other_person_id: otherId };
+    if (displayName) op.display_name = displayName;
+    postJson('/dashboard/api/manage', { operation: op }).then(function (res) {
+      if (handleErrorRedirect(res)) return;
+      if (!res.ok) {
+        setMsg(msgEl, (res.data && res.data.error && res.data.error.message) || 'Merge failed', 'error');
+        return;
+      }
+      setMsg(msgEl, (res.data && res.data.summary) || 'Merged.', 'ok');
+      window.setTimeout(function () { window.location.reload(); }, 450);
+    });
   });
 
   // Connect source & BYO OAuth secret forms

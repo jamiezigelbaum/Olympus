@@ -423,7 +423,7 @@ details.sheet .sheet-body { padding: 4px 14px 14px; }
 }
 .chip:hover { color: var(--t1); border-color: var(--link-line); text-decoration: none; }
 .chip.on {
-  background: var(--nav-active);
+  background: color-mix(in srgb, var(--link) 22%, transparent);
   color: var(--t1);
   border-color: var(--link-line);
   font-weight: 600;
@@ -512,6 +512,75 @@ details.sheet .sheet-body { padding: 4px 14px 14px; }
   opacity: 0.72;
 }
 .nowrap { white-space: nowrap; }
+
+/* Minimal row links, inline drawers, connector picker & identity tags */
+.rowlink { color: var(--t1); text-decoration: none; }
+.rowlink:hover { color: var(--link); text-decoration: underline; }
+.sublabel { font-weight: 400; color: var(--t3); font-size: var(--fs-body); }
+.cgrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 8px;
+  margin: 8px 0 4px;
+}
+.ccard {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--t1);
+  font: inherit;
+  font-size: var(--fs-body);
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+}
+.ccard:hover { border-color: var(--link-line); background: var(--panel2); }
+.ccard:disabled { opacity: .6; cursor: default; }
+.ccard-meta { font-size: var(--fs-caption); color: var(--t3); font-weight: 400; }
+.inline-drawer {
+  flex: 1 0 100%;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line2);
+  background: var(--panel);
+}
+.inline-drawer[hidden] { display: none; }
+.idline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  color: var(--t3);
+  font-size: var(--fs-caption);
+}
+.idtag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line2);
+  background: var(--panel);
+  color: var(--t2);
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+.itemsnip {
+  margin-top: 4px;
+  color: var(--t3);
+  font-size: var(--fs-caption);
+  max-width: 68ch;
+}
+.compact-select {
+  padding: 4px 8px;
+  font-size: var(--fs-caption);
+}
 
 /* Banner for undo / notifications */
 .banner {

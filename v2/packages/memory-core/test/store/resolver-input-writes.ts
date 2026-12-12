@@ -14,9 +14,11 @@ export const resolverInputWrites = {
   rescreenItem: false,
   upsertAccount: true, // Establishes an account's source for its items and source rules.
   updateAccountHealth: false,
+  renameAccount: false,
   upsertConversation: true,
   upsertFolder: true,
   upsertPerson: false,
+  renamePerson: false,
   upsertIdentity: true, // Establishes the sender identity's link to a person.
   joinPeople: true,
   ensureOwnerPerson: false,

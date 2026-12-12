@@ -3,5 +3,11 @@
 
 export { inspectItemPrivacy, type InspectItemDetail } from './inspect.ts';
 export { createPrivacyExecutor, type PrivacyExecutorDeps } from './manage.ts';
+export {
+  createPeopleExecutor,
+  type PeopleExecutorDeps,
+  type PersonIdentitySummary,
+  type PersonListEntry,
+} from './people-manage.ts';
 export { buildSortPolicyPrompt, computeJudgeVersion, JUDGE_BASE_PROMPT } from './prompt.ts';
 export { createSortStage } from './sort.ts';

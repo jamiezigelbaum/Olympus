@@ -315,6 +315,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       unlock,
       queue,
       models,
+      connectorRegistry: config.deps.connectorRegistry,
       getGate: () => {
         if (!builtGate) throw new EngineApiError('engine_unavailable', 'Gate not initialized');
         return builtGate;

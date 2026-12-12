@@ -64,7 +64,7 @@ import {
 } from '../contracts.ts';
 import { createGateModule } from '../gate/index.ts';
 import { resolveInstall } from '../install-defaults.ts';
-import { createSortStage, inspectItemPrivacy } from '../privacy/index.ts';
+import { createPeopleExecutor, createSortStage, inspectItemPrivacy } from '../privacy/index.ts';
 import { createSourceOperations } from '../sources/index.ts';
 import {
   ENGINE_V1_ROUTES,
@@ -474,6 +474,11 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
         executors: [
           sourceOps.executor,
           createInspectItemExecutor(execDeps.store, execDeps.elevatedScope),
+          createPeopleExecutor({
+            store: execDeps.store,
+            readScope: execDeps.elevatedScope,
+            limits: execDeps.limits,
+          }),
           createLifecycleExecutor(
             execDeps,
             options.engineVersion ?? '2.0.0-alpha.0',

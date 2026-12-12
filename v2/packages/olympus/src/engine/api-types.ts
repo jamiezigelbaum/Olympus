@@ -145,6 +145,7 @@ export type ManageSetupOp = {
     | 'connect_source'
     | 'disconnect_source'
     | 'delete_source'
+    | 'rename_source'
     | 'sync_now'
     | 'open_dashboard_link'
     | 'set_limit'
@@ -157,6 +158,7 @@ export type ManageSetupOp = {
     | 'tunnel_info';
   readonly source?: string;
   readonly account_id?: string;
+  readonly display_name?: string;
   readonly remove_accounts?: boolean;
   readonly limit_name?: LimitName;
   readonly limit_value?: number;
@@ -171,6 +173,17 @@ export type ManageSetupOp = {
   readonly include_credentials?: boolean;
   readonly ssh_host?: string;
   readonly local_port?: number;
+};
+
+export type ManagePeopleOp = {
+  readonly action: 'people';
+  readonly op: 'list' | 'rename' | 'merge';
+  readonly person_id?: string;
+  readonly person?: string;
+  readonly other_person_id?: string;
+  readonly other_person?: string;
+  readonly display_name?: string;
+  readonly limit?: number;
 };
 
 export type ManagePrivacyOp = {
@@ -197,6 +210,7 @@ export type ManageOperation =
   | ManageDoctorOp
   | ManageSetupOp
   | ManagePrivacyOp
+  | ManagePeopleOp
   | ManageUndoOp;
 
 export type ManageAction = ManageOperation['action'];
@@ -248,6 +262,12 @@ export type ManageResult =
       readonly rules?: readonly OwnerRule[];
       readonly next_cursor?: string;
       readonly approval_required?: ApprovalPromptRef;
+      readonly candidates?: readonly DisambiguationCandidate[];
+      readonly detail?: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly action: 'people';
+      readonly summary: string;
       readonly candidates?: readonly DisambiguationCandidate[];
       readonly detail?: Readonly<Record<string, unknown>>;
     }
@@ -398,6 +418,17 @@ export interface StatusInProgress {
   readonly embedding: number;
   readonly downloading_models: number;
   readonly estimated_remaining_ms: number | null;
+  readonly extract_per_min?: number | null;
+  readonly judge_per_min?: number | null;
+  readonly embed_per_min?: number | null;
+  readonly total_per_min?: number | null;
+}
+
+export interface StatusAvailableConnector {
+  readonly source_id: string;
+  readonly display_name: string;
+  readonly auth_kind: string;
+  readonly connected_count: number;
 }
 
 export interface StatusResponse {
@@ -405,6 +436,7 @@ export interface StatusResponse {
   readonly uptime_ms: number;
   readonly summary_line: string;
   readonly sources: readonly StatusSourceEntry[];
+  readonly available_connectors?: readonly StatusAvailableConnector[];
   readonly needs_you: readonly NeedsYouItem[];
   readonly in_progress: StatusInProgress;
   readonly spending: readonly StatusSpendingEntry[];

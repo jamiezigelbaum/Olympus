@@ -38,15 +38,49 @@ export function formatDateTime(tsMs: number | null): string {
   return new Date(tsMs).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 }
 
+const MS_PER_SEC = 1000; // number-ok: milliseconds in one second
+const SEC_PER_MIN = 60; // number-ok: seconds in one minute
+const MIN_PER_HR = 60; // number-ok: minutes in one hour
+const HR_PER_DAY = 24; // number-ok: hours in one day
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHORT_UUID_LEN = 6; // number-ok: compact human-readable tag prefix for unnamed UUID imports
+
 export function formatDurationMs(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms) || ms <= 0) return 'estimating…';
-  const sec = Math.ceil(ms / 1000);
-  if (sec < 60) return `~${sec}s remaining`;
-  const min = Math.ceil(sec / 60);
-  if (min < 60) return `~${min}m remaining`;
-  const hr = Math.floor(min / 60);
-  const remMin = min % 60;
-  return remMin > 0 ? `~${hr}h ${remMin}m remaining` : `~${hr}h remaining`;
+  const sec = Math.ceil(ms / MS_PER_SEC);
+  if (sec < SEC_PER_MIN) return `~${sec}s remaining`;
+  const min = Math.ceil(sec / SEC_PER_MIN);
+  if (min < MIN_PER_HR) return `~${min}m remaining`;
+  const hr = Math.floor(min / MIN_PER_HR);
+  const remMin = min % MIN_PER_HR;
+  if (hr < HR_PER_DAY) {
+    return remMin > 0 ? `~${hr}h ${remMin}m remaining` : `~${hr}h remaining`;
+  }
+  const days = Math.floor(hr / HR_PER_DAY);
+  const remHr = hr % HR_PER_DAY;
+  return remHr > 0 ? `~${days}d ${remHr}h remaining` : `~${days}d remaining`;
+}
+
+export function formatAccountLabel(input: {
+  readonly source: string;
+  readonly part: string;
+  readonly display_name: string;
+}): string {
+  let raw = (input.display_name || '').trim();
+  const prefix = `${input.source}:`;
+  if (raw.toLowerCase().startsWith(prefix.toLowerCase())) {
+    raw = raw.slice(prefix.length).trim();
+  }
+  const dotPrefix = `${input.source}.`;
+  if (raw.toLowerCase().startsWith(dotPrefix.toLowerCase())) {
+    raw = raw.slice(dotPrefix.length).trim();
+  }
+  if (!raw) return formatSourceTitle(input.part || input.source);
+  if (UUID_RE.test(raw)) {
+    const partLabel = input.part ? formatSourceTitle(input.part) : 'Archive';
+    return `Imported ${partLabel} · ${raw.slice(0, SHORT_UUID_LEN)}`;
+  }
+  return raw.replace(/_/g, ' ');
 }
 
 export function formatUsd(microusd: number): string {
@@ -89,6 +123,7 @@ const TABS: readonly { readonly id: DashboardTab; readonly label: string; readon
     { id: 'sources', label: 'Sources', href: '/sources' },
     { id: 'privacy', label: 'Privacy', href: '/privacy' },
     { id: 'settings', label: 'Settings', href: '/settings' },
+    { id: 'advanced', label: 'Advanced', href: '/advanced' },
   ];
 
 export interface LayoutOptions {

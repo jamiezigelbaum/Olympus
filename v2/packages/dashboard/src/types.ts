@@ -18,6 +18,8 @@ import type {
   ReadInput,
   ReadResult,
   ResolvedLimitEntry,
+  SearchInput,
+  SearchResult,
   TurnFacts,
   VerbOutcome,
 } from '@olympus/memory-core';
@@ -44,7 +46,7 @@ export type DashboardHttpHandler = (
   req: DashboardRequestContext,
 ) => Promise<DashboardResponseSpec | null>;
 
-export type DashboardTab = 'home' | 'sources' | 'privacy' | 'settings';
+export type DashboardTab = 'home' | 'sources' | 'privacy' | 'settings' | 'advanced';
 
 export type UnlockMethod = 'passkey' | 'phrase';
 
@@ -126,6 +128,17 @@ export interface StatusInProgress {
   readonly embedding: number;
   readonly downloading_models: number;
   readonly estimated_remaining_ms: number | null;
+  readonly extract_per_min?: number | null;
+  readonly judge_per_min?: number | null;
+  readonly embed_per_min?: number | null;
+  readonly total_per_min?: number | null;
+}
+
+export interface StatusAvailableConnector {
+  readonly source_id: string;
+  readonly display_name: string;
+  readonly auth_kind: string;
+  readonly connected_count: number;
 }
 
 export interface StatusResponse {
@@ -133,12 +146,29 @@ export interface StatusResponse {
   readonly uptime_ms: number;
   readonly summary_line: string;
   readonly sources: readonly StatusSourceEntry[];
+  readonly available_connectors?: readonly StatusAvailableConnector[];
   readonly needs_you: readonly NeedsYouItem[];
   readonly in_progress: StatusInProgress;
   readonly spending: readonly StatusSpendingEntry[];
   readonly models: readonly ModelJobAssignment[];
   readonly limits: readonly ResolvedLimitEntry[];
   readonly unapproved_limit_raises?: readonly LimitName[];
+}
+
+export interface PersonIdentitySummary {
+  readonly kind: string;
+  readonly value: string;
+  readonly display_name: string | null;
+  readonly source: string;
+}
+
+export interface PersonListEntry {
+  readonly person_id: string;
+  readonly display_name: string;
+  readonly is_owner: boolean;
+  readonly item_count: number;
+  readonly sources: readonly string[];
+  readonly identities: readonly PersonIdentitySummary[];
 }
 
 export interface RuleTargetInfo {
@@ -245,6 +275,8 @@ export type {
   OwnerRuleTargetKind,
   ReadInput,
   ReadResult,
+  SearchInput,
+  SearchResult,
   TurnFacts,
   VerbOutcome,
 };

@@ -230,6 +230,18 @@ export function createStoreEntities(
       );
     },
 
+    async renameAccount(id: string, displayName: string): Promise<Account | null> {
+      const trimmed = displayName.trim();
+      if (!trimmed) throw new Error('Account display_name must be non-empty');
+      const row = db
+        .prepare(
+          'UPDATE accounts SET display_name = ?, updated_at = ? WHERE id = ? RETURNING *',
+          'acct_rename',
+        )
+        .get<Account>(trimmed, Date.now(), id);
+      return row ? written(row) : null;
+    },
+
     async upsertConversation(i: UpsertConversationInput): Promise<Conversation> {
       return written(applyUpsertConversation(db, limits, i));
     },
@@ -317,6 +329,18 @@ export function createStoreEntities(
             )!,
         ),
       );
+    },
+
+    async renamePerson(personId: string, displayName: string): Promise<Person | null> {
+      const trimmed = displayName.trim();
+      if (!trimmed) throw new Error('Person display_name must be non-empty');
+      const row = db
+        .prepare(
+          'UPDATE people SET display_name = ?, updated_at = ? WHERE id = ? RETURNING *',
+          'person_rename',
+        )
+        .get<Record<string, unknown>>(trimmed, Date.now(), personId);
+      return row ? written(mapPerson(row)) : null;
     },
 
     async upsertIdentity(i: UpsertIdentityInput): Promise<Identity> {

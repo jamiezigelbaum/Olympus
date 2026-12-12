@@ -12,6 +12,8 @@ import {
   LEVEL_SECRET,
   LEVEL_SECURE,
   type Connector,
+  type CredentialMetadata,
+  type CredentialStore,
   type ModelRouter,
   type SourceDescriptor,
 } from '@olympus/memory-core';
@@ -98,6 +100,10 @@ function makeFixtureConnector(): Connector {
             authored_at: 1_700_000_002_000,
             saved_at: 1_700_000_002_000,
             conversation_external_id: 'conv-1',
+            sender: {
+              is_from_me: true,
+              identities: [{ kind: 'handle', value_norm: 'me-handle', display_name: 'You', name_source: 'profile' }],
+            },
           },
           {
             external_id: 'msg-secret',
@@ -116,6 +122,28 @@ function makeFixtureConnector(): Connector {
         done: true,
       });
       return { outcome: 'ok', items_emitted: 3 };
+    },
+  };
+}
+
+function makeMemoryCredentials(): CredentialStore {
+  const map = new Map<string, { secret: string; metadata?: CredentialMetadata }>();
+  return {
+    async get(key) {
+      const hit = map.get(key);
+      return hit ? { key, secret: hit.secret, updated_at: 0, metadata: hit.metadata } : null;
+    },
+    async set(key, secret, metadata) {
+      map.set(key, { secret, metadata });
+    },
+    async delete(key) {
+      return map.delete(key);
+    },
+    async listKeys(prefix) {
+      return [...map.keys()].filter((k) => (!prefix ? true : k.startsWith(prefix))).sort();
+    },
+    async withRefreshLock(_accountId, fn) {
+      return fn();
     },
   };
 }
@@ -170,6 +198,7 @@ describe('Olympus 2.0 built-in dashboard (M4)', () => {
       host: '127.0.0.1',
       port,
       connectors: [makeFixtureConnector()],
+      credentials: () => makeMemoryCredentials(),
       createModels: () => makeStubModels(),
       installSignalHandlers: false,
     });
@@ -266,6 +295,7 @@ describe('Olympus 2.0 built-in dashboard (M4)', () => {
         '/privacy?tab=audit',
         '/privacy?tab=people',
         '/settings',
+        '/advanced',
       ]) {
         const r = await fetch(`${base}${path}`, { headers: { Cookie: cookie } });
         expect(r.status).toBe(200);
@@ -273,6 +303,29 @@ describe('Olympus 2.0 built-in dashboard (M4)', () => {
         expect(body).toContain('Olympus');
         expect(body).toContain('Unlocked');
       }
+
+      // Settings stays minimal; models, doctor checks, and collapsed Advanced limits live on /advanced
+      const settingsHtml = await (
+        await fetch(`${base}/settings`, { headers: { Cookie: cookie } })
+      ).text();
+      expect(settingsHtml).toContain('Open Advanced');
+      expect(settingsHtml).not.toContain('Store custom OAuth app credentials');
+      expect(settingsHtml).not.toContain('Models (read-only)');
+
+      const advancedHtml = await (
+        await fetch(`${base}/advanced`, { headers: { Cookie: cookie } })
+      ).text();
+      expect(advancedHtml).toContain('Models (read-only)');
+      expect(advancedHtml).toContain('System health');
+      expect(advancedHtml).toContain('Advanced limits (');
+      expect(advancedHtml).toContain('Store custom OAuth app credentials');
+
+      // Sources shows clickable connector picker from available_connectors
+      const sourcesBeforeHtml = await (
+        await fetch(`${base}/sources`, { headers: { Cookie: cookie } })
+      ).text();
+      expect(sourcesBeforeHtml).toContain('Sample Chat');
+      expect(sourcesBeforeHtml).toContain('class="ccard"');
 
       // 6. Connect fixture source (2-step custom_session begin -> complete) + sync via dashboard API
       const connect1 = await fetch(`${base}/dashboard/api/manage`, {
@@ -330,6 +383,121 @@ describe('Olympus 2.0 built-in dashboard (M4)', () => {
       expect(syncRes.status).toBe(200);
       // Use unused token ref to silence unused var
       expect(ingestTok.token).toBeTruthy();
+
+      // Rename source account and verify it renders cleanly on /sources
+      const renameSrcRes = await fetch(`${base}/dashboard/api/manage`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Olympus-Dashboard': '1',
+          Cookie: cookie,
+        },
+        body: JSON.stringify({
+          operation: {
+            action: 'setup',
+            op: 'rename_source',
+            account_id: accountId,
+            display_name: 'Team Chat Archive',
+          },
+        }),
+      });
+      expect(renameSrcRes.status).toBe(200);
+      const sourcesAfterHtml = await (
+        await fetch(`${base}/sources`, { headers: { Cookie: cookie } })
+      ).text();
+      expect(sourcesAfterHtml).toContain('Team Chat Archive');
+
+      // Privacy -> Your items supports keyword search (?q=) and inline item privacy selector
+      const itemsSearchHtml = await (
+        await fetch(`${base}/privacy?tab=items&q=Roadmap`, { headers: { Cookie: cookie } })
+      ).text();
+      expect(itemsSearchHtml).toContain('Public Roadmap Note');
+      expect(itemsSearchHtml).toContain('data-target-kind="item"');
+      expect(itemsSearchHtml).not.toContain('Medical Appointment');
+
+      // Privacy -> People shows inline linked identities/sources and supports rename + merge
+      const peopleListRes = await fetch(`${base}/dashboard/api/manage`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Olympus-Dashboard': '1',
+          Cookie: cookie,
+        },
+        body: JSON.stringify({
+          operation: { action: 'people', op: 'list', limit: 20 },
+        }),
+      });
+      expect(peopleListRes.status).toBe(200);
+      const peopleListJson = (await peopleListRes.json()) as {
+        detail?: {
+          people?: Array<{
+            person_id: string;
+            display_name: string;
+            sources: string[];
+            identities: Array<{ value: string }>;
+          }>;
+        };
+      };
+      const alice = peopleListJson.detail?.people?.find((p) => p.display_name === 'Alice');
+      expect(alice).toBeDefined();
+      expect(alice!.sources).toContain(TEST_SOURCE_ID);
+      expect(alice!.identities.some((id) => id.value === 'alice@example.com')).toBe(true);
+
+      const peopleHtml = await (
+        await fetch(`${base}/privacy?tab=people`, { headers: { Cookie: cookie } })
+      ).text();
+      expect(peopleHtml).toContain('alice@example.com');
+      expect(peopleHtml).toContain('data-rename-person-form');
+
+      const renamePersonRes = await fetch(`${base}/dashboard/api/manage`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Olympus-Dashboard': '1',
+          Cookie: cookie,
+        },
+        body: JSON.stringify({
+          operation: {
+            action: 'people',
+            op: 'rename',
+            person_id: alice!.person_id,
+            display_name: 'Alice Smith',
+          },
+        }),
+      });
+      expect(renamePersonRes.status).toBe(200);
+      const peopleAfterRenameHtml = await (
+        await fetch(`${base}/privacy?tab=people`, { headers: { Cookie: cookie } })
+      ).text();
+      expect(peopleAfterRenameHtml).toContain('Alice Smith');
+      expect(peopleAfterRenameHtml).toContain('data-merge-person-form');
+
+      // Owner-safe merge: merging You (is_owner=1) with another person keeps owner record & applies chosen name
+      const ownerPerson = peopleListJson.detail?.people?.find((p) => p.display_name === 'You');
+      expect(ownerPerson).toBeDefined();
+      const mergeRes = await fetch(`${base}/dashboard/api/manage`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Olympus-Dashboard': '1',
+          Cookie: cookie,
+        },
+        body: JSON.stringify({
+          operation: {
+            action: 'people',
+            op: 'merge',
+            person_id: ownerPerson!.person_id,
+            other_person_id: alice!.person_id,
+            display_name: 'Jamie Zigelbaum',
+          },
+        }),
+      });
+      expect(mergeRes.status).toBe(200);
+      const peopleAfterMergeHtml = await (
+        await fetch(`${base}/privacy?tab=people`, { headers: { Cookie: cookie } })
+      ).text();
+      expect(peopleAfterMergeHtml).toContain('Jamie Zigelbaum');
+      expect(peopleAfterMergeHtml).toContain('alice@example.com');
 
       // List items via CLI token to get item_ids and conversation_id
       const listRes = await fetch(`${base}/v1/verbs/list`, {

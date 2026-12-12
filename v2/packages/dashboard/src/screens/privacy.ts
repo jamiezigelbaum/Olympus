@@ -1,5 +1,5 @@
-// Privacy screens (Plan 10 #3–#6):
-// Sub-tabs: Rules | Your items | What AI apps received | People.
+// Minimal Privacy screens (Plan 10 #3–#6):
+// Sub-tabs: Rules | Your items | People | Activity (AI apps).
 
 import { LEVEL_PRIVATE, LEVEL_SECRET, LEVEL_SECURE } from '@olympus/memory-core';
 import {
@@ -7,32 +7,40 @@ import {
   formatCount,
   formatDateTime,
   formatSourceTitle,
-  formatUsd,
   tierName,
   tierPillClass,
 } from '../html.ts';
 import type {
   DashboardAuditEntry,
   DashboardPolicySnapshot,
-  ListResult,
   OwnerRule,
+  PersonListEntry,
   RuleTargetInfo,
-  StatusResponse,
 } from '../types.ts';
 
 export type PrivacySubTab = 'rules' | 'items' | 'audit' | 'people';
 export type RuleFilterKind = 'all' | 'broad' | 'sources' | 'chats_folders' | 'people' | 'items';
 
+export interface PrivacyItemRow {
+  readonly item_id: string;
+  readonly title: string;
+  readonly source: string;
+  readonly media_kind: string;
+  readonly timestamp: number;
+  readonly secure: boolean;
+  readonly snippet?: string | null;
+}
+
 const AVATAR_PALETTE_SIZE = 6; // number-ok: 6 avatar color buckets (.av0-.av5)
-const MIN_BAR_PCT = 4; // number-ok: minimum visible activity bar percentage
-const FULL_PCT = 100; // number-ok: percentage scale
+const MAX_VISIBLE_HANDLES = 2; // number-ok: compact inline handle preview per person row
+const MAX_SNIPPET_CHARS = 140; // number-ok: concise search match preview length
 
 function renderPrivacyNav(active: PrivacySubTab): string {
   const tabs: readonly [PrivacySubTab, string][] = [
     ['rules', 'Rules'],
     ['items', 'Your items'],
-    ['audit', 'What AI apps received'],
     ['people', 'People'],
+    ['audit', 'Activity'],
   ];
   return `<div class="subtabs">
     ${tabs
@@ -90,26 +98,23 @@ function renderRuleRow(r: OwnerRule, targetInfo: Readonly<Record<string, RuleTar
   } else {
     subParts.push(kindLabel(r.target_kind));
   }
-  subParts.push(`Set ${formatDateTime(r.created_at)}`);
 
-  const viewBtn =
+  const titleHtml =
     r.target_kind === 'item' && info?.viewable
-      ? `<a class="btn sm" href="/items/${encodeURIComponent(r.target_id)}/exact">View</a>`
+      ? `<a class="rowlink" href="/items/${encodeURIComponent(r.target_id)}/exact">${escapeHtml(headline)}</a>`
       : r.target_kind === 'person'
-        ? `<a class="btn sm" href="/privacy?tab=items&amp;person=${encodeURIComponent(r.target_id)}&amp;person_label=${encodeURIComponent(headline)}">Items</a>`
-        : '';
+        ? `<a class="rowlink" href="/privacy?tab=items&amp;person=${encodeURIComponent(r.target_id)}&amp;person_label=${encodeURIComponent(headline)}">${escapeHtml(headline)}</a>`
+        : `<span>${escapeHtml(headline)}</span>`;
 
   return `<div class="srow nodot">
     <div class="smain">
       <div class="stitle">
         <span class="${tierPillClass(r.tier ?? LEVEL_SECURE)}">${tierName(r.tier ?? LEVEL_SECURE)}</span>
-        <span class="pill">${escapeHtml(kindLabel(r.target_kind))}</span>
-        <span>${escapeHtml(headline)}</span>
+        ${titleHtml}
       </div>
       <div class="sline">${escapeHtml(subParts.join(' · '))}</div>
     </div>
     <div class="sact">
-      ${viewBtn}
       <button class="btn sm" type="button" data-manage-op='${escapeHtml(removeOp)}'>Remove</button>
       <span class="actmsg" role="status"></span>
     </div>
@@ -123,7 +128,6 @@ export function renderPrivacyRulesTab(input: {
   readonly targetInfo: Readonly<Record<string, RuleTargetInfo>>;
   readonly activeFilter: RuleFilterKind;
   readonly nextItemCursor: string | null;
-  readonly status: StatusResponse;
 }): string {
   const isSendIt = input.policy.secure_send_mode === 'send_it';
 
@@ -145,8 +149,8 @@ export function renderPrivacyRulesTab(input: {
     readonly label: string;
     readonly count?: string;
   }[] = [
-    { id: 'all', label: 'Overview' },
-    { id: 'sources', label: 'Sources & accounts', count: formatCount(sourceAcctRules.length) },
+    { id: 'all', label: 'All rules', count: formatCount(input.broadRules.length) },
+    { id: 'sources', label: 'Sources', count: formatCount(sourceAcctRules.length) },
     { id: 'chats_folders', label: 'Chats & folders', count: formatCount(chatFolderRules.length) },
     { id: 'people', label: 'People', count: formatCount(personRules.length) },
     {
@@ -167,15 +171,30 @@ export function renderPrivacyRulesTab(input: {
         )
         .join('')}
     </div>
-    <a class="btn sm" href="/sources">Set source / chat rules</a>
+    <a class="btn sm" href="/sources">Edit source rules</a>
   </div>`;
 
   let rulesBody = '';
   if (input.activeFilter === 'all') {
     const broadHtml =
       input.broadRules.length === 0
-        ? '<div class="srow nodot"><div class="smain"><div class="sline">No source, folder, chat, or person rules yet. Every item is judged individually on its own content.</div></div></div>'
+        ? '<div class="srow nodot"><div class="smain"><div class="sline">No source, chat, folder, or person rules yet. Every item is judged individually.</div></div></div>'
         : input.broadRules.map((r) => renderRuleRow(r, input.targetInfo)).join('');
+    const itemSummary =
+      input.itemRules.length > 0
+        ? `<div class="panel" style="margin-top:14px">
+             <div class="rowform" style="justify-content:space-between">
+               <div class="pnote" style="margin:0">${formatCount(input.itemRules.length)}${input.nextItemCursor ? '+' : ''} individual item override(s) active.</div>
+               <a class="btn sm" href="/privacy?tab=rules&amp;kind=items">View overrides &rarr;</a>
+             </div>
+           </div>`
+        : '';
+
+    rulesBody = `
+      <div class="srows">${broadHtml}</div>
+      ${itemSummary}
+    `;
+  } else if (input.activeFilter === 'items') {
     const itemHtml =
       input.itemRules.length === 0
         ? '<div class="srow nodot"><div class="smain"><div class="sline">No individual item overrides.</div></div></div>'
@@ -183,28 +202,9 @@ export function renderPrivacyRulesTab(input: {
     const nextHref = input.nextItemCursor
       ? `/privacy?tab=rules&amp;kind=items&amp;cursor=${encodeURIComponent(input.nextItemCursor)}`
       : null;
-
     rulesBody = `
-      <h2 class="sect">Broad rules — sources, chats, folders &amp; people (${formatCount(input.broadRules.length)})</h2>
-      <div class="srows">${broadHtml}</div>
-
-      <h2 class="sect">Individual item overrides (${formatCount(input.itemRules.length)}${input.nextItemCursor ? '+' : ''})</h2>
-      <p class="pnote">Overrides pinned to specific emails, files, messages, or notes. Click View to inspect an item or Remove to let Olympus judge it automatically.</p>
       <div class="srows">${itemHtml}</div>
-      ${nextHref ? `<div class="pbuttons"><a class="btn sm" href="${nextHref}">More item overrides →</a></div>` : ''}
-    `;
-  } else if (input.activeFilter === 'items') {
-    const itemHtml =
-      input.itemRules.length === 0
-        ? '<div class="srow nodot"><div class="smain"><div class="sline">No individual item overrides on this page.</div></div></div>'
-        : input.itemRules.map((r) => renderRuleRow(r, input.targetInfo)).join('');
-    const nextHref = input.nextItemCursor
-      ? `/privacy?tab=rules&amp;kind=items&amp;cursor=${encodeURIComponent(input.nextItemCursor)}`
-      : null;
-    rulesBody = `
-      <h2 class="sect">Individual item overrides</h2>
-      <div class="srows">${itemHtml}</div>
-      ${nextHref ? `<div class="pbuttons"><a class="btn sm" href="${nextHref}">Next page →</a></div>` : ''}
+      ${nextHref ? `<div class="pbuttons"><a class="btn sm" href="${nextHref}">Next page &rarr;</a></div>` : ''}
     `;
   } else {
     const list =
@@ -222,28 +222,6 @@ export function renderPrivacyRulesTab(input: {
     rulesBody = `<div class="srows">${html}</div>`;
   }
 
-  const spendingHtml =
-    input.status.spending.length > 0
-      ? `<h2 class="sect">Today's sorting &amp; API spend</h2>
-         <table class="dtable">
-           <thead><tr><th>Bucket</th><th>Spent today</th><th>Daily cap</th><th>State</th></tr></thead>
-           <tbody>
-             ${input.status.spending
-               .map(
-                 (s) => `<tr>
-                   <td>${escapeHtml(s.bucket)}</td>
-                   <td>${formatUsd(s.spent_microusd)}</td>
-                   <td>${s.cap_microusd !== null ? formatUsd(s.cap_microusd) : 'No cap'}</td>
-                   <td><span class="pill${s.cap_reached ? ' warn' : ' good'}">${
-                     s.cap_reached ? 'Cap reached' : 'Within cap'
-                   }</span></td>
-                 </tr>`,
-               )
-               .join('')}
-           </tbody>
-         </table>`
-      : '';
-
   return `
     <h1 class="ptitle">Privacy</h1>
     ${renderPrivacyNav('rules')}
@@ -252,11 +230,11 @@ export function renderPrivacyRulesTab(input: {
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
         <div>
           <div style="font-weight:600;font-size:var(--fs-row)">When an AI app asks for a Secure item</div>
-          <p class="pnote" style="margin:4px 0 0">
+          <p class="pnote" style="margin:3px 0 0">
             ${
               isSendIt
-                ? 'Send it — your direct owner chats receive requested Secure items directly with a Secure marker.'
-                : 'Ask me first — Olympus waits for your approval tap before sending any Secure item.'
+                ? 'Send directly to your owner chats with a Secure marker.'
+                : 'Wait for your approval tap before sending.'
             }
           </p>
         </div>
@@ -272,30 +250,54 @@ export function renderPrivacyRulesTab(input: {
       </div>
     </div>
 
-    <div class="panel">
-      <div style="font-weight:600;font-size:var(--fs-row);margin-bottom:4px">Your privacy guidance</div>
-      <p style="margin:0;color:var(--t2)">${escapeHtml(
-        input.policy.policy_prompt.trim() ||
-          'Default: every item is judged individually on its own content as Private, Secure, or Secret.',
-      )}</p>
-      <p class="pnote" style="margin:8px 0 0">To update your guidance in plain English, tell your agent.</p>
-    </div>
+    <details class="sheet">
+      <summary>Privacy guidance</summary>
+      <div class="sheet-body">
+        <p style="margin:0;color:var(--t2)">${escapeHtml(
+          input.policy.policy_prompt.trim() ||
+            'Default: every item is judged individually on its own content as Private, Secure, or Secret.',
+        )}</p>
+        <p class="pnote" style="margin:8px 0 0">Tell your agent in plain English to update your guidance.</p>
+      </div>
+    </details>
 
     ${filterBar}
     ${rulesBody}
-    ${spendingHtml}
   `;
 }
 
+function renderItemPrivacySelect(item: PrivacyItemRow, rule?: OwnerRule): string {
+  const currentVal = rule && rule.tier !== null ? String(rule.tier) : 'default';
+  const ruleIdAttr = rule ? ` data-rule-id="${escapeHtml(rule.id)}"` : '';
+  const autoLabel = item.secure ? 'Auto (Secure)' : 'Auto (Private)';
+  const opts = [
+    ['default', autoLabel],
+    [String(LEVEL_PRIVATE), 'Private'],
+    [String(LEVEL_SECURE), 'Secure'],
+    [String(LEVEL_SECRET), 'Secret'],
+  ]
+    .map(
+      ([val, text]) =>
+        `<option value="${val}"${val === currentVal ? ' selected' : ''}>${text}</option>`,
+    )
+    .join('');
+
+  return `<select class="compact-select" aria-label="Privacy level for ${escapeHtml(item.title)}" data-privacy-select
+    data-target-kind="item"
+    data-target-id="${escapeHtml(item.item_id)}"${ruleIdAttr}>${opts}</select>`;
+}
+
 export function renderPrivacyItemsTab(input: {
-  readonly list: ListResult;
+  readonly items: readonly PrivacyItemRow[];
+  readonly itemRules: ReadonlyMap<string, OwnerRule>;
+  readonly nextCursor: string | null;
   readonly sources: readonly string[];
+  readonly activeQuery: string;
   readonly activeSource: string;
   readonly activeMediaKind: string;
   readonly activePerson?: string;
   readonly activePersonLabel?: string;
 }): string {
-  const items = input.list.items ?? [];
   const sourceOpts = [
     '<option value="">All sources</option>',
     ...input.sources.map(
@@ -311,59 +313,75 @@ export function renderPrivacyItemsTab(input: {
     ),
   ].join('');
 
+  const hasFilters = Boolean(
+    input.activeQuery || input.activeSource || input.activeMediaKind || input.activePerson,
+  );
+
   const personChip = input.activePerson
     ? `<div class="filterbar" style="margin-top:0">
          <div class="chips">
            <span class="chip on">Person: ${escapeHtml(input.activePersonLabel || input.activePerson)}</span>
-           <a class="chip" href="/privacy?tab=items&amp;source=${encodeURIComponent(input.activeSource)}&amp;media_kind=${encodeURIComponent(input.activeMediaKind)}">Clear person filter ✕</a>
+           <a class="chip" href="/privacy?tab=items&amp;q=${encodeURIComponent(input.activeQuery)}&amp;source=${encodeURIComponent(input.activeSource)}&amp;media_kind=${encodeURIComponent(input.activeMediaKind)}">Clear person &times;</a>
          </div>
-         <a class="btn sm" href="/privacy?tab=people">← Back to People</a>
+         <a class="btn sm" href="/privacy?tab=people">&larr; Back to People</a>
        </div>`
     : '';
 
   const rows =
-    items.length === 0
+    input.items.length === 0
       ? '<div class="srow nodot"><div class="smain"><div class="sline">No items match this filter.</div></div></div>'
-      : items
-          .map(
-            (it) => `<div class="srow nodot">
+      : input.items
+          .map((it) => {
+            const rule = input.itemRules.get(it.item_id);
+            const effectiveTier =
+              rule && rule.tier !== null ? rule.tier : it.secure ? LEVEL_SECURE : LEVEL_PRIVATE;
+            const cleanSnip =
+              input.activeQuery && it.snippet
+                ? it.snippet.replace(/\s+/g, ' ').trim().slice(0, MAX_SNIPPET_CHARS)
+                : '';
+            return `<div class="srow nodot">
               <div class="smain">
                 <div class="stitle">
-                  <span class="${tierPillClass(it.secure ? LEVEL_SECURE : LEVEL_PRIVATE)}">${it.secure ? 'Secure' : 'Private'}</span>
-                  <span>${escapeHtml(it.title || it.conversation_title || `Untitled ${it.media_kind}`)}</span>
+                  <span class="${tierPillClass(effectiveTier)}">${tierName(effectiveTier)}</span>
+                  <a class="rowlink" href="/items/${encodeURIComponent(it.item_id)}/exact">${escapeHtml(it.title)}</a>
                 </div>
-                <div class="sline">${escapeHtml(formatSourceTitle(it.source))} · ${escapeHtml(it.media_kind)} · ${formatDateTime(it.authored_at ?? it.saved_at)}</div>
+                <div class="sline">${escapeHtml(formatSourceTitle(it.source))} · ${formatDateTime(it.timestamp)}</div>
+                ${cleanSnip ? `<div class="itemsnip">${escapeHtml(cleanSnip)}</div>` : ''}
               </div>
               <div class="sact">
-                <a class="btn sm" href="/items/${encodeURIComponent(it.item_id)}/exact">View exact text</a>
+                ${renderItemPrivacySelect(it, rule)}
+                <span class="actmsg" role="status"></span>
               </div>
-            </div>`,
-          )
+            </div>`;
+          })
           .join('');
 
   const nextParams = new URLSearchParams({ tab: 'items' });
+  if (input.activeQuery) nextParams.set('q', input.activeQuery);
   if (input.activeSource) nextParams.set('source', input.activeSource);
   if (input.activeMediaKind) nextParams.set('media_kind', input.activeMediaKind);
   if (input.activePerson) nextParams.set('person', input.activePerson);
   if (input.activePersonLabel) nextParams.set('person_label', input.activePersonLabel);
-  if (input.list.next_cursor) nextParams.set('cursor', input.list.next_cursor);
-  const nextHref = input.list.next_cursor ? `/privacy?${nextParams.toString()}` : null;
+  if (input.nextCursor) nextParams.set('cursor', input.nextCursor);
+  const nextHref = input.nextCursor ? `/privacy?${nextParams.toString()}` : null;
 
   return `
     <h1 class="ptitle">Privacy</h1>
     ${renderPrivacyNav('items')}
-    <p class="pintro">Inspect how Olympus labelled your items by metadata filter. Secret items never appear.</p>
+    <p class="pintro">Filter your items or change any item&rsquo;s privacy level inline. Secret items never appear.</p>
     ${personChip}
     <form class="rowform" method="get" action="/privacy" style="margin-bottom:14px">
       <input type="hidden" name="tab" value="items">
       ${input.activePerson ? `<input type="hidden" name="person" value="${escapeHtml(input.activePerson)}">` : ''}
       ${input.activePersonLabel ? `<input type="hidden" name="person_label" value="${escapeHtml(input.activePersonLabel)}">` : ''}
+      <input type="search" name="q" value="${escapeHtml(input.activeQuery)}" placeholder="Search by keyword…" aria-label="Search items by keyword" style="flex:1 1 220px;min-width:180px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--t1);font:inherit" autocomplete="off">
       <select name="source" aria-label="Filter by source">${sourceOpts}</select>
       <select name="media_kind" aria-label="Filter by type">${mkOpts}</select>
       <button class="btn sm" type="submit">Filter</button>
+      ${hasFilters ? '<a class="btn sm" href="/privacy?tab=items">Clear</a>' : ''}
     </form>
     <div class="srows">${rows}</div>
-    ${nextHref ? `<div class="pbuttons"><a class="btn sm" href="${nextHref}">Next page →</a></div>` : ''}
+    ${nextHref ? `<div class="pbuttons"><a class="btn sm" href="${nextHref}">Next page &rarr;</a></div>` : ''}
   `;
 }
 
@@ -400,9 +418,9 @@ export function renderPrivacyAuditTab(entries: readonly DashboardAuditEntry[]): 
   return `
     <h1 class="ptitle">Privacy</h1>
     ${renderPrivacyNav('audit')}
-    <p class="pintro">Append-only local record of Secure reads, answers, and exports served by Olympus.</p>
+    <p class="pintro">Local record of Secure items shared with AI apps.</p>
     <table class="dtable">
-      <thead><tr><th>Time</th><th>Surface</th><th>Event</th><th>Mode</th><th>Scope</th></tr></thead>
+      <thead><tr><th>Time</th><th>App</th><th>Event</th><th>Mode</th><th>Scope</th></tr></thead>
       <tbody>${rows}</tbody>
     </table>
   `;
@@ -436,7 +454,7 @@ function renderPersonPrivacySelect(
     currentRule && currentRule.tier !== null ? String(currentRule.tier) : 'default';
   const ruleIdAttr = currentRule ? ` data-rule-id="${escapeHtml(currentRule.id)}"` : '';
   const opts = [
-    ['default', 'Default (auto)'],
+    ['default', 'Auto'],
     [String(LEVEL_PRIVATE), 'Private'],
     [String(LEVEL_SECURE), 'Secure'],
     [String(LEVEL_SECRET), 'Secret'],
@@ -447,53 +465,122 @@ function renderPersonPrivacySelect(
     )
     .join('');
 
-  return `<select aria-label="Privacy choice for ${escapeHtml(label)}" data-privacy-select
+  return `<select class="compact-select" aria-label="Privacy choice for ${escapeHtml(label)}" data-privacy-select
     data-target-kind="person"
     data-target-id="${escapeHtml(personId)}"${ruleIdAttr}>${opts}</select>`;
 }
 
 export function renderPrivacyPeopleTab(input: {
-  readonly list: ListResult;
+  readonly people: readonly PersonListEntry[];
   readonly rules: readonly OwnerRule[];
 }): string {
-  const buckets = input.list.counts ?? [];
   const personRules = new Map<string, OwnerRule>();
   for (const r of input.rules) {
     if (r.target_kind === 'person') personRules.set(r.target_id, r);
   }
-  const maxCount = buckets.reduce((m, b) => Math.max(m, b.count), 1);
 
   const rows =
-    buckets.length === 0
+    input.people.length === 0
       ? '<div class="srow nodot"><div class="smain"><div class="sline">No linked people found yet.</div></div></div>'
-      : buckets
-          .map((b) => {
-            const rule = personRules.get(b.key);
-            const pct = Math.max(MIN_BAR_PCT, Math.round((b.count / maxCount) * FULL_PCT));
-            const initials = personInitials(b.label);
-            const bucketClass = `av${avatarBucket(b.label)}`;
-            const itemsHref = `/privacy?tab=items&amp;person=${encodeURIComponent(b.key)}&amp;person_label=${encodeURIComponent(b.label)}`;
-            return `<div class="srow nodot" data-filter-row data-filter-text="${escapeHtml(b.label.toLowerCase())}">
+      : input.people
+          .map((p) => {
+            const rule = personRules.get(p.person_id);
+            const initials = personInitials(p.display_name);
+            const bucketClass = `av${avatarBucket(p.display_name)}`;
+            const itemsHref = `/privacy?tab=items&amp;person=${encodeURIComponent(p.person_id)}&amp;person_label=${encodeURIComponent(p.display_name)}`;
+
+            const sourceTags = p.sources
+              .map((s) => `<span class="idtag">${escapeHtml(formatSourceTitle(s))}</span>`)
+              .join('');
+
+            const uniqueHandles = [
+              ...new Set(
+                p.identities
+                  .map((id) => id.value.trim())
+                  .filter((v) => v && v.toLowerCase() !== p.display_name.toLowerCase()),
+              ),
+            ];
+            const shownHandles = uniqueHandles.slice(0, MAX_VISIBLE_HANDLES);
+            const extraHandles = uniqueHandles.length - shownHandles.length;
+            const handleSummary =
+              shownHandles.length > 0
+                ? `${shownHandles.join(', ')}${extraHandles > 0 ? ` +${extraHandles} more` : ''}`
+                : '';
+
+            const filterHaystack = [
+              p.display_name,
+              ...p.sources.map((s) => formatSourceTitle(s)),
+              ...uniqueHandles,
+            ]
+              .join(' ')
+              .toLowerCase();
+
+            const renameId = `rename-person-${p.person_id}`;
+            const mergeId = `merge-person-${p.person_id}`;
+            const mergeOptions = input.people
+              .filter((other) => other.person_id !== p.person_id)
+              .map(
+                (other) =>
+                  `<option value="${escapeHtml(other.person_id)}">${escapeHtml(other.display_name)}${other.is_owner ? ' (You)' : ''} (${formatCount(other.item_count)})</option>`,
+              )
+              .join('');
+
+            return `<div class="srow nodot" data-filter-row data-filter-text="${escapeHtml(filterHaystack)}">
               <div class="smain">
                 <div class="prow-id">
                   <span class="avatar ${bucketClass}" aria-hidden="true">${escapeHtml(initials)}</span>
                   <div class="prow-meta">
                     <div class="prow-name">
-                      <span>${escapeHtml(b.label)}</span>
+                      <a class="rowlink" href="${itemsHref}">${escapeHtml(p.display_name)}</a>
+                      ${p.is_owner ? '<span class="pill">You</span>' : ''}
                       ${rule && rule.tier !== null ? `<span class="${tierPillClass(rule.tier)}">${tierName(rule.tier)}</span>` : ''}
                     </div>
-                    <div class="prow-sub">
-                      <span class="pbar" aria-hidden="true"><span style="width:${pct}%"></span></span>
-                      <span>${formatCount(b.count)} indexed items</span>
+                    <div class="idline">
+                      <span>${formatCount(p.item_count)} items</span>
+                      ${sourceTags}
+                      ${handleSummary ? `<span>${escapeHtml(handleSummary)}</span>` : ''}
                     </div>
                   </div>
                 </div>
               </div>
               <div class="sact">
-                <a class="btn sm" href="${itemsHref}">View items</a>
-                ${renderPersonPrivacySelect(b.key, b.label, rule)}
+                ${renderPersonPrivacySelect(p.person_id, p.display_name, rule)}
+                <details class="rowmenu">
+                  <summary class="btn sm" aria-label="Actions for ${escapeHtml(p.display_name)}">⋯</summary>
+                  <div class="rowmenu-pop">
+                    <a class="btn sm" href="${itemsHref}">View items</a>
+                    <button class="btn sm" type="button" data-toggle-drawer="${escapeHtml(renameId)}">Rename</button>
+                    ${
+                      mergeOptions
+                        ? `<button class="btn sm" type="button" data-toggle-drawer="${escapeHtml(mergeId)}">Merge with&hellip;</button>`
+                        : ''
+                    }
+                  </div>
+                </details>
                 <span class="actmsg" role="status"></span>
               </div>
+              <div class="inline-drawer" id="${escapeHtml(renameId)}" hidden>
+                <form class="rowform" data-rename-person-form data-person-id="${escapeHtml(p.person_id)}">
+                  <input type="text" name="display_name" required value="${escapeHtml(p.display_name)}" placeholder="Display name" style="flex:1 1 200px" autocomplete="off">
+                  <button class="btn primary sm" type="submit">Save name</button>
+                  <button class="btn sm" type="button" data-close-drawer="${escapeHtml(renameId)}">Cancel</button>
+                  <span class="actmsg" role="status"></span>
+                </form>
+              </div>
+              ${
+                mergeOptions
+                  ? `<div class="inline-drawer" id="${escapeHtml(mergeId)}" hidden>
+                      <form class="rowform" data-merge-person-form data-person-id="${escapeHtml(p.person_id)}">
+                        <label class="pnote" style="margin:0">Merge <b>${escapeHtml(p.display_name)}</b> with:</label>
+                        <select name="other_person_id" required style="flex:1 1 180px">${mergeOptions}</select>
+                        <input type="text" name="display_name" placeholder="Keep name (optional)" style="flex:1 1 160px" autocomplete="off">
+                        <button class="btn primary sm" type="submit">Merge</button>
+                        <button class="btn sm" type="button" data-close-drawer="${escapeHtml(mergeId)}">Cancel</button>
+                        <span class="actmsg" role="status"></span>
+                      </form>
+                    </div>`
+                  : ''
+              }
             </div>`;
           })
           .join('');
@@ -501,10 +588,10 @@ export function renderPrivacyPeopleTab(input: {
   return `
     <h1 class="ptitle">Privacy</h1>
     ${renderPrivacyNav('people')}
-    <p class="pintro">People recognized across your sources. Browse any person's items or set a default privacy level for everything from or mentioning them. To merge duplicate identities (like separate email and chat profiles) or rename someone, ask your agent.</p>
+    <p class="pintro">People recognized across your sources. Rename, merge duplicates, or set per-person privacy defaults.</p>
     <div class="psearch">
-      <input type="search" placeholder="Filter people by name…" aria-label="Filter people by name" data-filter-input="people" autocomplete="off">
-      <span class="pnote" style="margin:0" data-filter-count="people">Showing top ${formatCount(buckets.length)} people by indexed activity</span>
+      <input type="search" placeholder="Filter people by name, source, or handle…" aria-label="Filter people" data-filter-input="people" autocomplete="off">
+      <span class="pnote" style="margin:0" data-filter-count="people">Showing ${formatCount(input.people.length)} people</span>
     </div>
     <div class="srows" data-filter-list="people">${rows}</div>
   `;

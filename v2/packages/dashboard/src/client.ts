@@ -15,6 +15,8 @@ import type {
   ReadInput,
   ReadResult,
   RedeemOneTimeLinkResponse,
+  SearchInput,
+  SearchResult,
   StatusResponse,
   TurnFacts,
   UnlockChallengeResponse,
@@ -186,6 +188,16 @@ export class DashboardApiClient {
 
   read(auth: RequestAuthForward, input: ReadInput): Promise<ApiResult<VerbOutcome<ReadResult>>> {
     return this.#callJson<VerbOutcome<ReadResult>>('POST', '/v1/verbs/read', auth, {
+      input,
+      turn: dashboardTurnFacts(),
+    });
+  }
+
+  search(
+    auth: RequestAuthForward,
+    input: SearchInput,
+  ): Promise<ApiResult<VerbOutcome<SearchResult>>> {
+    return this.#callJson<VerbOutcome<SearchResult>>('POST', '/v1/verbs/search', auth, {
       input,
       turn: dashboardTurnFacts(),
     });
