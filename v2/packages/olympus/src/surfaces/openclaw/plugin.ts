@@ -39,6 +39,7 @@ import {
 } from './client.ts';
 import { executeDirectSend } from './direct-send.ts';
 import {
+  extractAgentId,
   extractHookTurnFacts,
   extractToolTurnFacts,
   isPrivateModelAgent,
@@ -68,6 +69,7 @@ const OLYMPUS_TOOL_NAMES: readonly OlympusToolName[] = [
 interface SurfaceRuntime {
   readonly limits: Limits;
   readonly client: OpenClawSurfaceClient;
+  readonly secureClient?: OpenClawSurfaceClient;
   readonly toolsByName: Readonly<Partial<Record<OlympusToolName, OlympusToolDefinition>>>;
 }
 
@@ -149,6 +151,7 @@ function formatError(err: unknown, signal?: AbortSignal): OpenClawToolResult {
 
 function executeViaClient(
   rt: SurfaceRuntime,
+  client: OpenClawSurfaceClient,
   toolName: OlympusToolName,
   params: unknown,
   turn: TurnFacts,
@@ -163,17 +166,17 @@ function executeViaClient(
     (cid): Promise<VerbOutcome<unknown>> => {
       switch (toolName) {
         case 'olympus_list':
-          return rt.client.list(withCallId<ListInput>(cid), cleanTurn, signal);
+          return client.list(withCallId<ListInput>(cid), cleanTurn, signal);
         case 'olympus_read':
-          return rt.client.read(withCallId<ReadInput>(cid), cleanTurn, signal);
+          return client.read(withCallId<ReadInput>(cid), cleanTurn, signal);
         case 'olympus_search':
-          return rt.client.search(withCallId<SearchInput>(cid), cleanTurn, signal);
+          return client.search(withCallId<SearchInput>(cid), cleanTurn, signal);
         case 'olympus_answer':
-          return rt.client.answer(withCallId<AnswerInput>(cid), cleanTurn, signal);
+          return client.answer(withCallId<AnswerInput>(cid), cleanTurn, signal);
         case 'olympus_manage': {
           const { call_id: initialCallId, ...operation } = args;
           const callId = cid ?? (typeof initialCallId === 'string' ? initialCallId : undefined);
-          return rt.client.manage(
+          return client.manage(
             operation as unknown as ManageOperation,
             cleanTurn,
             callId,
@@ -235,12 +238,29 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
       const buildRuntime = (limitsRes: Pick<LimitsResponse, 'limits'>): SurfaceRuntime => {
         const limits = limitsFromStatusEntries(limitsRes.limits);
         const client = createOpenClawClient({ ...transportOpts, limits });
+        const secureClient = transportOpts.secureBearerToken
+          ? createOpenClawClient({
+              ...transportOpts,
+              bearerToken: transportOpts.secureBearerToken,
+              limits,
+            })
+          : undefined;
         const table = createToolTable({ limits: limitsRes.limits, registry: options.registry });
         const toolsByName: Partial<Record<OlympusToolName, OlympusToolDefinition>> = {};
         for (const entry of table) {
           toolsByName[entry.name] = entry;
         }
-        return { limits, client, toolsByName };
+        return { limits, client, ...(secureClient ? { secureClient } : {}), toolsByName };
+      };
+
+      const clientForAgent = (
+        rt: SurfaceRuntime,
+        agentId: string | undefined,
+      ): OpenClawSurfaceClient => {
+        if (!rt.secureClient) return rt.client;
+        return isPrivateModelAgent(api.config, options.verifySecureModelSlots, agentId)
+          ? rt.client
+          : rt.secureClient;
       };
 
       let runtime: SurfaceRuntime | undefined = options.initialStatus
@@ -328,7 +348,7 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
       });
 
       async function formatDoneResult(
-        rt: SurfaceRuntime,
+        client: OpenClawSurfaceClient,
         toolName: OlympusToolName,
         result: unknown,
         turn: TurnFacts,
@@ -344,7 +364,7 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
                 options.saveMediaBuffer ??
                 api.runtime?.media?.saveMediaBuffer ??
                 api.runtime?.channel?.media?.saveMediaBuffer,
-              acknowledgeDirectSend: (ack) => rt.client.acknowledgeDirectSend(ack, turn),
+              acknowledgeDirectSend: (ack) => client.acknowledgeDirectSend(ack, turn),
             });
             if (acked.acknowledged) modelReply = acked.result;
           }
@@ -387,19 +407,23 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
             typeof ev.toolCallId === 'string' ? ev.toolCallId.trim() || undefined : undefined;
           if (!check || !toolCallId) return undefined;
 
-          const turn = extractHookTurnFacts(rawCtx as PluginHookToolContext | undefined);
+          const hookCtx = rawCtx as PluginHookToolContext | undefined;
+          const agentId = extractAgentId(hookCtx);
+          const turn = extractHookTurnFacts(hookCtx);
 
           let rt: SurfaceRuntime;
+          let activeClient: OpenClawSurfaceClient;
           let approval: ApprovalPromptRef | null;
           try {
             rt = await ensureRuntime();
-            approval = await rt.client.checkApproval(check, turn);
+            activeClient = clientForAgent(rt, agentId);
+            approval = await activeClient.checkApproval(check, turn);
           } catch {
             return undefined;
           }
           if (!approval) return undefined;
 
-          const modelLine = isPrivateModelAgent(api.config, options.verifySecureModelSlots)
+          const modelLine = isPrivateModelAgent(api.config, options.verifySecureModelSlots, agentId)
             ? 'This agent is running on a private model.'
             : 'This agent is running on a secure model.';
 
@@ -417,7 +441,7 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
                 if (resolution !== 'allow-once' && resolution !== 'deny') return;
                 const decision = resolution === 'allow-once' ? 'approve' : 'deny';
                 const expectedStatus = decision === 'approve' ? 'approved' : 'denied';
-                const promise = rt.client
+                const promise = activeClient
                   .decideApproval(
                     {
                       approval_id: approval.approval_id,
@@ -480,10 +504,19 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
                 let result: OpenClawToolResult;
                 try {
                   const rt = await ensureRuntime(signal);
+                  const agentId = extractAgentId(toolContext);
+                  const activeClient = clientForAgent(rt, agentId);
                   const turn = await extractToolTurnFacts(toolContext, getCron());
                   sessionId = turn.session_id;
-                  const outcome = await executeViaClient(rt, toolName, params, turn, signal);
-                  result = await formatDoneResult(rt, toolName, outcome, turn);
+                  const outcome = await executeViaClient(
+                    rt,
+                    activeClient,
+                    toolName,
+                    params,
+                    turn,
+                    signal,
+                  );
+                  result = await formatDoneResult(activeClient, toolName, outcome, turn);
                 } catch (err) {
                   result = formatError(err, signal);
                 }

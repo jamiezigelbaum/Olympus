@@ -153,6 +153,10 @@ export function resolveTransportOptions(
   }
   const cfgToken =
     typeof cfg.bearerToken === 'string' ? cfg.bearerToken.trim() || undefined : undefined;
+  const cfgSecureToken =
+    typeof cfg.secureBearerToken === 'string'
+      ? cfg.secureBearerToken.trim() || undefined
+      : undefined;
   let baseUrl = options.baseUrl ?? cfgBase;
   if (baseUrl === undefined && install) {
     assertNotReservedPort(install.port, cfgPort !== undefined ? 'pluginConfig.port' : ENV_PORT);
@@ -162,9 +166,11 @@ export function resolveTransportOptions(
     baseUrl = assertLoopbackBaseUrl(baseUrl);
   }
   const bearerToken = options.bearerToken ?? cfgToken;
+  const secureBearerToken = options.secureBearerToken ?? cfgSecureToken;
   return {
     ...(baseUrl !== undefined ? { baseUrl } : {}),
     ...(bearerToken !== undefined ? { bearerToken } : {}),
+    ...(secureBearerToken !== undefined ? { secureBearerToken } : {}),
     ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
   };
 }

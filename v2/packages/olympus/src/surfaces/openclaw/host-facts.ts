@@ -169,14 +169,146 @@ export function extractHookTurnFacts(ctx: PluginHookToolContext | undefined): Tu
 
 export { sanitizeTurnFacts };
 
-/** Unidentified models count as private (R18; M4 wires verifySecureModelSlots for R21). */
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+const asObj = (value: unknown): Record<string, unknown> | null =>
+  value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+
+function isLoopbackProviderUrl(raw: unknown): boolean {
+  if (typeof raw !== 'string' || !raw.trim()) return false;
+  try {
+    const parsed = new URL(raw);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function extractAgentId(
+  ctx: { readonly agentId?: unknown; readonly sessionKey?: unknown } | undefined,
+): string | undefined {
+  const direct = nonEmpty(typeof ctx?.agentId === 'string' ? ctx.agentId : undefined);
+  if (direct) return direct;
+  const key = nonEmpty(typeof ctx?.sessionKey === 'string' ? ctx.sessionKey : undefined);
+  if (!key) return undefined;
+  const parts = key.split(':');
+  if (parts[0]?.toLowerCase() === 'agent' && parts[1]?.trim()) return parts[1].trim();
+  return undefined;
+}
+
+function findAgentConfig(openClawConfig: unknown, agentId: string): Record<string, unknown> | null {
+  const root = asObj(openClawConfig);
+  const agents = asObj(root?.agents);
+  if (!agents) return null;
+  const entries = asObj(agents.entries);
+  if (entries && Object.hasOwn(entries, agentId)) {
+    return asObj(entries[agentId]);
+  }
+  if (Array.isArray(agents.list)) {
+    for (const raw of agents.list) {
+      const rec = asObj(raw);
+      if (rec && rec.id === agentId) return rec;
+    }
+  }
+  return null;
+}
+
+function collectModelSlotRefs(slot: unknown): string[] | null {
+  if (typeof slot === 'string') return slot.trim() ? [slot.trim()] : null;
+  const obj = asObj(slot);
+  if (!obj) return null;
+  if (typeof obj.primary !== 'string' || !obj.primary.trim()) return null;
+  const out = [obj.primary.trim()];
+  if (obj.fallbacks !== undefined) {
+    if (!Array.isArray(obj.fallbacks)) return null;
+    for (const fb of obj.fallbacks) {
+      if (typeof fb !== 'string' || !fb.trim()) return null;
+      out.push(fb.trim());
+    }
+  }
+  return out;
+}
+
+/**
+ * Verifies every configured model slot and modelPolicy.allow entry for `agentId` resolves
+ * strictly to loopback-backed providers (local inference or local verified-enclave proxies).
+ * Fails closed on any missing policy, missing provider, or non-loopback endpoint (R21).
+ */
+export function verifyOpenClawAgentSecureSlots(
+  openClawConfig: unknown,
+  agentId?: string,
+): boolean {
+  const id = nonEmpty(agentId);
+  if (!id) return false;
+  const agent = findAgentConfig(openClawConfig, id);
+  if (!agent) return false;
+  const providers = asObj(asObj(asObj(openClawConfig)?.models)?.providers);
+  if (!providers) return false;
+
+  const policy = asObj(agent.modelPolicy);
+  const allow = policy?.allow;
+  if (!Array.isArray(allow) || allow.length === 0) return false;
+
+  const refs: string[] = [];
+  for (const item of allow) {
+    if (typeof item !== 'string' || !item.trim()) return false;
+    refs.push(item.trim());
+  }
+
+  const primaryRefs = collectModelSlotRefs(agent.model);
+  if (!primaryRefs) return false;
+  refs.push(...primaryRefs);
+
+  if (agent.utilityModel !== undefined) {
+    const utilRefs = collectModelSlotRefs(agent.utilityModel);
+    if (!utilRefs) return false;
+    refs.push(...utilRefs);
+  }
+
+  const agentModels = asObj(agent.models);
+  if (agentModels) {
+    for (const key of Object.keys(agentModels)) refs.push(key.trim());
+  }
+
+  for (const ref of refs) {
+    const slash = ref.indexOf('/');
+    if (slash <= 0) return false;
+    const providerId = ref.slice(0, slash);
+    if (providerId === '*') return false;
+    const provider = asObj(providers[providerId]);
+    if (!provider || !isLoopbackProviderUrl(provider.baseUrl)) return false;
+    const modelPart = ref.slice(slash + 1);
+    if (modelPart && modelPart !== '*' && Array.isArray(provider.models)) {
+      const matched = provider.models
+        .map(asObj)
+        .find((m) => m !== null && m.id === modelPart);
+      if (matched && matched.baseUrl !== undefined && !isLoopbackProviderUrl(matched.baseUrl)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/** Unidentified models count as private (R18, R21). */
 export function isPrivateModelAgent(
   openClawConfig?: unknown,
-  verifySecureModelSlots?: (cfg: unknown) => boolean,
+  verifySecureModelSlots?: (cfg: unknown, agentId?: string) => boolean,
+  agentId?: string,
 ): boolean {
-  if (!verifySecureModelSlots) return true;
   try {
-    return verifySecureModelSlots(openClawConfig) !== true;
+    if (verifySecureModelSlots) {
+      return verifySecureModelSlots(openClawConfig, agentId) !== true;
+    }
+    if (agentId !== undefined) {
+      return verifyOpenClawAgentSecureSlots(openClawConfig, agentId) !== true;
+    }
+    return true;
   } catch {
     return true;
   }

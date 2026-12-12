@@ -109,12 +109,13 @@ export interface OpenClawPluginApi {
 
 export type OpenClawPluginHostApi = OpenClawPluginApi | SdkOpenClawPluginApi;
 
-/** Reserved extension seam for Milestone 4's R21 Argus all-slot model check. */
-export type SecureModelSlotVerifier = (openClawConfig: unknown) => boolean;
+/** Extension seam for R21 secure-agent all-slot model verification. */
+export type SecureModelSlotVerifier = (openClawConfig: unknown, agentId?: string) => boolean;
 
 export interface OpenClawTransportOptions {
   readonly baseUrl?: string;
   readonly bearerToken?: string | (() => string | undefined);
+  readonly secureBearerToken?: string | (() => string | undefined);
   readonly fetchImpl?: typeof fetch;
 }
 

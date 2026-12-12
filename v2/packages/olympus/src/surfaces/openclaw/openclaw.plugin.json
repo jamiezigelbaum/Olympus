@@ -18,6 +18,10 @@
         {
           "path": "bearerToken",
           "expected": "string"
+        },
+        {
+          "path": "secureBearerToken",
+          "expected": "string"
         }
       ]
     }
@@ -66,12 +70,44 @@
             "required": ["source", "provider", "id"]
           }
         ]
+      },
+      "secureBearerToken": {
+        "description": "Optional registered secure-agent bearer token used only when the calling OpenClaw agent's configured model slots are verified local or enclave-attested.",
+        "anyOf": [
+          {
+            "type": "string",
+            "minLength": 1
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "source": {
+                "type": "string",
+                "enum": ["env", "file", "exec"]
+              },
+              "provider": {
+                "type": "string",
+                "minLength": 1
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": ["source", "provider", "id"]
+          }
+        ]
       }
     }
   },
   "uiHints": {
     "bearerToken": {
       "label": "Olympus Engine Bearer Token",
+      "sensitive": true
+    },
+    "secureBearerToken": {
+      "label": "Olympus Secure-Agent Bearer Token",
       "sensitive": true
     }
   }
