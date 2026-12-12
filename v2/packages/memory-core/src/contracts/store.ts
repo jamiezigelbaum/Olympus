@@ -31,6 +31,7 @@ import type {
   AccountHealthPatch,
   ApplyOwnerRuleChangeResult,
   IdentityKey,
+  ItemOriginal,
   ImportSettledItemInput,
   ImportedItemInspection,
   ImportedItemKey,
@@ -86,6 +87,12 @@ export interface StoreJournalState {
   readonly media_owed: number;
 }
 
+export interface ScopedItemOriginal {
+  readonly item: ScopedItem;
+  readonly original: ItemOriginal | null;
+  readonly parent_external_id: string | null;
+}
+
 export interface Store {
   close(): Promise<void>;
   settleJournal(): Promise<StoreJournalState>;
@@ -112,6 +119,7 @@ export interface Store {
   rescreenItem(itemId: string): Promise<RescreenItemResult>;
 
   getItem(scope: ReadScope, itemId: string): Promise<ScopedItem | null>;
+  getItemOriginal?(scope: ReadScope, itemId: string): Promise<ScopedItemOriginal | null>;
   explainItemLevel(scope: ReadScope, itemId: string): Promise<ItemLevelReason | null>;
   getItems(scope: ReadScope, itemIds: readonly string[]): Promise<readonly ScopedItem[]>;
   listItems(scope: ReadScope, query: StoreListItemsQuery): Promise<StoreListItemsResult>;

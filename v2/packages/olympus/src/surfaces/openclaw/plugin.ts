@@ -3,7 +3,9 @@
 // the engine via checkApproval and carries only approval ids; execute awaits any in-flight
 // decision by host tool-call id and calls SurfaceClient directly.
 
+import { mkdir, realpath, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
   AnswerInput,
   ApprovalPromptRef,
@@ -115,6 +117,9 @@ function buildApprovalCheck(
 ): SurfaceApprovalCheck<ManageOperation> | undefined {
   const args = asRecord(params);
   if (toolName === 'olympus_read') return { verb: 'read', input: args as unknown as ReadInput };
+  if (toolName === 'olympus_export' && typeof args.item_id === 'string' && args.item_id.trim()) {
+    return { verb: 'read', input: { item_ids: [args.item_id.trim()] } };
+  }
   if (toolName === 'olympus_answer') {
     return { verb: 'answer', input: args as unknown as AnswerInput };
   }
@@ -123,6 +128,94 @@ function buildApprovalCheck(
     return { verb: 'manage', operation: operation as unknown as ManageOperation };
   }
   return undefined;
+}
+
+const PROTECTED_WORKSPACE_ROOTS = new Set([
+  '.git',
+  '.gitignore',
+  'AGENTS.md',
+  'SOUL.md',
+  'IDENTITY.md',
+  'USER.md',
+  'HEARTBEAT.md',
+  'skills',
+]);
+
+function resolveAgentWorkspace(
+  openClawConfig: unknown,
+  agentId: string | undefined,
+  toolContext?: OpenClawPluginToolContext,
+): string | null {
+  const direct = (toolContext as { readonly workspaceDir?: unknown } | undefined)?.workspaceDir;
+  if (typeof direct === 'string' && isAbsolute(direct.trim())) return direct.trim();
+  if (!agentId) return null;
+  const agents = asRecord(asRecord(openClawConfig).agents);
+  const entries = asRecord(agents.entries);
+  const byEntry = asRecord(entries[agentId]).workspace;
+  if (typeof byEntry === 'string' && isAbsolute(byEntry.trim())) return byEntry.trim();
+  if (Array.isArray(agents.list)) {
+    for (const raw of agents.list) {
+      const rec = asRecord(raw);
+      if (rec.id === agentId && typeof rec.workspace === 'string' && isAbsolute(rec.workspace.trim())) {
+        return rec.workspace.trim();
+      }
+    }
+  }
+  return null;
+}
+
+async function resolveSafeWorkspaceExportPath(
+  workspaceDir: string,
+  rawOutputPath: unknown,
+  filename: string,
+): Promise<{ readonly absPath: string; readonly relPath: string }> {
+  const safeName =
+    filename.replace(/[\\/\0\r\n]+/g, '_').replace(/^\.+/, '').trim() || 'original.bin';
+  const wsReal = await realpath(workspaceDir);
+  let relInput =
+    typeof rawOutputPath === 'string' && rawOutputPath.trim().length > 0
+      ? rawOutputPath.trim()
+      : join('outputs', safeName);
+  if (relInput.includes('\0') || isAbsolute(relInput)) {
+    throw new Error('output_path must be a relative path inside the agent workspace.');
+  }
+  const trailingSlash = relInput.endsWith('/') || relInput.endsWith('\\');
+  let candidate = resolve(wsReal, relInput);
+  if (trailingSlash) {
+    candidate = join(candidate, safeName);
+  } else {
+    try {
+      if ((await stat(candidate)).isDirectory()) candidate = join(candidate, safeName);
+    } catch {
+      // Destination does not exist yet; treat as file path.
+    }
+  }
+  const rel = relative(wsReal, candidate);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error('output_path escapes the agent workspace.');
+  }
+  const topSeg = rel.split(sep)[0] ?? '';
+  if (PROTECTED_WORKSPACE_ROOTS.has(topSeg)) {
+    throw new Error(`Refused to write inside protected workspace path "${topSeg}".`);
+  }
+  // Walk up to nearest existing ancestor and verify realpath does not escape via symlink.
+  let probe = dirname(candidate);
+  while (true) {
+    try {
+      const ancReal = await realpath(probe);
+      const ancRel = relative(wsReal, ancReal);
+      if (ancRel.startsWith('..') || isAbsolute(ancRel)) {
+        throw new Error('output_path traverses a symlink outside the agent workspace.');
+      }
+      break;
+    } catch (err) {
+      if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
+      const parent = dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+  }
+  return { absPath: candidate, relPath: rel };
 }
 
 function formatSearchResult(result: SearchResult): OpenClawToolResult {
@@ -527,6 +620,90 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
           { name: toolName },
         );
       }
+
+      api.registerTool(
+        (toolContext?: OpenClawPluginToolContext) => ({
+          name: 'olympus_export',
+          label: 'olympus_export',
+          description:
+            'Export the original binary file (PDF, original .eml email, attachment, image, or document) for an Olympus item_id into a local path inside this agent workspace.',
+          parameters: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['item_id'],
+            properties: {
+              item_id: {
+                type: 'string',
+                minLength: 1,
+                description: 'Olympus item_id of the original file or attachment to export.',
+              },
+              output_path: {
+                type: 'string',
+                minLength: 1,
+                description:
+                  'Relative destination path inside this agent workspace (default: outputs/<filename>). Trailing "/" saves as <dir>/<filename>.',
+              },
+            },
+          },
+          async execute(
+            toolCallId: string,
+            params: unknown,
+            signal?: AbortSignal,
+          ): Promise<OpenClawToolResult> {
+            const pending = toolCallId ? pendingDecisions.get(toolCallId)?.promise : undefined;
+            if (pending) await pending;
+            try {
+              const args = asRecord(params);
+              const itemId = typeof args.item_id === 'string' ? args.item_id.trim() : '';
+              if (!itemId) {
+                return textResult('olympus_export requires a non-empty item_id.', undefined, true);
+              }
+              const rt = await ensureRuntime(signal);
+              const agentId = extractAgentId(toolContext);
+              const workspaceDir = resolveAgentWorkspace(api.config, agentId, toolContext);
+              if (!workspaceDir) {
+                return textResult(
+                  'Cannot export original file: no agent workspace directory is configured.',
+                  undefined,
+                  true,
+                );
+              }
+              const activeClient = clientForAgent(rt, agentId);
+              if (!activeClient.exportOriginal) {
+                return textResult('Original file export is not available.', undefined, true);
+              }
+              const turn = await extractToolTurnFacts(toolContext, getCron());
+              const exported = await activeClient.exportOriginal(itemId, turn, signal);
+              const dest = await resolveSafeWorkspaceExportPath(
+                workspaceDir,
+                args.output_path,
+                exported.filename,
+              );
+              await mkdir(dirname(dest.absPath), { recursive: true });
+              await writeFile(dest.absPath, exported.bytes, { mode: 0o600 });
+              const payload = {
+                item_id: exported.item_id || itemId,
+                saved_path: dest.absPath,
+                relative_path: dest.relPath,
+                filename: exported.filename,
+                mime_type: exported.mime_type,
+                size_bytes: exported.bytes.byteLength,
+                sha256: exported.sha256,
+                secure: exported.secure,
+              };
+              return textResult(JSON.stringify(payload), payload);
+            } catch (err) {
+              if (err instanceof EngineApiError || err instanceof EngineUnavailableError) {
+                return formatError(err, signal);
+              }
+              if (signal?.aborted) throw err;
+              const msg = err instanceof Error ? err.message : 'Original file export failed.';
+              return textResult(msg, { code: 'bad_request', message: msg }, true);
+            }
+          },
+        }),
+        { name: 'olympus_export' },
+      );
     },
   };
 }

@@ -8,7 +8,9 @@ import {
   assertLoopbackBaseUrl,
   assertNotReservedPort,
   resolveLoopbackBaseUrl,
+  transportBinary,
   transportJson,
+  type TransportBinaryResult,
   type TransportCallOptions,
 } from '../http-client.ts';
 import type { OpenClawTransportOptions } from './types.ts';
@@ -18,7 +20,9 @@ export {
   EngineUnavailableError,
   assertLoopbackBaseUrl,
   resolveLoopbackBaseUrl,
+  transportBinary,
   transportJson,
+  type TransportBinaryResult,
   type TransportCallOptions,
 };
 

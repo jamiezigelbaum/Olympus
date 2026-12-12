@@ -27,6 +27,7 @@ export interface HttpResponseSpec {
   readonly status: number;
   readonly body?: unknown;
   readonly html?: string;
+  readonly binary?: { readonly bytes: Uint8Array; readonly contentType: string };
   readonly headers?: Readonly<Record<string, string | readonly string[]>>;
   readonly closeConnection?: boolean;
 }
@@ -144,8 +145,16 @@ export async function startLoopbackHttpServer(
   ): Promise<void> => {
     if (res.writableEnded || res.destroyed) return Promise.resolve();
     res.statusCode = spec.status;
-    let payload = '';
-    if (spec.html !== undefined) {
+    let payload: string | Buffer = '';
+    if (spec.binary !== undefined) {
+      res.setHeader('Content-Type', spec.binary.contentType);
+      payload = Buffer.from(
+        spec.binary.bytes.buffer,
+        spec.binary.bytes.byteOffset,
+        spec.binary.bytes.byteLength,
+      );
+      res.setHeader('Content-Length', String(payload.byteLength));
+    } else if (spec.html !== undefined) {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       payload = spec.html;
     } else if (spec.body !== undefined) {

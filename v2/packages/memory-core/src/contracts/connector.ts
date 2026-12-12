@@ -339,10 +339,29 @@ export interface ConnectorSyncResult {
   readonly message?: string;
 }
 
+export interface ConnectorOriginalTarget {
+  readonly external_id: string;
+  readonly parent_external_id: string | null;
+  readonly part: string;
+  readonly media_kind: MediaKind;
+  readonly title: string | null;
+  readonly metadata_json: string | null;
+}
+
+export interface ConnectorFetchedOriginal {
+  readonly bytes: Uint8Array;
+  readonly mime_type: string;
+  readonly filename: string;
+}
+
 export interface Connector {
   readonly descriptor: SourceDescriptor;
   sync(ctx: ConnectorContext): Promise<ConnectorSyncResult>;
   identify?(ctx: ConnectorContext): Promise<ConnectorAccountIdentity>;
+  fetchOriginal?(
+    ctx: ConnectorContext,
+    target: ConnectorOriginalTarget,
+  ): Promise<ConnectorFetchedOriginal | null>;
   readonly session?: CustomSessionAuth;
 }
 

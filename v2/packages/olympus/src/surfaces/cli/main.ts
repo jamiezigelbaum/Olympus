@@ -1,8 +1,9 @@
 // Local Olympus CLI (`olympus`): setup, status, doctor, list, read, search, answer.
 // Client of /v1 only; uses only its own registered CLI bearer; single wait budget per call (R36).
 import { randomUUID } from 'node:crypto';
+import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
   ItemFilter,
@@ -83,9 +84,10 @@ const KNOWN_COMMANDS = new Set([
   'read',
   'search',
   'answer',
+  'export',
 ]);
 const USAGE =
-  'Usage: olympus <setup|sign-in|status|doctor|list|read|search|answer> [options] [--json]\n';
+  'Usage: olympus <setup|sign-in|status|doctor|list|read|search|answer|export> [options] [--json]\n';
 const LIMITS_UNAVAILABLE_NOTE = 'Engine is not answering with limits; defaults are not shown.';
 
 const VERB_HELP: Readonly<
@@ -329,6 +331,53 @@ export async function runCli(
           ),
           formatAnswerPlain,
         );
+      }
+      case 'export': {
+        const itemId = (flagStr(p, 'item-id') ?? p.positionals[0] ?? '').trim();
+        if (!itemId) {
+          return { exitCode: 2, stdout: '', stderr: 'export requires an item_id\n' };
+        }
+        if (!client.exportOriginal) {
+          return { exitCode: 1, stdout: '', stderr: 'Original file export is not supported by this client\n' };
+        }
+        const exported = await client.exportOriginal(itemId, turn);
+        const safeName =
+          exported.filename.replace(/[\\/\0\r\n]+/g, '_').replace(/^\.+/, '').trim() ||
+          `${itemId}.bin`;
+        const rawOut = optStr('out');
+        let destPath: string;
+        if (!rawOut) {
+          destPath = resolve(safeName);
+        } else {
+          const resolvedOut = resolve(rawOut);
+          let isDir = rawOut.endsWith('/');
+          if (!isDir) {
+            try {
+              isDir = (await stat(resolvedOut)).isDirectory();
+            } catch {
+              isDir = false;
+            }
+          }
+          destPath = isDir ? join(resolvedOut, safeName) : resolvedOut;
+        }
+        await mkdir(dirname(destPath), { recursive: true });
+        await writeFile(destPath, exported.bytes, { mode: 0o600 });
+        const summary = {
+          item_id: exported.item_id || itemId,
+          saved_path: destPath,
+          filename: exported.filename,
+          mime_type: exported.mime_type,
+          size_bytes: exported.bytes.byteLength,
+          sha256: exported.sha256,
+          secure: exported.secure,
+        };
+        return {
+          exitCode: 0,
+          stdout: asJson
+            ? formatJson(summary)
+            : `Exported ${summary.filename} (${summary.size_bytes} bytes, ${summary.mime_type}) -> ${summary.saved_path}\nsha256: ${summary.sha256}\n`,
+          stderr: '',
+        };
       }
       default:
         return { exitCode: 2, stdout: '', stderr: `Unknown command: ${p.command}\n${USAGE}` };

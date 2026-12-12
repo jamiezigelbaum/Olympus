@@ -274,6 +274,107 @@ export function createGmailConnector(options: GmailConnectorOptions = {}): Core.
       return { outcome, items_emitted: total, message, ...retry };
     }
   }
-  return { descriptor, sync, identify };
+  async function fetchOriginal(
+    ctx: Ctx,
+    target: Core.ConnectorOriginalTarget,
+  ): Promise<Core.ConnectorFetchedOriginal | null> {
+    if (ctx.signal.aborted) return null;
+    const meta = target.metadata_json ? N.parseJson(target.metadata_json) : null;
+    const attMarker = target.external_id.indexOf(':att:');
+    const colonIdx = target.external_id.indexOf(':');
+    const isAttachment =
+      attMarker > 0 || colonIdx > 0 || target.parent_external_id !== null || target.media_kind !== 'email';
+
+    if (isAttachment) {
+      const msgId =
+        target.parent_external_id ??
+        (attMarker > 0
+          ? target.external_id.slice(0, attMarker)
+          : colonIdx > 0
+            ? target.external_id.slice(0, colonIdx)
+            : target.external_id);
+      const partKey =
+        attMarker > 0
+          ? target.external_id.slice(attMarker + 5)
+          : colonIdx > 0
+            ? target.external_id.slice(colonIdx + 1)
+            : '';
+      let attId = N.str(meta?.attachment_id);
+      let filename = target.title?.trim() || 'attachment';
+      let mimeType = N.str(meta?.mime_type) ?? 'application/octet-stream';
+
+      if (!attId) {
+        const msgRes = await ctx.http({
+          method: 'GET',
+          url: `${base}${ME}messages/${enc(msgId)}?format=full`,
+          signal: ctx.signal,
+        });
+        if (msgRes.outcome !== 'ok') return null;
+        const msg = N.parseJson(msgRes.bodyText);
+        if (!msg) return null;
+        const found: Array<{ partId: string; filename: string; mimeType: string; attachmentId: string }> = [];
+        const walk = (node: unknown): void => {
+          const rec = N.asRec(node);
+          if (!rec) return;
+          const body = N.asRec(rec.body);
+          const aId = N.str(body?.attachmentId);
+          const fn = N.str(rec.filename);
+          if (aId) {
+            found.push({
+              partId: N.str(rec.partId) ?? '',
+              filename: fn ?? '',
+              mimeType: N.str(rec.mimeType) ?? 'application/octet-stream',
+              attachmentId: aId,
+            });
+          }
+          if (Array.isArray(rec.parts)) {
+            for (const ch of rec.parts) walk(ch);
+          }
+        };
+        walk(msg.payload);
+        const titleLower = (target.title ?? '').trim().toLowerCase();
+        const match =
+          found.find((a) => partKey && a.partId === partKey) ??
+          found.find((a) => titleLower && a.filename.trim().toLowerCase() === titleLower) ??
+          (partKey && /^\d+$/.test(partKey) ? found[Number(partKey)] : undefined) ??
+          (found.length === 1 ? found[0] : undefined);
+        if (!match) return null;
+        attId = match.attachmentId;
+        if (match.filename) filename = match.filename;
+        mimeType = match.mimeType;
+      }
+
+      const attRes = await ctx.http({
+        method: 'GET',
+        url: `${base}${ME}messages/${enc(msgId)}/attachments/${enc(attId)}`,
+        signal: ctx.signal,
+      });
+      if (attRes.outcome !== 'ok') return null;
+      const attJson = N.parseJson(attRes.bodyText);
+      const data = N.str(attJson?.data);
+      if (!data) return null;
+      return { bytes: N.decodeBase64UrlBytes(data), mime_type: mimeType, filename };
+    }
+
+    const rawRes = await ctx.http({
+      method: 'GET',
+      url: `${base}${ME}messages/${enc(target.external_id)}?format=raw`,
+      signal: ctx.signal,
+    });
+    if (rawRes.outcome !== 'ok') return null;
+    const rawJson = N.parseJson(rawRes.bodyText);
+    const raw = N.str(rawJson?.raw);
+    if (!raw) return null;
+    const safeBase = (target.title?.trim() || target.external_id)
+      .replace(/[\\/\0\r\n:*?"<>|]+/g, '_')
+      .slice(0, 120);
+    return {
+      bytes: N.decodeBase64UrlBytes(raw),
+      mime_type: 'message/rfc822',
+      filename: safeBase.toLowerCase().endsWith('.eml') ? safeBase : `${safeBase}.eml`,
+    };
+  }
+
+  return { descriptor, sync, identify, fetchOriginal };
 }
 export const gmailConnector: Core.Connector = createGmailConnector();

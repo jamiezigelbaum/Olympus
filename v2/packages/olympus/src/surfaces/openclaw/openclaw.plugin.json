@@ -9,7 +9,8 @@
       "olympus_read",
       "olympus_search",
       "olympus_answer",
-      "olympus_manage"
+      "olympus_manage",
+      "olympus_export"
     ]
   },
   "configContracts": {

@@ -34,7 +34,9 @@ import {
   EngineUnavailableError,
   assertLoopbackBaseUrl,
   sanitizeTurnFacts,
+  transportBinary,
   transportJson,
+  type TransportBinaryResult,
 } from '../http-client.ts';
 
 export { ENGINE_DOWN_MESSAGE, EngineApiError, EngineUnavailableError, sanitizeTurnFacts };
@@ -57,6 +59,7 @@ export interface EngineSurfaceClient
     turn: TurnFacts,
     callId?: string,
   ): Promise<VerbOutcome<ManageResult>>;
+  exportOriginal?(itemId: string, turn: TurnFacts): Promise<TransportBinaryResult>;
 }
 
 export type ResolvedSurfaceInstall = ReturnType<typeof resolveInstall>;
@@ -215,6 +218,24 @@ export function createEngineSurfaceClient(
         callId,
       )) as unknown as VerbOutcome<SurfaceManageResult>,
     manageTyped,
+    async exportOriginal(itemId, turn) {
+      const token = options.token ?? (tokenPath !== null ? await readSurfaceToken(tokenPath) : null);
+      if (!token) {
+        await sendJson<HealthResponse>('GET', ENGINE_V1_ROUTES.health, undefined, null);
+        throw new EngineApiError({
+          code: 'unauthorized',
+          status: 401,
+          message: `No bearer token found for ${options.surfaceKind}`,
+        });
+      }
+      const path = ENGINE_V1_ROUTES.itemOriginal.replace(':item_id', encodeURIComponent(itemId));
+      return transportBinary(
+        { baseUrl, fetchFn, bearerToken: token },
+        'POST',
+        path,
+        { turn: sanitizeTurnFacts(turn) },
+      );
+    },
     async decideApproval({ approval_id, decision, channel }) {
       const path = ENGINE_V1_ROUTES.approvalDecide.replace(
         ':approval_id',

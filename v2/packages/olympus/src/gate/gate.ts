@@ -1,5 +1,6 @@
 // Core Gate coordinator (Plan 6, P6, P8, P9, P10, R15, R18, R20, R21, R38, A11, A13, A15, A22, A24, A40, A41, A43, A46).
 
+import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import {
   LEVEL_PRIVATE,
@@ -9,6 +10,7 @@ import {
 } from '@olympus/memory-core';
 import {
   EngineApiError,
+  type ExportedOriginal,
   type Gate,
   type GateCaller,
   type GateEngineDeps,
@@ -29,7 +31,13 @@ import type {
   ManageOperation,
   NeedsYouItem,
 } from '../engine/api-types.ts';
-import { createApprovalStore, sanitizeAnswerInput, type ApprovalStore } from './approvals.ts';
+import {
+  callerBindingKey,
+  createApprovalStore,
+  hashGateRequest,
+  sanitizeAnswerInput,
+  type ApprovalStore,
+} from './approvals.ts';
 import { createTurnCapTracker } from './caps.ts';
 import { createGateHandlers } from './decision.ts';
 import { emptyAnswer, emptyList, emptySearch, finalizeAnswer } from './responses.ts';
@@ -162,6 +170,86 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
 
     manage: (caller, operation, callId) =>
       inTurn(caller, (asker) => handlers.manage(asker, operation, callId)),
+
+    exportOriginal: (caller, itemId): Promise<ExportedOriginal> =>
+      inTurn(caller, async (asker) => {
+        if (asker.permissions.read === 'none') {
+          throw new EngineApiError('forbidden', 'Caller is not authorized to export item content.');
+        }
+        if (!store?.getItemOriginal || !engine.fetchOriginal) {
+          throw new EngineApiError('not_found', 'Original file export is not available.');
+        }
+        const scope = mintCallerScope(
+          asker.callerId,
+          asker.permissions.read === 'secure' ? LEVEL_SECURE : LEVEL_PRIVATE,
+          'export original item',
+        );
+        const rec = await store.getItemOriginal(scope, itemId);
+        if (!rec) {
+          throw new EngineApiError('not_found', 'Item not found.');
+        }
+        if (rec.item.content_withheld) {
+          throw new EngineApiError('forbidden', 'Item content is withheld for this caller.');
+        }
+        const isSecure = rec.item.tier > LEVEL_PRIVATE;
+        const now = nowMs();
+        if (isSecure) {
+          if (handlers.needsInteractiveApproval(asker)) {
+            const callerKey = callerBindingKey(asker.context);
+            const requestHash = hashGateRequest('read', { item_ids: [itemId] });
+            if (!approvals.claimApproved(callerKey, requestHash, now)) {
+              const pending = approvals.getOrCreatePending({
+                callerKey,
+                callerLabel: asker.callerLabel,
+                requestHash,
+                kind: 'send_secure',
+                summary: `Export Secure original file (${rec.item.title ?? itemId})`,
+                metadata: { item_id: itemId },
+                nowMs: now,
+              });
+              throw new EngineApiError('approval_required', 'Owner approval required to export Secure item.', {
+                approval_required: approvals.toPromptRef(pending),
+              });
+            }
+          }
+          if (asker.permissions.readCapped) {
+            const unitKey = rec.item.conversation_id ? `conv:${rec.item.conversation_id}` : `item:${rec.item.id}`;
+            const budget = caps.reserveReadUnits(asker, [unitKey], now);
+            if (!budget.allowedUnits.has(unitKey)) {
+              throw new EngineApiError(
+                'forbidden',
+                'Per-turn Secure item limit reached; cannot export additional Secure items this turn.',
+              );
+            }
+          }
+        }
+        const fetched = await engine.fetchOriginal(rec);
+        if (!fetched) {
+          throw new EngineApiError('not_found', 'Original binary file is not available for this item.');
+        }
+        const sha256 = createHash('sha256').update(fetched.bytes).digest('hex');
+        if (isSecure) {
+          await audit.record({
+            ts: now,
+            mode: policy.get().secure_send_mode,
+            surface: asker.context.surface,
+            surface_token_id: asker.context.surface_token_id,
+            session_id: asker.context.session_id,
+            turn_id: asker.context.turn_id ?? null,
+            event: 'secure_read',
+            item_ids: [itemId],
+            chars: fetched.bytes.byteLength,
+          });
+        }
+        return {
+          item_id: itemId,
+          filename: fetched.filename,
+          mime_type: fetched.mime_type,
+          bytes: fetched.bytes,
+          sha256,
+          secure: isSecure,
+        };
+      }),
 
     checkApproval: (caller, request: ApprovalCheckRequest): Promise<ApprovalPromptRef | null> =>
       handlers.checkApproval(whoAsks(caller, standingGrants), request),

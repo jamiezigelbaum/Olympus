@@ -241,6 +241,47 @@ export function createDropboxConnector(options: DropboxConnectorOptions = {}): C
       };
     }
   }
-  return { descriptor, sync, identify };
+  const MIME_BY_EXT: Readonly<Record<string, string>> = {
+    pdf: 'application/pdf',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    txt: 'text/plain; charset=utf-8',
+    md: 'text/markdown; charset=utf-8',
+    csv: 'text/csv; charset=utf-8',
+    json: 'application/json',
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    webp: 'image/webp',
+    heic: 'image/heic',
+    eml: 'message/rfc822',
+  };
+
+  async function fetchOriginal(
+    ctx: Ctx,
+    target: Core.ConnectorOriginalTarget,
+  ): Promise<Core.ConnectorFetchedOriginal | null> {
+    if (ctx.signal.aborted) return null;
+    const res = await ctx.http({
+      method: 'POST',
+      url: `${contentBase}/files/download`,
+      headers: { 'Dropbox-API-Arg': N.encodeDropboxApiArg({ path: target.external_id }) },
+      signal: ctx.signal,
+    });
+    if (res.outcome !== 'ok') return null;
+    const bytes = res.bodyBytes ?? new Uint8Array(Buffer.from(res.bodyText, 'utf8'));
+    const apiResult = N.parseJson(res.headers['dropbox-api-result'] ?? '');
+    const apiName = typeof apiResult?.name === 'string' && apiResult.name.trim() ? apiResult.name.trim() : null;
+    const filename = apiName ?? target.title?.trim() ?? target.external_id;
+    const ext = filename.includes('.') ? filename.slice(filename.lastIndexOf('.') + 1).toLowerCase() : '';
+    const mime_type =
+      MIME_BY_EXT[ext] ??
+      res.headers['content-type']?.split(';')[0]?.trim() ??
+      'application/octet-stream';
+    return { bytes, mime_type, filename };
+  }
+
+  return { descriptor, sync, identify, fetchOriginal };
 }
 export const dropboxConnector: Core.Connector = createDropboxConnector();

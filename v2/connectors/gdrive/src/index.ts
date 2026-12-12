@@ -271,7 +271,33 @@ export function createGDriveConnector(options: GDriveConnectorOptions = {}): Cor
     }
   }
 
-  return { descriptor, sync, identify };
+  async function fetchOriginal(
+    ctx: Ctx,
+    target: Core.ConnectorOriginalTarget,
+  ): Promise<Core.ConnectorFetchedOriginal | null> {
+    if (ctx.signal.aborted) return null;
+    const id = encodeURIComponent(target.external_id);
+    const metaRes = await request(ctx, `${apiBase}/files/${id}?fields=name,mimeType`);
+    if (metaRes.outcome !== 'ok') return null;
+    const meta = N.parseJson(metaRes.bodyText);
+    const name = (N.str(meta?.name) ?? target.title ?? target.external_id).trim();
+    const mime = N.normalizeMime(N.str(meta?.mimeType));
+    const isWorkspace = mime.startsWith(N.WORKSPACE_MIME_PREFIX);
+    const dlUrl = isWorkspace
+      ? `${apiBase}/files/${id}/export?mimeType=${encodeURIComponent('application/pdf')}`
+      : `${apiBase}/files/${id}?alt=media`;
+    const dlRes = await request(ctx, dlUrl);
+    if (dlRes.outcome !== 'ok') return null;
+    const bytes = dlRes.bodyBytes ?? new Uint8Array(Buffer.from(dlRes.bodyText, 'utf8'));
+    const outMime = isWorkspace
+      ? 'application/pdf'
+      : mime || dlRes.headers['content-type']?.split(';')[0]?.trim() || 'application/octet-stream';
+    const filename =
+      isWorkspace && !name.toLowerCase().endsWith('.pdf') ? `${name}.pdf` : name;
+    return { bytes, mime_type: outMime, filename };
+  }
+
+  return { descriptor, sync, identify, fetchOriginal };
 }
 
 export const gdriveConnector: Core.Connector = createGDriveConnector();

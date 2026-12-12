@@ -242,3 +242,105 @@ export async function transportJson<T>(
   }
   return parsed as T;
 }
+
+export interface TransportBinaryResult {
+  readonly item_id: string;
+  readonly filename: string;
+  readonly mime_type: string;
+  readonly bytes: Uint8Array;
+  readonly sha256: string;
+  readonly secure: boolean;
+}
+
+export async function transportBinary(
+  call: TransportCallOptions,
+  method: 'GET' | 'POST',
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<TransportBinaryResult> {
+  const safeBase = assertLoopbackBaseUrl(call.baseUrl);
+  const headers: Record<string, string> = {};
+  const rawToken = typeof call.bearerToken === 'function' ? call.bearerToken() : call.bearerToken;
+  const bearer = rawToken?.trim();
+  if (bearer) headers.Authorization = `Bearer ${bearer}`;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+
+  const signals: AbortSignal[] = [];
+  if (signal) signals.push(signal);
+  if (call.timeoutMs && call.timeoutMs > 0) signals.push(AbortSignal.timeout(call.timeoutMs));
+  const combined =
+    signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+
+  let response: Response;
+  try {
+    response = await call.fetchFn(`${safeBase}${path}`, {
+      method,
+      headers,
+      redirect: 'manual',
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      ...(combined ? { signal: combined } : {}),
+    });
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    throw new EngineUnavailableError(err, call.unavailableMessage);
+  }
+
+  if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+    const status = response.status >= 300 && response.status < 400 ? response.status : 0;
+    throw new EngineApiError({
+      code: 'forbidden',
+      status,
+      message: 'Olympus engine client refuses HTTP redirects.',
+    });
+  }
+  if (!call.fixedMessages && response.status === 503) {
+    throw new EngineUnavailableError(undefined, call.unavailableMessage);
+  }
+
+  if (!response.ok) {
+    let parsed: unknown;
+    try {
+      const rawText = await response.text();
+      if (rawText.trim().length > 0) parsed = JSON.parse(rawText);
+    } catch {
+      parsed = undefined;
+    }
+    if (call.fixedMessages) {
+      throwFixedError(response.status, parsed, call.fixedMessages, call.unavailableMessage);
+    }
+    const apiErr = parsed as Partial<ApiErrorResponse> | null;
+    const err = apiErr?.ok === false ? apiErr.error : undefined;
+    if (err?.code === 'engine_unavailable') {
+      throw new EngineUnavailableError(undefined, call.unavailableMessage);
+    }
+    throw new EngineApiError({
+      code: err?.code ?? 'internal_error',
+      status: response.status,
+      message: err?.message ?? `Engine HTTP ${response.status}`,
+      detail: err?.detail,
+    });
+  }
+
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const rawName = response.headers.get('x-olympus-filename') ?? '';
+  let filename = rawName;
+  try {
+    filename = rawName ? decodeURIComponent(rawName) : '';
+  } catch {
+    filename = rawName;
+  }
+  const item_id = response.headers.get('x-olympus-item-id') ?? '';
+  const sha256 = response.headers.get('x-olympus-sha256') ?? '';
+  const secure = response.headers.get('x-olympus-secure') === 'true';
+  const mime_type =
+    response.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream';
+  return {
+    item_id,
+    filename: filename || item_id || 'original.bin',
+    mime_type,
+    bytes,
+    sha256,
+    secure,
+  };
+}

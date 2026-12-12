@@ -42,7 +42,9 @@ import {
   REFUSAL_MESSAGES,
   UnconfirmedDecisionError,
   resolveLoopbackBaseUrl,
+  transportBinary,
   transportJson,
+  type TransportBinaryResult,
   type TransportCallOptions,
 } from './http.ts';
 import type { OpenClawClientOptions, OpenClawTransportOptions } from './types.ts';
@@ -202,6 +204,11 @@ export interface OpenClawSurfaceClient<TManageOp = ManageOperation, TManageRes =
     },
     turn?: TurnFacts,
   ): Promise<SurfaceApprovalDecisionResult>;
+  exportOriginal?(
+    itemId: string,
+    turn: TurnFacts,
+    signal?: AbortSignal,
+  ): Promise<TransportBinaryResult>;
 }
 
 export function createOpenClawClient<TManageOp = ManageOperation, TManageRes = ManageResult>(
@@ -297,6 +304,10 @@ export function createOpenClawClient<TManageOp = ManageOperation, TManageRes = M
       };
       const res = await transportJson<DeliveryAckResponse>(wire, 'POST', path, body);
       return { acknowledged: res.acknowledged, result: res.result };
+    },
+    exportOriginal(itemId, turn, signal) {
+      const path = ENGINE_V1_ROUTES.itemOriginal.replace(':item_id', encodeURIComponent(itemId));
+      return transportBinary(wire, 'POST', path, { turn: sanitizeTurnFacts(turn) }, signal);
     },
   };
 }

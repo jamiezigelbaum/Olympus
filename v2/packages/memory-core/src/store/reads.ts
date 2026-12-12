@@ -4,7 +4,9 @@
 
 import type {
   ItemLevelReason,
+  ItemOriginal,
   ScopedItem,
+  ScopedItemOriginal,
   StoreChunkWindow,
   StoreListConversationsQuery,
   StoreListConversationsResult,
@@ -158,6 +160,48 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
         )
         .get<Record<string, unknown>>(...s.head, itemId, LEVEL_SECRET);
       return row ? (hydrate(db, [row], scope, limits)[0] ?? null) : null;
+    },
+
+    async getItemOriginal(scope: ReadScope, itemId: string): Promise<ScopedItemOriginal | null> {
+      assertMintedReadScope(scope);
+      const s = scopedSelect(scope);
+      const row = db
+        .prepare(
+          `${s.sql} WHERE i.id = ? AND i.status = 'live' AND i.tier != ?`,
+          `read_get_item${s.suffix}`,
+        )
+        .get<Record<string, unknown>>(...s.head, itemId, LEVEL_SECRET);
+      if (!row) return null;
+      const item = hydrate(db, [row], scope, limits)[0];
+      if (!item) return null;
+      if (item.content_withheld) {
+        return { item, original: null, parent_external_id: null };
+      }
+      const extra = db
+        .prepare(
+          `SELECT i.original,
+             (SELECT p.external_id FROM items p WHERE p.id = i.parent_item_id AND p.status = 'live' AND p.tier != ?) AS parent_external_id
+           FROM items i WHERE i.id = ? AND i.status = 'live' AND i.tier != ?`,
+          'read_get_item_orig',
+        )
+        .get<{ original: string | null; parent_external_id: string | null }>(
+          LEVEL_SECRET,
+          itemId,
+          LEVEL_SECRET,
+        );
+      let original: ItemOriginal | null = null;
+      if (extra?.original) {
+        try {
+          original = JSON.parse(extra.original) as ItemOriginal;
+        } catch {
+          original = null;
+        }
+      }
+      return {
+        item,
+        original,
+        parent_external_id: extra?.parent_external_id ?? null,
+      };
     },
 
     async explainItemLevel(scope: ReadScope, itemId: string): Promise<ItemLevelReason | null> {

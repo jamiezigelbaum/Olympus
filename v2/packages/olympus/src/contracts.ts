@@ -7,12 +7,14 @@ import type {
   ApprovalPromptRef,
   ApprovedLimitRaises,
   CallerContext,
+  ConnectorFetchedOriginal,
   Limits,
   ListInput,
   ListResult,
   OwnerRuleChange,
   ReadInput,
   ReadScope,
+  ScopedItemOriginal,
   SearchInput,
   SearchResult,
   Store,
@@ -82,11 +84,25 @@ export interface GateCaller {
   readonly unlock: UnlockFacts;
 }
 
+export interface ExportedOriginal {
+  readonly item_id: string;
+  readonly filename: string;
+  readonly mime_type: string;
+  readonly bytes: Uint8Array;
+  readonly sha256: string;
+  readonly secure: boolean;
+}
+
+export type OriginalBinaryFetcher = (
+  record: ScopedItemOriginal,
+) => Promise<ConnectorFetchedOriginal | null>;
+
 export interface Gate {
   list(caller: GateCaller, input: ListInput): Promise<VerbOutcome<ListResult>>;
   read(caller: GateCaller, input: ReadInput): Promise<VerbOutcome<EngineReadResult>>;
   search(caller: GateCaller, input: SearchInput): Promise<VerbOutcome<SearchResult>>;
   answer(caller: GateCaller, input: AnswerInput): Promise<VerbOutcome<AnswerResult>>;
+  exportOriginal?(caller: GateCaller, itemId: string): Promise<ExportedOriginal>;
   manage(
     caller: GateCaller,
     operation: ManageOperation,
@@ -121,6 +137,7 @@ export interface GateEngineDeps {
   readonly executors: readonly ManageExecutor[];
   readonly limits: Limits;
   readonly nowMs: () => number;
+  readonly fetchOriginal?: OriginalBinaryFetcher;
 }
 
 export interface GateModule {

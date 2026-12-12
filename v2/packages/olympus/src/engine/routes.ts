@@ -330,6 +330,30 @@ function buildRouteTable(
       v.verbAnswer,
       async ({ rt, proof, body }) => okJson(await rt.gate.answer(proof.caller, body.input)),
     ),
+    itemOriginal: post(
+      ENGINE_V1_ROUTES.itemOriginal,
+      'surface',
+      v.itemOriginal,
+      async ({ rt, proof, params }) => {
+        if (!rt.gate.exportOriginal) {
+          return errorResponse('not_found', 'Original file export is not available');
+        }
+        const exported = await rt.gate.exportOriginal(proof.caller, params.item_id ?? '');
+        const asciiName = exported.filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+        return {
+          status: 200,
+          binary: { bytes: exported.bytes, contentType: exported.mime_type },
+          headers: {
+            'Cache-Control': 'no-store',
+            'Content-Disposition': `attachment; filename="${asciiName || exported.item_id}"`,
+            'X-Olympus-Item-Id': exported.item_id,
+            'X-Olympus-Filename': encodeURIComponent(exported.filename),
+            'X-Olympus-Sha256': exported.sha256,
+            'X-Olympus-Secure': exported.secure ? 'true' : 'false',
+          },
+        };
+      },
+    ),
     manage: post(ENGINE_V1_ROUTES.manage, 'surface', v.manage, async ({ rt, proof, body }) =>
       okJson(
         await runWithActiveGateCaller(proof.caller, () =>

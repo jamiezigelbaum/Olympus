@@ -1,5 +1,8 @@
 // Unit tests for R21 per-agent secure-slot verification and dual-token routing in OpenClaw.
 
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, test } from '../../../../testkit.ts';
 import {
   extractAgentId,
@@ -134,5 +137,92 @@ describe('OpenClaw R21 per-agent secure slot verification', () => {
     await privateTool.execute('call-2', { query: 'test' });
 
     expect(seenAuth).toEqual(['Bearer tok-secure', 'Bearer tok-private']);
+  });
+
+  test('olympus_export saves binary original inside agent workspace and blocks traversal/protected files', async () => {
+    const ws = mkdtempSync(join(tmpdir(), 'olympus-export-ws-'));
+    try {
+      const pdfBytes = new Uint8Array(Buffer.from('%PDF-1.4\nhello exhibit\n%%EOF', 'utf8'));
+      const fetchImpl: typeof fetch = (async () =>
+        new Response(pdfBytes, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/pdf',
+            'X-Olympus-Item-Id': 'itm-1',
+            'X-Olympus-Filename': encodeURIComponent('Exhibit A.pdf'),
+            'X-Olympus-Sha256': 'deadbeef',
+            'X-Olympus-Secure': 'true',
+          },
+        })) as typeof fetch;
+
+      const factories = new Map<string, OpenClawToolFactory>();
+      const cfgWithWs = {
+        ...SAMPLE_CONFIG,
+        agents: {
+          entries: {
+            ...SAMPLE_CONFIG.agents.entries,
+            'secure-agent': {
+              ...SAMPLE_CONFIG.agents.entries['secure-agent'],
+              workspace: ws,
+            },
+          },
+        },
+      };
+      const plugin = createOpenClawPlugin({
+        baseUrl: 'http://127.0.0.1:18760',
+        bearerToken: 'tok-private',
+        secureBearerToken: 'tok-secure',
+        fetchImpl,
+        initialStatus: {
+          engine_version: '2.0.0',
+          uptime_ms: 1,
+          summary_line: 'ok',
+          sources: [],
+          needs_you: [],
+          in_progress: {
+            extracting: 0,
+            judging: 0,
+            embedding: 0,
+            downloading_models: 0,
+            estimated_remaining_ms: null,
+          },
+          spending: [],
+          models: [],
+          limits: mergeLimitsOverrides(DEFAULT_LIMITS).entries,
+        },
+      });
+      const api: OpenClawPluginApi = {
+        config: cfgWithWs,
+        pluginConfig: {},
+        registerTool(toolOrFactory, opts) {
+          if (typeof toolOrFactory === 'function' && opts?.name) {
+            factories.set(opts.name, toolOrFactory);
+          }
+        },
+      };
+      plugin.register(api);
+
+      const exportFactory = factories.get('olympus_export')!;
+      const tool = exportFactory({
+        agentId: 'secure-agent',
+        sessionKey: 'agent:secure-agent:dm:1',
+        senderIsOwner: true,
+      } as never);
+
+      const okRes = await tool.execute('exp-1', { item_id: 'itm-1', output_path: 'handoffs/' });
+      expect(okRes.isError).toBeUndefined();
+      const details = okRes.details as { saved_path: string; size_bytes: number; secure: boolean };
+      expect(details.size_bytes).toBe(pdfBytes.byteLength);
+      expect(details.secure).toBe(true);
+      expect(new Uint8Array(readFileSync(details.saved_path))).toEqual(pdfBytes);
+
+      const escRes = await tool.execute('exp-2', { item_id: 'itm-1', output_path: '../outside.pdf' });
+      expect(escRes.isError).toBe(true);
+
+      const protRes = await tool.execute('exp-3', { item_id: 'itm-1', output_path: 'AGENTS.md' });
+      expect(protRes.isError).toBe(true);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
   });
 });

@@ -17,6 +17,7 @@ import type {
   ApprovalCheckRequest,
   DecideApprovalRequest,
   DeliveryAckRequest,
+  ItemOriginalRequest,
   ManageOperation,
   ManageRequest,
   RedeemOneTimeLinkRequest,
@@ -43,6 +44,7 @@ export interface EngineValidators {
   readonly verbRead: (raw: unknown) => VerbReadRequest;
   readonly verbSearch: (raw: unknown) => VerbSearchRequest;
   readonly verbAnswer: (raw: unknown) => VerbAnswerRequest;
+  readonly itemOriginal: (raw: unknown) => ItemOriginalRequest;
   readonly manage: (raw: unknown) => ManageRequest;
   readonly approvalCheck: (raw: unknown) => ApprovalCheckRequest;
   readonly decideApproval: (raw: unknown) => DecideApprovalRequest;
@@ -140,6 +142,7 @@ const TURN_SCHEMA = obj(
   ['session_id', 'session_kind', 'sender_is_owner', 'supports_direct_send', 'approval_channel'],
 );
 
+const ITEM_ORIGINAL_VALIDATOR = bodyValidator<ItemOriginalRequest>({ turn: TURN_SCHEMA }, ['turn']);
 const DECIDE_VALIDATOR = bodyValidator<DecideApprovalRequest>(
   {
     decision: strEnum(['approve', 'deny']),
@@ -282,6 +285,7 @@ export function createEngineValidators(limits: Limits): EngineValidators {
     verbRead: validateRead,
     verbSearch: validateSearch,
     verbAnswer: validateAnswer,
+    itemOriginal: ITEM_ORIGINAL_VALIDATOR,
     manage(raw) {
       const req = validateManageReq(raw);
       checkManageOpFields(req.operation as unknown as Record<string, unknown>);

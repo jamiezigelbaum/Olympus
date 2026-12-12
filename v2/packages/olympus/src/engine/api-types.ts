@@ -48,6 +48,7 @@ export const ENGINE_V1_ROUTES = {
   verbRead: '/v1/verbs/read',
   verbSearch: '/v1/verbs/search',
   verbAnswer: '/v1/verbs/answer',
+  itemOriginal: '/v1/items/:item_id/original',
   manage: '/v1/manage',
   approvals: '/v1/approvals',
   approvalCheck: '/v1/approvals/check',
@@ -118,6 +119,10 @@ export type VerbSearchResponse = VerbOutcome<SearchResult>;
 
 export interface VerbAnswerRequest {
   readonly input: AnswerInput;
+  readonly turn: TurnFacts;
+}
+
+export interface ItemOriginalRequest {
   readonly turn: TurnFacts;
 }
 export type VerbAnswerResponse = VerbOutcome<AnswerResult>;

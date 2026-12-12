@@ -7,7 +7,9 @@
 
 import { isAbsolute, join } from 'node:path';
 import {
+  fetchOriginalForItem,
   loadLimitsFromDataDir,
+  type Connector,
   type ModelRouter,
   type Queue,
   type ResolvedLimits,
@@ -358,6 +360,10 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     );
 
     // 11. gate
+    const connectorsBySource = new Map<string, Connector>();
+    for (const c of config.deps.queue.deps.connectors ?? []) {
+      connectorsBySource.set(c.descriptor.sourceId, c);
+    }
     const gate = await runStartupStage('gate', () =>
       config.deps.gate.createGate({
         store: openedStore,
@@ -368,6 +374,19 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
         executors: [settings, ...extraExecutors],
         limits: resolvedLimits.values,
         nowMs,
+        fetchOriginal: (rec) =>
+          fetchOriginalForItem(
+            {
+              store: openedStore,
+              credentials,
+              connectorRegistry: config.deps.connectorRegistry,
+              connectorsBySource,
+              limits: resolvedLimits.values,
+              dataDir,
+              nowMs,
+            },
+            rec,
+          ),
       }),
     );
     builtGate = gate;
