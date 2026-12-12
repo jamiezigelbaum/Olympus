@@ -4,6 +4,14 @@
 export const DASHBOARD_APP_JS = `(function () {
   'use strict';
 
+  // WebAuthn passkeys require a DNS hostname (localhost), never a raw loopback IP (127.0.0.1).
+  if (window.location && (window.location.hostname === '127.0.0.1' || window.location.hostname === '[::1]')) {
+    var target = window.location.protocol + '//localhost' + (window.location.port ? ':' + window.location.port : '') +
+      window.location.pathname + window.location.search + window.location.hash;
+    window.location.replace(target);
+    return;
+  }
+
   var CSRF_HEADER = { 'X-Olympus-Dashboard': '1', 'Content-Type': 'application/json' };
 
   function b64uToBuf(s) {

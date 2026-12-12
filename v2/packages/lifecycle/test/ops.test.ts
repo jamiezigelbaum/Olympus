@@ -47,7 +47,7 @@ describe('@olympus/lifecycle ops (Update now & server tunnel)', () => {
   test('buildServerTunnelPlan validates host/port and rejects shell metacharacters', async () => {
     const plan = buildServerTunnelPlan({ sshHost: 'sparta', remotePort: 18760 });
     expect(plan.command).toBe('ssh -N -L 18760:127.0.0.1:18760 sparta');
-    expect(plan.dashboard_url).toBe('http://127.0.0.1:18760/');
+    expect(plan.dashboard_url).toBe('http://localhost:18760/');
 
     expect(() =>
       buildServerTunnelPlan({ sshHost: 'sparta; rm -rf /', remotePort: 18760 }),

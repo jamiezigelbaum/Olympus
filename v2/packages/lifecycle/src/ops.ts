@@ -218,7 +218,7 @@ export function buildServerTunnelPlan(options: ServerTunnelOptions): ServerTunne
     local_port: localPort,
     remote_port: remotePort,
     command: `ssh -N -L ${localPort}:127.0.0.1:${remotePort} ${host}`,
-    dashboard_url: `http://127.0.0.1:${localPort}/`,
+    dashboard_url: `http://localhost:${localPort}/`,
   };
 }
 
