@@ -1,5 +1,6 @@
 // Minimal Privacy screens (Plan 10 #3–#6):
-// Sub-tabs: Rules | Your items | People | Activity (AI apps).
+// Sub-tabs: Rules | Your items | People | Activity.
+// Tier display names: Internal (0), Confidential (10), Secret (30).
 
 import { LEVEL_PRIVATE, LEVEL_SECRET, LEVEL_SECURE } from '@olympus/memory-core';
 import {
@@ -23,17 +24,22 @@ export type RuleFilterKind = 'all' | 'broad' | 'sources' | 'chats_folders' | 'pe
 
 export interface PrivacyItemRow {
   readonly item_id: string;
-  readonly title: string;
+  readonly title: string | null;
+  readonly conversation_id: string | null;
+  readonly conversation_title: string | null;
+  readonly sender_name: string | null;
   readonly source: string;
   readonly media_kind: string;
   readonly timestamp: number;
   readonly secure: boolean;
+  readonly preview?: string | null;
   readonly snippet?: string | null;
 }
 
 const AVATAR_PALETTE_SIZE = 6; // number-ok: 6 avatar color buckets (.av0-.av5)
 const MAX_VISIBLE_HANDLES = 2; // number-ok: compact inline handle preview per person row
-const MAX_SNIPPET_CHARS = 140; // number-ok: concise search match preview length
+const MAX_SNIPPET_CHARS = 140; // number-ok: concise preview length
+const MAX_HEADLINE_PREVIEW_CHARS = 96; // number-ok: concise message headline length
 
 function renderPrivacyNav(active: PrivacySubTab): string {
   const tabs: readonly [PrivacySubTab, string][] = [
@@ -125,11 +131,13 @@ export function renderPrivacyRulesTab(input: {
   readonly policy: DashboardPolicySnapshot;
   readonly broadRules: readonly OwnerRule[];
   readonly itemRules: readonly OwnerRule[];
+  readonly migratedItemRuleCount: number;
   readonly targetInfo: Readonly<Record<string, RuleTargetInfo>>;
   readonly activeFilter: RuleFilterKind;
   readonly nextItemCursor: string | null;
 }): string {
   const isSendIt = input.policy.secure_send_mode === 'send_it';
+  const guidanceText = input.policy.policy_prompt.trim();
 
   const sourceAcctRules = input.broadRules.filter(
     (r) => r.target_kind === 'source' || r.target_kind === 'account',
@@ -153,11 +161,15 @@ export function renderPrivacyRulesTab(input: {
     { id: 'sources', label: 'Sources', count: formatCount(sourceAcctRules.length) },
     { id: 'chats_folders', label: 'Chats & folders', count: formatCount(chatFolderRules.length) },
     { id: 'people', label: 'People', count: formatCount(personRules.length) },
-    {
-      id: 'items',
-      label: 'Individual items',
-      count: `${formatCount(input.itemRules.length)}${input.nextItemCursor ? '+' : ''}`,
-    },
+    ...(input.itemRules.length > 0 || input.activeFilter === 'items'
+      ? [
+          {
+            id: 'items' as const,
+            label: 'Manual item rules',
+            count: `${formatCount(input.itemRules.length)}${input.nextItemCursor ? '+' : ''}`,
+          },
+        ]
+      : []),
   ];
 
   const filterBar = `<div class="filterbar">
@@ -184,7 +196,7 @@ export function renderPrivacyRulesTab(input: {
       input.itemRules.length > 0
         ? `<div class="panel" style="margin-top:14px">
              <div class="rowform" style="justify-content:space-between">
-               <div class="pnote" style="margin:0">${formatCount(input.itemRules.length)}${input.nextItemCursor ? '+' : ''} individual item override(s) active.</div>
+               <div class="pnote" style="margin:0">${formatCount(input.itemRules.length)}${input.nextItemCursor ? '+' : ''} manual item override(s) active.</div>
                <a class="btn sm" href="/privacy?tab=rules&amp;kind=items">View overrides &rarr;</a>
              </div>
            </div>`
@@ -197,7 +209,7 @@ export function renderPrivacyRulesTab(input: {
   } else if (input.activeFilter === 'items') {
     const itemHtml =
       input.itemRules.length === 0
-        ? '<div class="srow nodot"><div class="smain"><div class="sline">No individual item overrides.</div></div></div>'
+        ? '<div class="srow nodot"><div class="smain"><div class="sline">No manual item overrides yet. You can override any item from Your items.</div></div></div>'
         : input.itemRules.map((r) => renderRuleRow(r, input.targetInfo)).join('');
     const nextHref = input.nextItemCursor
       ? `/privacy?tab=rules&amp;kind=items&amp;cursor=${encodeURIComponent(input.nextItemCursor)}`
@@ -222,6 +234,22 @@ export function renderPrivacyRulesTab(input: {
     rulesBody = `<div class="srows">${html}</div>`;
   }
 
+  const migratedFootnote =
+    input.migratedItemRuleCount > 0
+      ? `<p class="pnote" style="margin-top:14px">${formatCount(input.migratedItemRuleCount)} item-level classifications carried over automatically from v1 are kept active in the background.</p>`
+      : '';
+
+  const askOption = !isSendIt
+    ? '<span class="seg-opt on" aria-current="true">✓ Ask me first</span>'
+    : `<button class="seg-opt" type="button" data-manage-op='${escapeHtml(
+        JSON.stringify({ action: 'setup', op: 'set_policy', secure_send_mode: 'ask_me_first' }),
+      )}'>Ask me first</button>`;
+  const sendOption = isSendIt
+    ? '<span class="seg-opt on" aria-current="true">✓ Send it</span>'
+    : `<button class="seg-opt" type="button" data-manage-op='${escapeHtml(
+        JSON.stringify({ action: 'setup', op: 'set_policy', secure_send_mode: 'send_it' }),
+      )}'>Send it</button>`;
+
   return `
     <h1 class="ptitle">Privacy</h1>
     ${renderPrivacyNav('rules')}
@@ -229,51 +257,63 @@ export function renderPrivacyRulesTab(input: {
     <div class="panel">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
         <div>
-          <div style="font-weight:600;font-size:var(--fs-row)">When an AI app asks for a Secure item</div>
+          <div style="font-weight:600;font-size:var(--fs-row)">When an AI app asks for a Confidential item</div>
           <p class="pnote" style="margin:3px 0 0">
             ${
               isSendIt
-                ? 'Send directly to your owner chats with a Secure marker.'
-                : 'Wait for your approval tap before sending.'
+                ? 'Currently set to Send it — direct owner chats receive Confidential items with a marker.'
+                : 'Currently set to Ask me first — Olympus waits for your approval tap before sending.'
             }
           </p>
         </div>
         <div class="pbuttons">
-          <button class="btn${!isSendIt ? ' primary' : ''} sm" type="button" data-manage-op='${escapeHtml(
-            JSON.stringify({ action: 'setup', op: 'set_policy', secure_send_mode: 'ask_me_first' }),
-          )}'>Ask me first</button>
-          <button class="btn${isSendIt ? ' primary' : ''} sm" type="button" data-manage-op='${escapeHtml(
-            JSON.stringify({ action: 'setup', op: 'set_policy', secure_send_mode: 'send_it' }),
-          )}'>Send it</button>
+          <div class="seg" role="group" aria-label="Confidential item handling">
+            ${askOption}
+            ${sendOption}
+          </div>
           <span class="actmsg" role="status"></span>
         </div>
       </div>
     </div>
 
-    <details class="sheet">
-      <summary>Privacy guidance</summary>
+    <details class="sheet"${guidanceText ? ' open' : ''}>
+      <summary>Privacy guidance${guidanceText ? '' : ' (default)'}</summary>
       <div class="sheet-body">
-        <p style="margin:0;color:var(--t2)">${escapeHtml(
-          input.policy.policy_prompt.trim() ||
-            'Default: every item is judged individually on its own content as Private, Secure, or Secret.',
+        <p style="margin:0;color:var(--t2);white-space:pre-line">${escapeHtml(
+          guidanceText ||
+            'Default: every item is judged individually on its own content as Internal, Confidential, or Secret.',
         )}</p>
-        <p class="pnote" style="margin:8px 0 0">Tell your agent in plain English to update your guidance.</p>
+        <div class="pbuttons" style="margin-top:10px">
+          <button class="btn sm" type="button" data-toggle-drawer="edit-guidance-drawer">Edit guidance</button>
+          <span class="pnote" style="margin:0">Or tell your agent in plain English.</span>
+        </div>
+        <div class="inline-drawer" id="edit-guidance-drawer" hidden>
+          <form data-guidance-form>
+            <textarea name="policy_prompt" rows="6" style="width:100%;margin-bottom:8px" placeholder="Describe in plain English what should be Confidential, Internal, or Secret…">${escapeHtml(guidanceText)}</textarea>
+            <div class="pbuttons">
+              <button class="btn primary sm" type="submit">Save guidance</button>
+              <button class="btn sm" type="button" data-close-drawer="edit-guidance-drawer">Cancel</button>
+              <span class="actmsg" role="status"></span>
+            </div>
+          </form>
+        </div>
       </div>
     </details>
 
     ${filterBar}
     ${rulesBody}
+    ${migratedFootnote}
   `;
 }
 
 function renderItemPrivacySelect(item: PrivacyItemRow, rule?: OwnerRule): string {
   const currentVal = rule && rule.tier !== null ? String(rule.tier) : 'default';
   const ruleIdAttr = rule ? ` data-rule-id="${escapeHtml(rule.id)}"` : '';
-  const autoLabel = item.secure ? 'Auto (Secure)' : 'Auto (Private)';
+  const autoLabel = item.secure ? 'Auto (Confidential)' : 'Auto (Internal)';
   const opts = [
     ['default', autoLabel],
-    [String(LEVEL_PRIVATE), 'Private'],
-    [String(LEVEL_SECURE), 'Secure'],
+    [String(LEVEL_PRIVATE), 'Internal'],
+    [String(LEVEL_SECURE), 'Confidential'],
     [String(LEVEL_SECRET), 'Secret'],
   ]
     .map(
@@ -282,14 +322,104 @@ function renderItemPrivacySelect(item: PrivacyItemRow, rule?: OwnerRule): string
     )
     .join('');
 
-  return `<select class="compact-select" aria-label="Privacy level for ${escapeHtml(item.title)}" data-privacy-select
+  return `<select class="compact-select" aria-label="Privacy level for item" data-privacy-select
     data-target-kind="item"
     data-target-id="${escapeHtml(item.item_id)}"${ruleIdAttr}>${opts}</select>`;
+}
+
+function renderConversationPrivacySelect(
+  conversationId: string,
+  title: string,
+  currentRule?: OwnerRule,
+): string {
+  const currentVal =
+    currentRule && currentRule.tier !== null ? String(currentRule.tier) : 'default';
+  const ruleIdAttr = currentRule ? ` data-rule-id="${escapeHtml(currentRule.id)}"` : '';
+  const opts = [
+    ['default', 'Chat: Auto'],
+    [String(LEVEL_PRIVATE), 'Chat: Internal'],
+    [String(LEVEL_SECURE), 'Chat: Confidential'],
+    [String(LEVEL_SECRET), 'Chat: Secret'],
+  ]
+    .map(
+      ([val, text]) =>
+        `<option value="${val}"${val === currentVal ? ' selected' : ''}>${text}</option>`,
+    )
+    .join('');
+
+  return `<select class="compact-select" aria-label="Privacy default for chat ${escapeHtml(title)}" data-privacy-select
+    data-target-kind="conversation"
+    data-target-id="${escapeHtml(conversationId)}"${ruleIdAttr}>${opts}</select>`;
+}
+
+function cleanSnippet(raw: string | null | undefined, maxLen: number): string {
+  if (!raw) return '';
+  const oneLine = raw.replace(/\s+/g, ' ').trim();
+  if (oneLine.length <= maxLen) return oneLine;
+  return `${oneLine.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function formatItemHeadline(it: PrivacyItemRow): string {
+  const explicitTitle = it.title?.trim();
+  if (explicitTitle) return explicitTitle;
+  const preview = cleanSnippet(it.snippet || it.preview, MAX_HEADLINE_PREVIEW_CHARS);
+  if (preview) return preview;
+  if (it.conversation_title?.trim()) return `${it.conversation_title.trim()} (${it.media_kind})`;
+  return `Untitled ${it.media_kind}`;
+}
+
+type ItemDisplayEntry =
+  | { readonly kind: 'single'; readonly item: PrivacyItemRow }
+  | {
+      readonly kind: 'chat_burst';
+      readonly conversation_id: string;
+      readonly conversation_title: string;
+      readonly source: string;
+      readonly items: readonly PrivacyItemRow[];
+    };
+
+function groupItemsForDisplay(
+  items: readonly PrivacyItemRow[],
+  isKeywordSearch: boolean,
+): readonly ItemDisplayEntry[] {
+  if (isKeywordSearch) return items.map((item) => ({ kind: 'single', item }));
+  const out: ItemDisplayEntry[] = [];
+  let i = 0;
+  while (i < items.length) {
+    const first = items[i]!;
+    if (first.conversation_id && !first.title?.trim()) {
+      const burst: PrivacyItemRow[] = [first];
+      let j = i + 1;
+      while (
+        j < items.length &&
+        items[j]!.conversation_id === first.conversation_id &&
+        !items[j]!.title?.trim()
+      ) {
+        burst.push(items[j]!);
+        j += 1;
+      }
+      if (burst.length >= 2) {
+        out.push({
+          kind: 'chat_burst',
+          conversation_id: first.conversation_id,
+          conversation_title: first.conversation_title?.trim() || 'Chat',
+          source: first.source,
+          items: burst,
+        });
+        i = j;
+        continue;
+      }
+    }
+    out.push({ kind: 'single', item: first });
+    i += 1;
+  }
+  return out;
 }
 
 export function renderPrivacyItemsTab(input: {
   readonly items: readonly PrivacyItemRow[];
   readonly itemRules: ReadonlyMap<string, OwnerRule>;
+  readonly conversationRules: ReadonlyMap<string, OwnerRule>;
   readonly nextCursor: string | null;
   readonly sources: readonly string[];
   readonly activeQuery: string;
@@ -305,13 +435,32 @@ export function renderPrivacyItemsTab(input: {
         `<option value="${escapeHtml(s)}"${s === input.activeSource ? ' selected' : ''}>${escapeHtml(formatSourceTitle(s))}</option>`,
     ),
   ].join('');
-  const mediaKinds = ['text', 'email', 'document', 'image', 'audio', 'video', 'bookmark'];
-  const mkOpts = [
-    '<option value="">All types</option>',
-    ...mediaKinds.map(
-      (m) => `<option value="${m}"${m === input.activeMediaKind ? ' selected' : ''}>${m}</option>`,
-    ),
-  ].join('');
+
+  const quickTypes: readonly [string, string][] = [
+    ['', 'All'],
+    ['document', 'Files & docs'],
+    ['email', 'Emails'],
+    ['text', 'Chats'],
+    ['image', 'Images'],
+  ];
+  const typeChipHref = (mk: string) => {
+    const p = new URLSearchParams({ tab: 'items' });
+    if (input.activeQuery) p.set('q', input.activeQuery);
+    if (input.activeSource) p.set('source', input.activeSource);
+    if (mk) p.set('media_kind', mk);
+    if (input.activePerson) p.set('person', input.activePerson);
+    if (input.activePersonLabel) p.set('person_label', input.activePersonLabel);
+    return `/privacy?${p.toString()}`;
+  };
+
+  const typeChips = `<div class="chips" style="margin-bottom:12px">
+    ${quickTypes
+      .map(
+        ([mk, label]) =>
+          `<a class="chip${input.activeMediaKind === mk ? ' on' : ''}" href="${typeChipHref(mk)}">${escapeHtml(label)}</a>`,
+      )
+      .join('')}
+  </div>`;
 
   const hasFilters = Boolean(
     input.activeQuery || input.activeSource || input.activeMediaKind || input.activePerson,
@@ -327,26 +476,95 @@ export function renderPrivacyItemsTab(input: {
        </div>`
     : '';
 
+  const grouped = groupItemsForDisplay(input.items, Boolean(input.activeQuery));
+
   const rows =
-    input.items.length === 0
+    grouped.length === 0
       ? '<div class="srow nodot"><div class="smain"><div class="sline">No items match this filter.</div></div></div>'
-      : input.items
-          .map((it) => {
+      : grouped
+          .map((entry) => {
+            if (entry.kind === 'chat_burst') {
+              const convRule = input.conversationRules.get(entry.conversation_id);
+              const anyConf = entry.items.some((it) => it.secure);
+              const allConf = entry.items.every((it) => it.secure);
+              const burstTier =
+                convRule && convRule.tier !== null
+                  ? convRule.tier
+                  : anyConf
+                    ? LEVEL_SECURE
+                    : LEVEL_PRIVATE;
+              const pillText =
+                convRule && convRule.tier !== null
+                  ? tierName(convRule.tier)
+                  : allConf
+                    ? 'Confidential'
+                    : anyConf
+                      ? 'Mixed'
+                      : 'Internal';
+              const newest = entry.items[0]!;
+              const latestPreview = cleanSnippet(newest.preview, MAX_SNIPPET_CHARS);
+              const innerRows = entry.items
+                .map((it) => {
+                  const rule = input.itemRules.get(it.item_id);
+                  const msgPreview =
+                    cleanSnippet(it.preview, MAX_SNIPPET_CHARS) || `(${it.media_kind} message)`;
+                  const who = it.sender_name ? `${it.sender_name}: ` : '';
+                  return `<div class="chatburst-item">
+                    <div class="chatburst-text">
+                      <a class="rowlink" href="/items/${encodeURIComponent(it.item_id)}/exact">${escapeHtml(who + msgPreview)}</a>
+                      <div class="chatburst-meta">${formatDateTime(it.timestamp)}</div>
+                    </div>
+                    <div class="sact">
+                      ${renderItemPrivacySelect(it, rule)}
+                      <span class="actmsg" role="status"></span>
+                    </div>
+                  </div>`;
+                })
+                .join('');
+              return `<div class="srow nodot">
+                <div class="smain">
+                  <div class="stitle">
+                    <span class="${tierPillClass(burstTier)}">${escapeHtml(pillText)}</span>
+                    <span>${escapeHtml(entry.conversation_title)}</span>
+                    <span class="sublabel">${formatCount(entry.items.length)} messages</span>
+                  </div>
+                  <div class="sline">${escapeHtml(formatSourceTitle(entry.source))} · ${formatDateTime(newest.timestamp)}</div>
+                  ${latestPreview ? `<div class="itemsnip">${escapeHtml(latestPreview)}</div>` : ''}
+                </div>
+                <div class="sact">
+                  ${renderConversationPrivacySelect(entry.conversation_id, entry.conversation_title, convRule)}
+                  <span class="actmsg" role="status"></span>
+                </div>
+                <details class="chatburst">
+                  <summary>Show ${formatCount(entry.items.length)} messages</summary>
+                  <div class="chatburst-list">${innerRows}</div>
+                </details>
+              </div>`;
+            }
+
+            const it = entry.item;
             const rule = input.itemRules.get(it.item_id);
             const effectiveTier =
               rule && rule.tier !== null ? rule.tier : it.secure ? LEVEL_SECURE : LEVEL_PRIVATE;
-            const cleanSnip =
-              input.activeQuery && it.snippet
-                ? it.snippet.replace(/\s+/g, ' ').trim().slice(0, MAX_SNIPPET_CHARS)
-                : '';
+            const headline = formatItemHeadline(it);
+            const metaParts = [formatSourceTitle(it.source)];
+            if (it.conversation_title?.trim() && it.conversation_title.trim() !== headline) {
+              metaParts.push(it.conversation_title.trim());
+            }
+            if (it.sender_name?.trim()) metaParts.push(it.sender_name.trim());
+            metaParts.push(formatDateTime(it.timestamp));
+            const rawSnip = input.activeQuery ? it.snippet : it.title?.trim() ? it.preview : '';
+            const cleanSnip = cleanSnippet(rawSnip, MAX_SNIPPET_CHARS);
+            const showSnip = Boolean(cleanSnip && cleanSnip !== headline);
+
             return `<div class="srow nodot">
               <div class="smain">
                 <div class="stitle">
                   <span class="${tierPillClass(effectiveTier)}">${tierName(effectiveTier)}</span>
-                  <a class="rowlink" href="/items/${encodeURIComponent(it.item_id)}/exact">${escapeHtml(it.title)}</a>
+                  <a class="rowlink" href="/items/${encodeURIComponent(it.item_id)}/exact">${escapeHtml(headline)}</a>
                 </div>
-                <div class="sline">${escapeHtml(formatSourceTitle(it.source))} · ${formatDateTime(it.timestamp)}</div>
-                ${cleanSnip ? `<div class="itemsnip">${escapeHtml(cleanSnip)}</div>` : ''}
+                <div class="sline">${escapeHtml(metaParts.join(' · '))}</div>
+                ${showSnip ? `<div class="itemsnip">${escapeHtml(cleanSnip)}</div>` : ''}
               </div>
               <div class="sact">
                 ${renderItemPrivacySelect(it, rule)}
@@ -368,15 +586,16 @@ export function renderPrivacyItemsTab(input: {
   return `
     <h1 class="ptitle">Privacy</h1>
     ${renderPrivacyNav('items')}
-    <p class="pintro">Filter your items or change any item&rsquo;s privacy level inline. Secret items never appear.</p>
+    <p class="pintro">Browse or search your items and adjust privacy levels inline. Secret items never appear.</p>
     ${personChip}
+    ${typeChips}
     <form class="rowform" method="get" action="/privacy" style="margin-bottom:14px">
       <input type="hidden" name="tab" value="items">
+      ${input.activeMediaKind ? `<input type="hidden" name="media_kind" value="${escapeHtml(input.activeMediaKind)}">` : ''}
       ${input.activePerson ? `<input type="hidden" name="person" value="${escapeHtml(input.activePerson)}">` : ''}
       ${input.activePersonLabel ? `<input type="hidden" name="person_label" value="${escapeHtml(input.activePersonLabel)}">` : ''}
       <input type="search" name="q" value="${escapeHtml(input.activeQuery)}" placeholder="Search by keyword…" aria-label="Search items by keyword" style="flex:1 1 220px;min-width:180px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--t1);font:inherit" autocomplete="off">
       <select name="source" aria-label="Filter by source">${sourceOpts}</select>
-      <select name="media_kind" aria-label="Filter by type">${mkOpts}</select>
       <button class="btn sm" type="submit">Filter</button>
       ${hasFilters ? '<a class="btn sm" href="/privacy?tab=items">Clear</a>' : ''}
     </form>
@@ -400,7 +619,7 @@ function friendlyAuditEvent(event: string): string {
 export function renderPrivacyAuditTab(entries: readonly DashboardAuditEntry[]): string {
   const rows =
     entries.length === 0
-      ? '<tr><td colspan="5" style="color:var(--t3)">No Secure disclosures logged yet.</td></tr>'
+      ? '<tr><td colspan="5" style="color:var(--t3)">No Confidential disclosures logged yet.</td></tr>'
       : entries
           .map(
             (e) => `<tr>
@@ -418,7 +637,7 @@ export function renderPrivacyAuditTab(entries: readonly DashboardAuditEntry[]): 
   return `
     <h1 class="ptitle">Privacy</h1>
     ${renderPrivacyNav('audit')}
-    <p class="pintro">Local record of Secure items shared with AI apps.</p>
+    <p class="pintro">Local record of Confidential items shared with AI apps.</p>
     <table class="dtable">
       <thead><tr><th>Time</th><th>App</th><th>Event</th><th>Mode</th><th>Scope</th></tr></thead>
       <tbody>${rows}</tbody>
@@ -455,8 +674,8 @@ function renderPersonPrivacySelect(
   const ruleIdAttr = currentRule ? ` data-rule-id="${escapeHtml(currentRule.id)}"` : '';
   const opts = [
     ['default', 'Auto'],
-    [String(LEVEL_PRIVATE), 'Private'],
-    [String(LEVEL_SECURE), 'Secure'],
+    [String(LEVEL_PRIVATE), 'Internal'],
+    [String(LEVEL_SECURE), 'Confidential'],
     [String(LEVEL_SECRET), 'Secret'],
   ]
     .map(

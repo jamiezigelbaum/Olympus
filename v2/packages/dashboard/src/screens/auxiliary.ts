@@ -7,6 +7,7 @@ import {
   formatCount,
   formatDateTime,
   formatSourceTitle,
+  tierName,
   tierPillClass,
 } from '../html.ts';
 import type { ApprovalRecord, ReadResult } from '../types.ts';
@@ -106,7 +107,7 @@ export function renderExactTextScreen(input: {
     <p class="pnote"><a href="/privacy?tab=items">&larr; Back to Your items</a></p>
     <h1 class="ptitle">${escapeHtml(item.title || item.item_id)}</h1>
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 14px">
-      <span class="${tierPillClass(item.secure ? 10 : 0)}">${item.secure ? 'Secure' : 'Private'}</span>
+      <span class="${tierPillClass(item.secure ? 10 : 0)}">${tierName(item.secure ? 10 : 0)}</span>
       <span class="pill">${escapeHtml(formatSourceTitle(item.source))}</span>
       <span class="pill">${escapeHtml(item.media_kind)}</span>
       <span class="pnote" style="margin:0">${formatDateTime(item.authored_at ?? item.saved_at)} · ${escapeHtml(rangeLabel)}</span>

@@ -97,9 +97,9 @@ export function formatSourceTitle(sourceId: string): string {
 
 export function tierName(level: Level | number): string {
   if (level >= LEVEL_SECRET) return 'Secret';
-  if (level >= LEVEL_SECURE) return 'Secure';
-  if (level <= LEVEL_PRIVATE) return 'Private';
-  return 'Secure';
+  if (level >= LEVEL_SECURE) return 'Confidential';
+  if (level <= LEVEL_PRIVATE) return 'Internal';
+  return 'Confidential';
 }
 
 export function tierPillClass(level: Level | number): string {

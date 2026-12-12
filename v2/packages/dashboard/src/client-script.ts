@@ -283,9 +283,15 @@ export const DASHBOARD_APP_JS = `(function () {
       setMsg(msgEl, d.summary || 'Done.', 'ok');
       if (op.op === 'check_update') {
         var updBtn = document.querySelector('[data-update-now-btn]');
-        if (updBtn) {
-          var avail = Boolean(d.detail && d.detail.update_available);
-          updBtn.hidden = !avail;
+        var avail = Boolean(d.detail && d.detail.update_available);
+        if (updBtn) updBtn.hidden = !avail;
+        var updStatus = document.querySelector('[data-update-status]');
+        if (updStatus && d.summary) updStatus.textContent = d.summary;
+        if (!avail) {
+          btn.textContent = '✓ Up to date';
+          btn.classList.add('uptodate');
+          btn.disabled = true;
+          setMsg(msgEl, '', '');
         }
       }
       if (d.change_id) {
@@ -428,6 +434,33 @@ export const DASHBOARD_APP_JS = `(function () {
       var target = cid ? document.getElementById(cid) : null;
       if (target) target.hidden = true;
     }
+  });
+
+  // Privacy guidance editor form
+  document.addEventListener('submit', function (ev) {
+    var form = ev.target && ev.target.closest ? ev.target.closest('[data-guidance-form]') : null;
+    if (!form) return;
+    ev.preventDefault();
+    var ta = form.querySelector('textarea[name="policy_prompt"]');
+    var promptText = ta ? ta.value.trim() : '';
+    var msgEl = form.querySelector('.actmsg');
+    setMsg(msgEl, 'Saving…', '');
+    postJson('/dashboard/api/manage', {
+      operation: { action: 'setup', op: 'set_policy', policy_prompt: promptText },
+    }).then(function (res) {
+      if (handleErrorRedirect(res)) return;
+      if (!res.ok) {
+        setMsg(msgEl, (res.data && res.data.error && res.data.error.message) || 'Save failed', 'error');
+        return;
+      }
+      var d = res.data || {};
+      if (d.approval_required && d.approval_required.approval_url) {
+        window.location.href = d.approval_required.approval_url;
+        return;
+      }
+      setMsg(msgEl, 'Guidance saved.', 'ok');
+      window.setTimeout(function () { window.location.reload(); }, 400);
+    });
   });
 
   // Rename source form

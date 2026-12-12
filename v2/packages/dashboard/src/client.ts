@@ -165,6 +165,10 @@ export class DashboardApiClient {
     });
   }
 
+  health(auth: RequestAuthForward): Promise<ApiResult<{ readonly engine_version: string }>> {
+    return this.#callJson<{ readonly engine_version: string }>('GET', '/v1/health', auth);
+  }
+
   status(auth: RequestAuthForward): Promise<ApiResult<StatusResponse>> {
     return this.#callJson<StatusResponse>('GET', '/v1/status', auth);
   }

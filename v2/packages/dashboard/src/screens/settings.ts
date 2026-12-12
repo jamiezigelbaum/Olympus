@@ -2,10 +2,10 @@
 // Technical diagnostics, models, limits, spend, and custom OAuth live in Advanced (/advanced).
 
 import { escapeHtml, formatDateTime } from '../html.ts';
-import type { PasskeySummary, StatusResponse, UnlockStatusResponse } from '../types.ts';
+import type { PasskeySummary, UnlockStatusResponse } from '../types.ts';
 
 export function renderSettingsScreen(input: {
-  readonly status: StatusResponse;
+  readonly engineVersion: string;
   readonly unlock: UnlockStatusResponse;
   readonly passkeys: readonly PasskeySummary[];
 }): string {
@@ -46,11 +46,11 @@ export function renderSettingsScreen(input: {
     <div class="panel">
       <div class="rowform" style="justify-content:space-between">
         <div>
-          <div style="font-weight:600">Olympus v${escapeHtml(input.status.engine_version)}</div>
-          <div class="pnote" style="margin:2px 0 0">Running locally on this machine.</div>
+          <div style="font-weight:600">Olympus v${escapeHtml(input.engineVersion)}</div>
+          <div class="pnote" style="margin:2px 0 0" data-update-status>Running locally on this machine.</div>
         </div>
         <div class="rowform">
-          <button class="btn sm" type="button" data-manage-op='${escapeHtml(
+          <button class="btn sm" type="button" data-check-update-btn data-manage-op='${escapeHtml(
             JSON.stringify({ action: 'setup', op: 'check_update' }),
           )}'>Check for updates</button>
           <button class="btn sm primary" type="button" hidden data-update-now-btn data-confirm="Install the latest Olympus update now?" data-manage-op='${escapeHtml(

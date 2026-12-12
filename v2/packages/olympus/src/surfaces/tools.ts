@@ -214,7 +214,7 @@ export const MANAGE_OP_FIELDS: ManageOpFieldTable = Object.freeze({
       inspect_item: fieldSpec([], ['item', 'item_id'], [pair('item', 'item_id')]),
       list_rules: fieldSpec(
         [],
-        ['target_kind', 'target', 'target_id', 'limit', 'cursor'],
+        ['target_kind', 'target', 'target_id', 'exclude_source_origin', 'limit', 'cursor'],
         [pair('target', 'target_id', false)],
       ),
     }),
@@ -367,6 +367,7 @@ function buildManageProperties(sourceIds: readonly string[]): Record<ManageFlatK
     other_person: str('Second person name for merge.'),
     other_person_id: priorId('second person', 'other_person'),
     rule_id: str(),
+    exclude_source_origin: str('Exclude rules with this source_origin.'),
     limit: int('Page size for list_rules.', 1),
     cursor: str('Next page cursor for list_rules.'),
     change_id: str('For undo.'),

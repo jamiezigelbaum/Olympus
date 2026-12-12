@@ -438,6 +438,7 @@ export function createStoreEntities(
         readonly target_kind?: OwnerRuleTargetKind;
         readonly target_id?: string;
         readonly rule_kind?: OwnerRuleKind;
+        readonly exclude_source_origin?: string;
       } | null,
       page: { readonly limit: number; readonly cursor?: string },
     ): Promise<{ readonly rules: readonly OwnerRule[]; readonly next_cursor: string | null }> {
@@ -451,6 +452,10 @@ export function createStoreEntities(
       ]);
       const conds: string[] = [];
       if (where) conds.push(where.slice('WHERE '.length));
+      if (f?.exclude_source_origin) {
+        conds.push('source_origin != ?');
+        params.push(f.exclude_source_origin);
+      }
       if (afterId !== null) {
         conds.push('id > ?');
         params.push(afterId);

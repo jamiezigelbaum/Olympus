@@ -47,8 +47,8 @@ function renderPrivacySelect(input: {
   const ruleIdAttr = input.currentRule ? ` data-rule-id="${escapeHtml(input.currentRule.id)}"` : '';
   const opts = [
     ['default', 'Auto'],
-    [String(LEVEL_PRIVATE), 'Private'],
-    [String(LEVEL_SECURE), 'Secure'],
+    [String(LEVEL_PRIVATE), 'Internal'],
+    [String(LEVEL_SECURE), 'Confidential'],
     [String(LEVEL_SECRET), 'Secret'],
   ]
     .map(

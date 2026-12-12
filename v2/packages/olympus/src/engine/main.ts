@@ -339,6 +339,12 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
   const searchPath = options.searchPath ?? [];
   const supervisors: LocalRunnerSupervisor[] = [];
   let activePolicy: PolicyReader | null = null;
+  let sourcesCache: { readonly at: number; readonly entries: readonly StatusSourceEntry[] } | null =
+    null;
+  const SOURCES_CACHE_TTL_MS = 10_000; // number-ok: 10s read-through cache for heavy per-account status scans
+  const invalidateSourcesCache = () => {
+    sourcesCache = null;
+  };
 
   const deps: EngineDependencies = {
     credentials:
@@ -469,21 +475,31 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
         nowMs: execDeps.nowMs,
         connectors,
       });
+      const wrapSourceInvalidation = (inner: ManageExecutor): ManageExecutor => ({
+        handles: (op) => inner.handles(op),
+        async execute(op, caller, tap, callId) {
+          const res = await inner.execute(op, caller, tap, callId);
+          if (tap !== 'check' && res.status === 'settled') invalidateSourcesCache();
+          return res;
+        },
+      });
       const releaseUrl = options.updateReleaseUrl ?? process.env.OLYMPUS_UPDATE_RELEASE_URL?.trim();
       return {
         executors: [
-          sourceOps.executor,
+          wrapSourceInvalidation(sourceOps.executor),
           createInspectItemExecutor(execDeps.store, execDeps.elevatedScope),
           createPeopleExecutor({
             store: execDeps.store,
             readScope: execDeps.elevatedScope,
             limits: execDeps.limits,
           }),
-          createLifecycleExecutor(
-            execDeps,
-            options.engineVersion ?? '2.0.0-alpha.0',
-            releaseUrl,
-            options.updateCommand,
+          wrapSourceInvalidation(
+            createLifecycleExecutor(
+              execDeps,
+              options.engineVersion ?? '2.0.0-alpha.0',
+              releaseUrl,
+              options.updateCommand,
+            ),
           ),
         ],
         signInDoor: sourceOps.signInDoor,
@@ -498,6 +514,10 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
 
     statusParts: (postDeps): StatusParts => ({
       async sources(): Promise<readonly StatusSourceEntry[]> {
+        const now = postDeps.nowMs();
+        if (sourcesCache && now - sourcesCache.at < SOURCES_CACHE_TTL_MS) {
+          return sourcesCache.entries;
+        }
         const accounts = await postDeps.store.listAccounts();
         const entries: StatusSourceEntry[] = [];
         for (const acct of accounts) {
@@ -520,6 +540,7 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
             parked_failures: cov.parked_failure_count,
           });
         }
+        sourcesCache = { at: now, entries };
         return entries;
       },
 

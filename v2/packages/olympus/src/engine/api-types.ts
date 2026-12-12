@@ -196,6 +196,7 @@ export type ManagePrivacyOp = {
   readonly target_id?: string;
   readonly target?: string;
   readonly rule_id?: string;
+  readonly exclude_source_origin?: string;
   readonly limit?: number;
   readonly cursor?: string;
 };

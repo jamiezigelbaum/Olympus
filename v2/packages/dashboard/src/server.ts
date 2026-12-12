@@ -40,7 +40,8 @@ import type {
 const AUDIT_PAGE_LIMIT = 100; // number-ok: bounded audit display list
 const PICKER_PAGE_LIMIT = 100; // number-ok: bounded picker page size
 const ITEMS_PAGE_LIMIT = 50; // number-ok: bounded privacy item browser page
-const ITEM_RULES_PAGE_LIMIT = 25; // number-ok: bounded per-item privacy rule page size
+const ITEM_RULES_PAGE_LIMIT = 50; // number-ok: bounded per-item privacy rule page size
+const SOURCE_LIST_CACHE_TTL_MS = 60_000; // number-ok: 60s cache for source filter dropdown names
 const BROAD_RULE_KINDS = [
   'source',
   'account',
@@ -125,6 +126,20 @@ function decodeSegment(raw: string): string | null {
 export function createDashboardHandler(options: DashboardHandlerOptions): DashboardHttpHandler {
   const client = new DashboardApiClient(options);
   const nowMs = options.nowMs ?? Date.now;
+  let cachedSourceNames: { readonly at: number; readonly names: readonly string[] } | null = null;
+
+  async function getCachedSourceNames(auth: RequestAuthForward): Promise<readonly string[]> {
+    const now = nowMs();
+    if (cachedSourceNames && now - cachedSourceNames.at < SOURCE_LIST_CACHE_TTL_MS) {
+      return cachedSourceNames.names;
+    }
+    const st = await client.status(auth);
+    const names = [...new Set((st.data?.sources ?? []).map((s) => s.source))].sort();
+    if (st.ok && names.length > 0) {
+      cachedSourceNames = { at: now, names };
+    }
+    return names;
+  }
 
   async function requireUnlock(
     req: DashboardRequestContext,
@@ -175,6 +190,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
     auth: RequestAuthForward,
     opts: {
       readonly targetKind?: OwnerRule['target_kind'];
+      readonly excludeSourceOrigin?: string;
       readonly limit?: number;
       readonly cursor?: string;
     } = {},
@@ -188,6 +204,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       op: 'list_rules',
       limit: opts.limit ?? PICKER_PAGE_LIMIT,
       ...(opts.targetKind ? { target_kind: opts.targetKind } : {}),
+      ...(opts.excludeSourceOrigin ? { exclude_source_origin: opts.excludeSourceOrigin } : {}),
       ...(opts.cursor ? { cursor: opts.cursor } : {}),
     });
     if (!res.ok || !res.data) return { rules: [], targetInfo: {}, nextCursor: null };
@@ -603,9 +620,9 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           ...(activePerson ? { person: activePerson } : {}),
         };
 
-        const [st, itemRulesPage] = await Promise.all([
-          client.status(auth),
-          fetchOwnerRulesPage(auth, { targetKind: 'item', limit: PICKER_PAGE_LIMIT }),
+        const [sources, convRulesPage] = await Promise.all([
+          getCachedSourceNames(auth),
+          fetchOwnerRulesPage(auth, { targetKind: 'conversation', limit: PICKER_PAGE_LIMIT }),
         ]);
 
         let items: PrivacyItemRow[] = [];
@@ -620,7 +637,10 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           if (searchRes.ok && searchRes.data?.status === 'done') {
             items = searchRes.data.hits.map((h) => ({
               item_id: h.item_id,
-              title: h.title || h.conversation_title || `Untitled ${h.media_kind}`,
+              title: h.title,
+              conversation_id: h.conversation_id,
+              conversation_title: h.conversation_title,
+              sender_name: h.sender?.display_name ?? null,
               source: h.source,
               media_kind: h.media_kind,
               timestamp: h.authored_at ?? h.saved_at,
@@ -640,21 +660,25 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           if (listRes.ok && listRes.data?.status === 'done') {
             items = (listRes.data.items ?? []).map((it) => ({
               item_id: it.item_id,
-              title: it.title || it.conversation_title || `Untitled ${it.media_kind}`,
+              title: it.title,
+              conversation_id: it.conversation_id,
+              conversation_title: it.conversation_title,
+              sender_name: it.sender?.display_name ?? null,
               source: it.source,
               media_kind: it.media_kind,
               timestamp: it.authored_at ?? it.saved_at,
               secure: it.secure,
+              preview: it.preview,
             }));
             nextCursor = listRes.data.next_cursor ?? null;
           }
         }
 
         const itemRulesMap = new Map<string, OwnerRule>();
-        for (const r of itemRulesPage.rules) {
-          if (r.target_kind === 'item') itemRulesMap.set(r.target_id, r);
+        const convRulesMap = new Map<string, OwnerRule>();
+        for (const r of convRulesPage.rules) {
+          if (r.target_kind === 'conversation') convRulesMap.set(r.target_id, r);
         }
-        const sources = [...new Set((st.data?.sources ?? []).map((s) => s.source))].sort();
         return renderAuthedPage(
           'Privacy — Your items',
           'privacy',
@@ -662,6 +686,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           renderPrivacyItemsTab({
             items,
             itemRules: itemRulesMap,
+            conversationRules: convRulesMap,
             nextCursor,
             sources,
             activeQuery,
@@ -674,7 +699,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         );
       }
 
-      // Default: Rules
+      // Default: Rules (fast — no full status scan; excludes migrated v1 machine locks from UI)
       const rawKind = req.query.get('kind');
       const activeFilter: RuleFilterKind =
         rawKind === 'sources' ||
@@ -685,10 +710,10 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           : 'all';
       const itemCursor =
         activeFilter === 'items' ? (req.query.get('cursor') ?? undefined) : undefined;
-      const [st, itemRulesPage, ...broadPages] = await Promise.all([
-        client.status(auth),
+      const [itemRulesPage, ...broadPages] = await Promise.all([
         fetchOwnerRulesPage(auth, {
           targetKind: 'item',
+          excludeSourceOrigin: 'migrator',
           limit: ITEM_RULES_PAGE_LIMIT,
           ...(itemCursor ? { cursor: itemCursor } : {}),
         }),
@@ -700,16 +725,6 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         secure_send_mode: 'ask_me_first',
         policy_prompt: '',
       };
-      if (!st.ok || !st.data) {
-        return renderAuthedPage(
-          'Privacy',
-          'privacy',
-          gate.status,
-          '<div class="panel err">Could not load privacy state.</div>',
-          gate.setCookie,
-          502,
-        );
-      }
       const broadRules: OwnerRule[] = [];
       const targetInfo: Record<string, RuleTargetInfo> = { ...itemRulesPage.targetInfo };
       for (const p of broadPages) {
@@ -724,6 +739,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           policy,
           broadRules,
           itemRules: itemRulesPage.rules,
+          migratedItemRuleCount: 0,
           targetInfo,
           activeFilter,
           nextItemCursor: itemRulesPage.nextCursor,
@@ -732,30 +748,17 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       );
     }
 
-    // 4. Settings (minimal everyday settings)
+    // 4. Settings (minimal everyday settings — fast via /v1/health, zero heavy DB scans)
     if (req.path === '/settings') {
-      const [st, doc] = await Promise.all([
-        client.status(auth),
-        client.manage(auth, { action: 'doctor' }),
-      ]);
-      if (!st.ok || !st.data) {
-        return renderAuthedPage(
-          'Settings',
-          'settings',
-          gate.status,
-          '<div class="panel err">Could not load settings.</div>',
-          gate.setCookie,
-          502,
-        );
-      }
+      const h = await client.health(auth);
       return renderAuthedPage(
         'Settings',
         'settings',
         gate.status,
         renderSettingsScreen({
-          status: st.data,
+          engineVersion: h.ok && h.data ? h.data.engine_version : '2.0.0',
           unlock: gate.status,
-          passkeys: doc.ok && doc.data?.passkeys ? doc.data.passkeys : gate.status.passkeys,
+          passkeys: gate.status.passkeys,
         }),
         gate.setCookie,
       );

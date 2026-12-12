@@ -33,6 +33,7 @@ export interface PersonListEntry {
 
 const PEOPLE_OPS = new Set<ManagePeopleOp['op']>(['list', 'rename', 'merge']);
 const MAX_IDENTITIES_PER_PERSON = 12; // number-ok: bounded identity preview per person row
+const PEOPLE_LIST_CACHE_TTL_MS = 15_000; // number-ok: 15s cache for heavy person aggregation query
 
 const settledPeople = (
   summary: string,
@@ -55,6 +56,13 @@ function requireId(value: unknown, field: string): string {
 }
 
 export function createPeopleExecutor(deps: PeopleExecutorDeps): ManageExecutor {
+  let listCache: {
+    readonly at: number;
+    readonly limit: number;
+    readonly people: readonly PersonListEntry[];
+    readonly total: number;
+  } | null = null;
+
   async function handleList(op: ManagePeopleOp, tap: TapProof): Promise<ManageExecution> {
     const maxLimit = Math.min(deps.limits.LIST_MAX_LIMIT, deps.limits.STORE_PAGE_ROWS);
     const limit = op.limit ?? Math.min(deps.limits.LIST_DEFAULT_LIMIT, maxLimit);
@@ -62,6 +70,15 @@ export function createPeopleExecutor(deps: PeopleExecutorDeps): ManageExecutor {
       throw new EngineApiError('bad_request', `limit must be an integer between 1 and ${maxLimit}`);
     }
     if (tap === 'check') return { status: 'no_tap_needed' };
+
+    const now = Date.now();
+    if (listCache && listCache.limit >= limit && now - listCache.at < PEOPLE_LIST_CACHE_TTL_MS) {
+      const sliced = listCache.people.slice(0, limit);
+      return settledPeople(`Found ${sliced.length} person record(s).`, {
+        people: sliced,
+        total_people: listCache.total,
+      });
+    }
 
     const counted = await deps.store.countItems(deps.readScope, {}, 'person');
     const top = counted.buckets.slice(0, limit);
@@ -91,6 +108,9 @@ export function createPeopleExecutor(deps: PeopleExecutorDeps): ManageExecutor {
         identities,
       });
     }
+    if (people.length > 0) {
+      listCache = { at: now, limit, people, total: counted.buckets.length };
+    }
     return settledPeople(`Found ${people.length} person record(s).`, {
       people,
       total_people: counted.buckets.length,
@@ -106,6 +126,7 @@ export function createPeopleExecutor(deps: PeopleExecutorDeps): ManageExecutor {
     }
     const updated = await deps.store.renamePerson(personId, displayName);
     if (!updated) throw new EngineApiError('not_found', 'Person not found.');
+    listCache = null;
     return settledPeople(`Renamed person to "${updated.display_name}".`, {
       person_id: updated.id,
       display_name: updated.display_name,
@@ -157,6 +178,7 @@ export function createPeopleExecutor(deps: PeopleExecutorDeps): ManageExecutor {
       const renamed = await deps.store.renamePerson(intoId, desiredName);
       if (renamed) finalName = renamed.display_name;
     }
+    listCache = null;
 
     return settledPeople(`Merged "${fromName}" into "${finalName}".`, {
       from_person_id: fromId,

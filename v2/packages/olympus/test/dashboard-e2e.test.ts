@@ -407,13 +407,22 @@ describe('Olympus 2.0 built-in dashboard (M4)', () => {
       ).text();
       expect(sourcesAfterHtml).toContain('Team Chat Archive');
 
-      // Privacy -> Your items supports keyword search (?q=) and inline item privacy selector
+      // Privacy -> Your items supports keyword search (?q=), inline item privacy selector, and Internal/Confidential tier names
       const itemsSearchHtml = await (
         await fetch(`${base}/privacy?tab=items&q=Roadmap`, { headers: { Cookie: cookie } })
       ).text();
       expect(itemsSearchHtml).toContain('Public Roadmap Note');
       expect(itemsSearchHtml).toContain('data-target-kind="item"');
+      expect(itemsSearchHtml).toContain('Internal');
+      expect(itemsSearchHtml).toContain('Confidential');
       expect(itemsSearchHtml).not.toContain('Medical Appointment');
+
+      // Privacy -> Rules uses calm segmented state indicator and resolves human target titles (no raw hex IDs)
+      const rulesBeforeHtml = await (
+        await fetch(`${base}/privacy?tab=rules`, { headers: { Cookie: cookie } })
+      ).text();
+      expect(rulesBeforeHtml).toContain('✓ Send it');
+      expect(rulesBeforeHtml).toContain('Confidential');
 
       // Privacy -> People shows inline linked identities/sources and supports rename + merge
       const peopleListRes = await fetch(`${base}/dashboard/api/manage`, {
@@ -556,6 +565,13 @@ describe('Olympus 2.0 built-in dashboard (M4)', () => {
       expect(setRuleRes.status).toBe(200);
       const setRuleJson = (await setRuleRes.json()) as { change_id?: string };
       expect(setRuleJson.change_id).toBeTruthy();
+
+      // Verify Rules tab shows human-readable conversation title (never raw ID)
+      const rulesAfterHtml = await (
+        await fetch(`${base}/privacy?tab=rules`, { headers: { Cookie: cookie } })
+      ).text();
+      expect(rulesAfterHtml).toContain('Engineering &lt;script&gt;alert(1)&lt;/script&gt; Chat');
+      expect(rulesAfterHtml).not.toContain(`<span>${convId}</span>`);
 
       // Exact-text page renders verbatim HTML-escaped content; Secret items never appear (404)
       const exactRes = await fetch(`${base}/items/${encodeURIComponent(privItem!.item_id)}/exact`, {

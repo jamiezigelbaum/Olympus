@@ -582,6 +582,85 @@ details.sheet .sheet-body { padding: 4px 14px 14px; }
   font-size: var(--fs-caption);
 }
 
+/* Segmented setting control (shows selected state calmly instead of CTA blue) */
+.seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  gap: 2px;
+}
+.seg-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--t3);
+  font: inherit;
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.seg-opt:hover:not(.on) { color: var(--t1); background: var(--panel2); }
+.seg-opt.on {
+  background: var(--panel2);
+  border-color: var(--line);
+  color: var(--t1);
+  font-weight: 600;
+  cursor: default;
+}
+.btn.uptodate {
+  color: var(--good);
+  border-color: color-mix(in srgb, var(--good) 40%, var(--line));
+  background: var(--panel);
+  cursor: default;
+}
+
+/* Grouped chat messages inside Privacy -> Your items */
+.chatburst {
+  flex: 1 0 100%;
+  margin-top: 8px;
+}
+.chatburst > summary {
+  cursor: pointer;
+  color: var(--t3);
+  font-size: var(--fs-caption);
+  user-select: none;
+}
+.chatburst > summary:hover { color: var(--t1); }
+.chatburst-list {
+  margin-top: 8px;
+  padding-left: 12px;
+  border-left: 2px solid var(--line2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.chatburst-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 4px 0;
+}
+.chatburst-text {
+  flex: 1 1 260px;
+  min-width: 0;
+  font-size: var(--fs-body);
+  color: var(--t1);
+}
+.chatburst-meta {
+  font-size: var(--fs-caption);
+  color: var(--t3);
+}
+
 /* Banner for undo / notifications */
 .banner {
   display: flex;
