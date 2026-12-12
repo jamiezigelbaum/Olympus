@@ -44,7 +44,6 @@ import { createWorkerSupervisor } from './spawn.ts';
 import { runEmbedStage, runJudgeStage, runScreenStage, type StageContext } from './stages.ts';
 
 const STAGES: readonly WorkStage[] = ['extract', 'screen', 'judge', 'embed'];
-const JUDGE_BURST_TURNS = 8; // number-ok: bursts fast remote/GPU judge batches between slower CPU embed turns
 const THROUGHPUT_WINDOW_MS = 10 * 60 * 1000; // number-ok: 10-minute rolling throughput window
 const THROUGHPUT_MAX_SAMPLES = 256; // number-ok: bounded ring buffer of completion samples per stage
 const MS_PER_MINUTE = 60_000; // number-ok: milliseconds in one minute
@@ -193,8 +192,11 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     };
   }
 
-  let wakeResolve: (() => void) | null = null;
-  let wakeupQueued = false;
+  let localWakeResolve: (() => void) | null = null;
+  let localWakeQueued = false;
+  let judgeWakeResolve: (() => void) | null = null;
+  let judgeWakeQueued = false;
+  let judgeIdle = false;
   let wakeTimer: ReturnType<typeof setTimeout> | undefined;
   let rearmSeq = 0;
   let extractWorkDir: OwnedDir | undefined;
@@ -224,17 +226,35 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     }
   }
 
-  const wake = (): void => {
-    if (wakeResolve) {
-      const fn = wakeResolve;
-      wakeResolve = null;
+  const wakeLocal = (): void => {
+    if (localWakeResolve) {
+      const fn = localWakeResolve;
+      localWakeResolve = null;
       fn();
     } else {
-      wakeupQueued = true;
+      localWakeQueued = true;
     }
   };
 
-  function admit<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> | null {
+  const wakeJudge = (): void => {
+    if (judgeWakeResolve) {
+      const fn = judgeWakeResolve;
+      judgeWakeResolve = null;
+      fn();
+    } else {
+      judgeWakeQueued = true;
+    }
+  };
+
+  const wake = (): void => {
+    wakeLocal();
+    wakeJudge();
+  };
+
+  function admit<T>(
+    fn: (signal: AbortSignal) => Promise<T>,
+    notifySettle = true,
+  ): Promise<T> | null {
     if (!accepting) return null;
     let task: Promise<T>;
     try {
@@ -245,7 +265,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     inFlight.add(task);
     const cleanup = (): void => {
       inFlight.delete(task);
-      if (settlePending && inFlight.size <= 1) wake();
+      if (notifySettle && settlePending && inFlight.size <= 2 && judgeIdle) wakeLocal(); // number-ok: 2 resident loops (local + judge)
     };
     void task.then(cleanup, cleanup);
     return task;
@@ -344,7 +364,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
           Math.max(0, earliest - now),
         );
       }
-    });
+    }, false);
     if (admitted) await admitted;
   }
 
@@ -358,71 +378,101 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     await rearmWakeTimer(true);
   }
 
-  const runStageList = [runScreenStage, runPrepareStage, runJudgeStage, runEmbedStage] as const;
+  const localStageList = [runScreenStage, runPrepareStage, runEmbedStage] as const;
 
-  async function runLoop(signal: AbortSignal): Promise<void> {
-    const ctx: StageContext = {
-      ...deps,
-      limits,
-      extractWorkDir,
-      nowMs,
-      supervisor,
-      signal,
-      setStageInFlight: (stage, count) => {
-        stageInFlight[stage] = count;
-      },
-      recordCompleted,
-      recordFailure,
-      onPreempted: () => {
-        preemptedCount += 1;
-      },
-      batchLimit: () => currentBatchLimit,
-    };
+  const makeStageContext = (signal: AbortSignal): StageContext => ({
+    ...deps,
+    limits,
+    extractWorkDir,
+    nowMs,
+    supervisor,
+    signal,
+    setStageInFlight: (stage, count) => {
+      stageInFlight[stage] = count;
+    },
+    recordCompleted,
+    recordFailure,
+    onPreempted: () => {
+      preemptedCount += 1;
+    },
+    batchLimit: () => currentBatchLimit,
+  });
+
+  const sleepPaced = (ms: number, signal: AbortSignal): Promise<void> =>
+    new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, ms);
+      signal.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(t);
+          resolve();
+        },
+        { once: true },
+      );
+    });
+
+  // Independent remote/GPU judge loop so slow CPU extract/embed items never starve sorting.
+  async function runJudgeLoop(signal: AbortSignal): Promise<void> {
+    const ctx = makeStageContext(signal);
     while (!signal.aborted && state === 'running') {
-      wakeupQueued = false;
+      judgeIdle = false;
+      judgeWakeQueued = false;
+      const pace = await pacing.current();
+      currentBatchLimit = pace.batchLimit;
+      const worked = await runJudgeStage(ctx);
+      if (signal.aborted || state !== 'running') break;
+      if (worked) {
+        wakeLocal();
+        if (pace.pauseMs > 0 && !judgeWakeQueued) {
+          await sleepPaced(pace.pauseMs, signal);
+        }
+        continue;
+      }
+      if (judgeWakeQueued) continue;
+      judgeIdle = true;
+      if (settlePending) wakeLocal();
+      await new Promise<void>((resolve) => {
+        judgeWakeResolve = resolve;
+      });
+    }
+    judgeIdle = true;
+  }
+
+  async function runLocalLoop(signal: AbortSignal): Promise<void> {
+    const ctx = makeStageContext(signal);
+    while (!signal.aborted && state === 'running') {
+      localWakeQueued = false;
       const pace = await pacing.current();
       currentBatchLimit = pace.batchLimit;
       let worked = false;
-      for (const stageFn of runStageList) {
+      for (const stageFn of localStageList) {
         if (signal.aborted || state !== 'running') break;
-        if (stageFn === runJudgeStage) {
-          for (let burst = 0; burst < JUDGE_BURST_TURNS; burst += 1) {
-            if (signal.aborted || state !== 'running' || wakeupQueued) break;
-            if (!(await runJudgeStage(ctx))) break;
-            worked = true;
-          }
-        } else if (await stageFn(ctx)) {
+        if (await stageFn(ctx)) {
           worked = true;
+          if (stageFn === runScreenStage || stageFn === runPrepareStage) wakeJudge();
         }
       }
       if (signal.aborted || state !== 'running') break;
-      if (worked && pace.pauseMs > 0 && !wakeupQueued) {
-        await new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, pace.pauseMs);
-          signal.addEventListener(
-            'abort',
-            () => {
-              clearTimeout(t);
-              resolve();
-            },
-            { once: true },
-          );
-        });
+      if (worked && pace.pauseMs > 0 && !localWakeQueued) {
+        await sleepPaced(pace.pauseMs, signal);
       }
-      if (worked || wakeupQueued) continue;
+      if (worked || localWakeQueued) continue;
 
-      const busy = inFlight.size > 1 || STAGES.some((s) => stageInFlight[s] > 0);
+      const busy =
+        inFlight.size > 2 || // number-ok: 2 resident loops (local + judge)
+        !judgeIdle ||
+        STAGES.some((s) => stageInFlight[s] > 0);
       if (!busy) {
         settlePending = false;
         journalClearOwedSince = (await deps.store.settleJournal()).clear_owed_since;
       } else {
         settlePending = true;
       }
-      if (signal.aborted || state !== 'running' || wakeupQueued) continue;
+      if (signal.aborted || state !== 'running' || localWakeQueued) continue;
       await rearmWakeTimer(false);
-      if (signal.aborted || state !== 'running' || wakeupQueued) continue;
+      if (signal.aborted || state !== 'running' || localWakeQueued) continue;
       await new Promise<void>((resolve) => {
-        wakeResolve = resolve;
+        localWakeResolve = resolve;
       });
     }
   }
@@ -473,7 +523,8 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
         if (startTask === prelude) startTask = null;
       }
       if (accepting && state === 'running') {
-        void admit((signal) => runLoop(signal));
+        void admit((signal) => runLocalLoop(signal), false);
+        void admit((signal) => runJudgeLoop(signal), false);
       }
     },
 
@@ -542,10 +593,11 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
         stages[stage] = { pending, in_flight: stageInFlight[stage], retrying, parked };
         totalPending += pending;
       }
+      const idleLoops = (localWakeResolve !== null ? 1 : 0) + (judgeWakeResolve !== null ? 1 : 0);
       return {
         state,
         stages,
-        in_flight_writes: Math.max(0, inFlight.size - (wakeResolve !== null ? 1 : 0)),
+        in_flight_writes: Math.max(0, inFlight.size - idleLoops),
         active_syncs: activeSyncs,
         total_pending: totalPending,
         total_parked: cov.parked_failure_count,

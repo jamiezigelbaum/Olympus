@@ -69,6 +69,95 @@ export function renderRelaySystemdUserUnit(
   ].join('\n');
 }
 
+export interface SystemdSystemUnitOptions extends ServiceFileOptions {
+  readonly user?: string;
+  readonly group?: string;
+  readonly workingDirectory?: string;
+  readonly modelServerUrl?: string;
+  readonly relayUrl?: string;
+  readonly consentPort?: number;
+}
+
+/**
+ * Sanctuary Protocol OS-isolated systemd system unit: runs Olympus under a dedicated
+ * service user (default `olympus`) separate from any human / agent shell account.
+ */
+export function renderSystemdSystemUnit(opts: SystemdSystemUnitOptions): string {
+  const user = opts.user ?? 'olympus';
+  const group = opts.group ?? user;
+  const cmd = [opts.execPath, ...(opts.args ?? [])].join(' ');
+  return [
+    '[Unit]',
+    'Description=Olympus Memory Engine (OS-isolated)',
+    'After=network-online.target',
+    'Wants=network-online.target',
+    '',
+    '[Service]',
+    'Type=simple',
+    `User=${user}`,
+    `Group=${group}`,
+    ...(opts.workingDirectory ? [`WorkingDirectory=${opts.workingDirectory}`] : []),
+    `ExecStart=${cmd}`,
+    `Environment="${ENV_DATA_DIR}=${opts.dataDir}"`,
+    `Environment="${ENV_PORT}=${opts.port}"`,
+    ...(opts.modelServerUrl
+      ? [`Environment="OLYMPUS_MODEL_SERVER_URL=${opts.modelServerUrl}"`]
+      : []),
+    'Restart=always',
+    'RestartSec=5',
+    'UMask=0077',
+    'NoNewPrivileges=yes',
+    'PrivateTmp=yes',
+    'ProtectSystem=strict',
+    'ProtectHome=yes',
+    `ReadWritePaths=${opts.dataDir}`,
+    'ProtectKernelTunables=yes',
+    'ProtectKernelModules=yes',
+    'ProtectControlGroups=yes',
+    '',
+    '[Install]',
+    'WantedBy=multi-user.target',
+    '',
+  ].join('\n');
+}
+
+export function renderRelaySystemdSystemUnit(opts: SystemdSystemUnitOptions): string {
+  const user = opts.user ?? 'olympus';
+  const group = opts.group ?? user;
+  const cmd = [opts.execPath, ...(opts.args ?? [])].join(' ');
+  return [
+    '[Unit]',
+    'Description=Olympus Remote MCP Relay Bridge (OS-isolated)',
+    'After=network-online.target olympus-v2.service',
+    'Requires=olympus-v2.service',
+    '',
+    '[Service]',
+    'Type=simple',
+    `User=${user}`,
+    `Group=${group}`,
+    ...(opts.workingDirectory ? [`WorkingDirectory=${opts.workingDirectory}`] : []),
+    `ExecStart=${cmd}`,
+    `Environment="${ENV_DATA_DIR}=${opts.dataDir}"`,
+    `Environment="${ENV_PORT}=${opts.port}"`,
+    ...(opts.relayUrl ? [`Environment="OLYMPUS_RELAY_URL=${opts.relayUrl}"`] : []),
+    ...(opts.consentPort !== undefined
+      ? [`Environment="OLYMPUS_RELAY_CONSENT_PORT=${opts.consentPort}"`]
+      : []),
+    'Restart=always',
+    'RestartSec=5',
+    'UMask=0077',
+    'NoNewPrivileges=yes',
+    'PrivateTmp=yes',
+    'ProtectSystem=strict',
+    'ProtectHome=yes',
+    `ReadWritePaths=${opts.dataDir}`,
+    '',
+    '[Install]',
+    'WantedBy=multi-user.target',
+    '',
+  ].join('\n');
+}
+
 export function renderLaunchdAgentPlist(opts: ServiceFileOptions): string {
   const argsXml = [opts.execPath, ...(opts.args ?? [])]
     .map((a) => `    <string>${escXml(a)}</string>`)
