@@ -381,6 +381,8 @@ export function runAccountSync(
   return admitted ?? Promise.resolve(makeEntry(account, 'skipped', deps.nowMs()));
 }
 
+const LOCAL_ON_ASK_MIN_AGE_MS = 5_000; // number-ok: local spool drain has zero API quota cost
+
 export async function runFreshnessRequest(
   deps: SyncRunnerDeps,
   filter?: ItemFilter,
@@ -393,10 +395,20 @@ export async function runFreshnessRequest(
         : Array.isArray(filter.source)
           ? filter.source
           : [filter.source];
+    let scopedAccountId = filter?.account_id;
+    if (!scopedAccountId && filter?.conversation_id) {
+      const hit = await deps.store.listConversations(deps.elevatedScope, {
+        filter: { conversation_id: filter.conversation_id },
+        limit: 1,
+      });
+      if (hit.conversations[0]?.account_id) {
+        scopedAccountId = hit.conversations[0].account_id;
+      }
+    }
     const targets = (await deps.store.listAccounts())
       .filter(
         (a) =>
-          (!filter?.account_id || a.id === filter.account_id) &&
+          (!scopedAccountId || a.id === scopedAccountId) &&
           (!filterSources || filterSources.includes(a.source)),
       )
       .map((account) => {
@@ -416,10 +428,13 @@ export async function runFreshnessRequest(
           if (signal.aborted) {
             return makeEntry(account, 'skipped', deps.nowMs());
           }
+          const minAgeMs = descriptor?.local
+            ? Math.min(deps.limits.ON_ASK_FRESHNESS_MIN_AGE_MS, LOCAL_ON_ASK_MIN_AGE_MS)
+            : deps.limits.ON_ASK_FRESHNESS_MIN_AGE_MS;
           if (
             !options?.force &&
             account.last_success_at !== null &&
-            now - account.last_success_at < deps.limits.ON_ASK_FRESHNESS_MIN_AGE_MS
+            now - account.last_success_at < minAgeMs
           ) {
             return makeEntry(account, 'fresh', now);
           }

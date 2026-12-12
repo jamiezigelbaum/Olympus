@@ -30,7 +30,7 @@ export const WHATSAPP_DESCRIPTOR: M.SourceDescriptor = {
       partId: 'messages',
       displayName: 'Messages',
       recordKind: 'text',
-      freshness: { mode: 'interval', intervalLimit: 'SYNC_INTERVAL_FREQUENT_MS' },
+      freshness: { mode: 'on_ask', scheduledIntervalLimit: 'SYNC_INTERVAL_FREQUENT_MS' },
       costModel: { kind: 'free' },
     },
   ],

@@ -310,17 +310,18 @@ export async function prepareFilter(
   }
 
   let freshness: FreshnessReport | undefined;
-  if (deps.freshness && !opts.skipFreshness) {
+  const runFreshness = async (targetFilter: ItemFilter | undefined): Promise<void> => {
+    if (!deps.freshness || opts.skipFreshness) return;
     const reg = deps.connectorRegistry;
     const descs = reg
-      ? filter?.source !== undefined
-        ? toList(filter.source)
+      ? targetFilter?.source !== undefined
+        ? toList(targetFilter.source)
             .map((id) => reg.find(id))
             .filter((d) => d !== undefined)
         : reg.descriptors
       : null;
     if (!descs || descs.some((d) => d.parts.some((p) => p.freshness.mode === 'on_ask'))) {
-      const rep = await deps.freshness.requestFreshness(filter, { signal: opts.signal });
+      const rep = await deps.freshness.requestFreshness(targetFilter, { signal: opts.signal });
       if (rep.sources.length > 0) {
         freshness = {
           all_fresh: Boolean(rep.all_fresh),
@@ -328,21 +329,37 @@ export async function prepareFilter(
         };
       }
     }
-  }
+  };
 
+  let freshnessRan = false;
   if (filter?.conversation_query?.trim() && filter.conversation_id === undefined) {
-    const resolved = await resolveSingleName(
+    let resolved = await resolveSingleName(
       scope,
       filter.conversation_query,
       'conversation',
       filter.source,
       deps,
     );
+    if ('unresolved' in resolved && resolved.unresolved.length === 0) {
+      await runFreshness(filter);
+      freshnessRan = true;
+      resolved = await resolveSingleName(
+        scope,
+        filter.conversation_query,
+        'conversation',
+        filter.source,
+        deps,
+      );
+    }
     if ('unresolved' in resolved) {
       return { filter, freshness, unresolved: resolved.unresolved };
     }
     const { conversation_query: _drop, ...rest } = filter;
     filter = { ...rest, conversation_id: resolved.id };
+  }
+
+  if (!freshnessRan) {
+    await runFreshness(filter);
   }
 
   if (filter?.folder?.trim()) {
