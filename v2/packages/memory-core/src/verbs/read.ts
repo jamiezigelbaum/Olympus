@@ -92,12 +92,18 @@ function buildPayload(
   };
 }
 
+// Account for JSON envelope metadata per formatted message so serialized responses
+// stay safely below typical 64 KiB agent tool-output caps instead of truncating mid-JSON.
+const MESSAGE_ENVELOPE_OVERHEAD_CHARS = 520; // number-ok: approximate FormattedMessage JSON wrapper
+const SAFE_WINDOW_RESPONSE_CHARS = 48_000; // number-ok: headroom under 64 KiB tool result cap
+
 /** One page-selection function shared by both `read` and `probe` over message windows. */
 function selectBudgetedRows(
   rows: readonly ScopedItem[],
   maxChars: number,
   page: SelectedPage,
 ): { readonly kept: number; readonly stopped: boolean } {
+  const windowBudget = Math.min(maxChars, SAFE_WINDOW_RESPONSE_CHARS);
   let kept = 0;
   for (const item of rows) {
     const len = item.body_chars;
@@ -106,10 +112,11 @@ function selectBudgetedRows(
       page.firstTruncated = true;
       return { kept: kept + 1, stopped: true };
     }
-    if (len > 0 && page.usedChars + len > maxChars) {
+    const cost = len + MESSAGE_ENVELOPE_OVERHEAD_CHARS;
+    if (page.rows.length > 0 && page.usedChars + cost > windowBudget) {
       return { kept, stopped: true };
     }
-    page.usedChars += len;
+    page.usedChars += cost;
     page.rows.push(item);
     kept += 1;
   }
@@ -294,6 +301,45 @@ export async function executeRead(
         : await prepareFilter(scope, { conversation_id: target.conversation_id }, deps, {
             signal,
           });
+      if (input.order !== undefined || input.cursor !== undefined) {
+        const limitTarget = windowLimit();
+        const sort: ListSort = input.order === 'oldest_first' ? 'oldest_authored' : 'newest_authored';
+        const selected: SelectedPage = { rows: [], usedChars: 0, firstTruncated: false };
+        const convFilter = { conversation_id: target.conversation_id };
+        let cursor = input.cursor;
+        let nextCursor: string | null = null;
+        while (selected.rows.length < limitTarget) {
+          const fetchPage = (limit: number) =>
+            deps.store.listItems(scope, { filter: convFilter, sort, limit, cursor });
+          const page = await fetchPage(
+            Math.min(limitTarget - selected.rows.length, deps.limits.LIST_MAX_LIMIT),
+          );
+          if (page.items.length === 0) {
+            nextCursor = null;
+            break;
+          }
+          const { kept, stopped } = selectBudgetedRows(page.items, maxChars, selected);
+          if (stopped) {
+            if (!probe) {
+              nextCursor =
+                kept === 0
+                  ? (cursor ?? null)
+                  : kept < page.items.length
+                    ? (await fetchPage(kept)).next_cursor
+                    : page.next_cursor;
+            }
+            break;
+          }
+          nextCursor = page.next_cursor;
+          cursor = page.next_cursor ?? undefined;
+          if (!page.next_cursor) break;
+        }
+        if (probe) return buildProbeResult(selected.rows);
+        return attachFreshness(
+          await formatSelectedPage(scope, selected, deps, nextCursor),
+          prep?.freshness,
+        );
+      }
       const rows = await deps.store.getConversationWindow(
         scope,
         target.conversation_id,

@@ -116,9 +116,10 @@ export function summarizeResponseMetrics(spec: HttpResponseSpec): Pick<
 
   let result_count: number | undefined;
   let withheld_count: number | undefined;
-  const listKey = (['hits', 'items', 'rows', 'messages', 'results'] as const).find((k) =>
-    Array.isArray(rec[k]),
-  );
+  const listKeys = ['hits', 'messages', 'items', 'rows', 'results'] as const;
+  const presentLists = listKeys.filter((k) => Array.isArray(rec[k]));
+  const listKey =
+    presentLists.find((k) => (rec[k] as readonly unknown[]).length > 0) ?? presentLists[0];
   if (listKey) {
     const arr = rec[listKey] as readonly unknown[];
     result_count = arr.length;

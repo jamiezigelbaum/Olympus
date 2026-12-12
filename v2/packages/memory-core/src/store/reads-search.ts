@@ -73,12 +73,13 @@ function readCoverageStats(
   itemSel: BuiltFilter,
   accountSel: BuiltFilter | 'selected_items',
 ): StoreCoverageStats {
-  const w = ["i.status = 'live'", 'i.tier != ?', ...itemSel.clauses].join(' AND ');
-  const p: SqlParam[] = [LEVEL_SECRET, ...itemSel.params];
+  const w = ["i.status = 'live'", `i.tier != ${LEVEL_SECRET}`, ...itemSel.clauses].join(' AND ');
+  const p: SqlParam[] = [...itemSel.params];
   const srcStmt = db.prepare(
-    `SELECT DISTINCT i.source FROM items i
-     WHERE ${w} AND (? = 1 OR i.source > ?)
-     ORDER BY i.source ASC LIMIT ?`,
+    `SELECT DISTINCT a.source FROM accounts a
+     WHERE EXISTS (SELECT 1 FROM items i WHERE i.account_id = a.id AND ${w})
+       AND (? = 1 OR a.source > ?)
+     ORDER BY a.source ASC LIMIT ?`,
     'read_cov_src',
   );
   const searchedSources: string[] = [];
@@ -92,16 +93,19 @@ function readCoverageStats(
       for (const r of rows) searchedSources.push(r.source);
     },
   );
-  const cnt = db
-    .prepare(
-      `SELECT SUM(i.extract_status = 'pending') AS pe,
-         SUM(i.extract_status = 'ready' AND i.screened_hash = i.body_hash AND i.tier_source = 'pending') AS pj,
-         SUM(i.extract_status = 'failed') AS un,
-         SUM(i.extract_partial = 1) AS pt
-       FROM items i WHERE ${w}`,
-      'read_cov_cnt',
-    )
-    .get<{ pe: number | null; pj: number | null; un: number | null; pt: number | null }>(...p);
+  const countWhere = (extra: string, tag: string): number =>
+    Number(
+      db
+        .prepare(`SELECT COUNT(*) AS cnt FROM items i WHERE ${w} AND ${extra}`, tag)
+        .get<{ cnt: number }>(...p)?.cnt ?? 0,
+    );
+  const pe = countWhere("i.extract_status = 'pending'", 'read_cov_pe');
+  const pj = countWhere(
+    "i.extract_status = 'ready' AND i.tier_source = 'pending' AND i.screened_hash = i.body_hash",
+    'read_cov_pj',
+  );
+  const un = countWhere("i.extract_status = 'failed'", 'read_cov_un');
+  const pt = countWhere('i.extract_partial = 1', 'read_cov_pt');
   const parked = db
     .prepare(
       `SELECT COUNT(*) AS cnt FROM work_failures wf CROSS JOIN items i ON i.id = wf.item_id WHERE wf.parked = 1 AND ${w}`,
@@ -139,11 +143,11 @@ function readCoverageStats(
   );
   return {
     searched_sources: searchedSources,
-    pending_extract_count: Number(cnt?.pe ?? 0),
-    pending_judge_count: Number(cnt?.pj ?? 0),
+    pending_extract_count: pe,
+    pending_judge_count: pj,
     parked_failure_count: Number(parked?.cnt ?? 0),
-    unreadable_count: Number(cnt?.un ?? 0),
-    partial_extract_count: Number(cnt?.pt ?? 0),
+    unreadable_count: un,
+    partial_extract_count: pt,
     stale_accounts: stale,
   };
 }

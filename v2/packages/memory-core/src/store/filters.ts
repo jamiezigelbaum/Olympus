@@ -109,20 +109,32 @@ function folderSubtreeItemPredicate(folder: string, itemAlias: string): SqlPredi
   };
 }
 
+const MAX_CONV_QUERY_TOKENS = 8; // number-ok: bounded token-match clauses
+
 export function conversationQueryPredicate(rawQuery: string, alias = 'cq'): SqlPredicate | null {
   const q = rawQuery.trim();
   if (!q) return null;
   const like = `%${escapeLike(q.toLowerCase())}%`;
   const tri = buildTrigramQuery(q);
+  const branches: string[] = [`LOWER(${alias}.title) LIKE ? ESCAPE '\\'`];
+  const params: SqlParam[] = [like];
   if (tri) {
-    return {
-      clause: `(LOWER(${alias}.title) LIKE ? ESCAPE '\\' OR ${alias}.id IN (SELECT ne.target_id FROM names_trigram_fts nf JOIN names_fts_entries ne ON ne.rowid = nf.rowid WHERE ne.entity_kind = 'conversation' AND names_trigram_fts MATCH ?))`,
-      params: [like, tri],
-    };
+    branches.push(
+      `${alias}.id IN (SELECT ne.target_id FROM names_trigram_fts nf JOIN names_fts_entries ne ON ne.rowid = nf.rowid WHERE ne.entity_kind = 'conversation' AND names_trigram_fts MATCH ?)`,
+    );
+    params.push(tri);
+  }
+  const tokens = [...new Set((q.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => t.length >= 2))].slice(
+    0,
+    MAX_CONV_QUERY_TOKENS,
+  );
+  if (tokens.length >= 2) {
+    branches.push(`(${tokens.map(() => `LOWER(${alias}.title) LIKE ? ESCAPE '\\'`).join(' AND ')})`);
+    for (const tok of tokens) params.push(`%${escapeLike(tok)}%`);
   }
   return {
-    clause: `LOWER(${alias}.title) LIKE ? ESCAPE '\\'`,
-    params: [like],
+    clause: branches.length === 1 ? branches[0]! : `(${branches.join(' OR ')})`,
+    params,
   };
 }
 

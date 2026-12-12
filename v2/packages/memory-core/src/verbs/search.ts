@@ -172,10 +172,14 @@ export async function executeSearch(
     nextOffset < ordered.length
       ? Buffer.from(JSON.stringify({ o: nextOffset, s: sort }), 'utf8').toString('base64url')
       : undefined;
+  const totalMatching =
+    typeof countRes.total_matching === 'number'
+      ? Math.max(countRes.total_matching, ordered.length)
+      : countRes.total_matching;
   return attachFreshness(
     {
       hits,
-      total_matching: countRes.total_matching,
+      total_matching: totalMatching,
       facets: countRes.facets,
       ...(nextCursor ? { next_cursor: nextCursor } : {}),
       pool_capped,
