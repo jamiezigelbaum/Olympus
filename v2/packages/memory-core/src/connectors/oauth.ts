@@ -80,6 +80,7 @@ async function sendOAuthRequest(
 export interface BeginOAuth2Options {
   readonly redirectUri: string;
   readonly clientId?: string;
+  readonly state?: string;
   readonly registrationUrl?: string;
   readonly limits: Limits;
 }
@@ -106,7 +107,7 @@ export async function beginOAuth2(auth: OAuth2Spec, opts: BeginOAuth2Options) {
     clientSecret = data.client_secret;
   }
 
-  const state = randomBytes(STATE_BYTES).toString('base64url');
+  const state = opts.state ?? randomBytes(STATE_BYTES).toString('base64url');
   const url = new URL(auth.authUrl);
   const qp = url.searchParams;
   qp.set('response_type', 'code');

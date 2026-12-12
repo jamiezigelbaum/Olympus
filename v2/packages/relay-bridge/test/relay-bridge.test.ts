@@ -13,6 +13,7 @@ import {
   decodeBodyFrame,
   encodeBodyFrame,
   loadOrCreateInstallIdentity,
+  startRelayConsentServer,
   verifyInstallMessage,
   verifyRegistrationPow,
   type RelaySocketLike,
@@ -384,6 +385,122 @@ describe('@olympus/relay-bridge (M5)', () => {
       const sample = encodeBodyFrame(9, new Uint8Array([1, 2, 3]));
       expect(decodeBodyFrame(sample)?.id).toBe(9);
       bridge.tunnel.stop();
+    });
+  });
+
+  test('Loopback consent server approves pinned ChatGPT OAuth and completes /connect/token + /mcp', async () => {
+    await withTempDir('olympus-relay-consent-', async (dir) => {
+      const { client } = fakeClient();
+      const bridge = createRelayBridge({
+        dataDir: dir,
+        relayUrl: 'https://mcp.olympusplugin.ai',
+        client,
+        limits: DEFAULT_LIMITS,
+        tools: createToolTable({ limits: DEFAULT_LIMITS }),
+      });
+      const consent = await startRelayConsentServer({
+        oauth: bridge.oauth,
+        relayUrl: 'https://mcp.olympusplugin.ai',
+        tunnel: bridge.tunnel,
+        port: 0,
+      });
+      try {
+        const base = `http://${consent.host}:${consent.port}`;
+        const meta = await fetch(`${base}/.well-known/oauth-authorization-server`);
+        expect(meta.status).toBe(200);
+        const metaJson = (await meta.json()) as { authorization_endpoint: string };
+        expect(metaJson.authorization_endpoint).toBe('https://mcp.olympusplugin.ai/connect/authorize');
+
+        const verifier = 'consent-pkce-verifier-0123456789abcdefghijk';
+        const challenge = createHash('sha256').update(verifier).digest('base64url');
+        const clientId = 'https://chatgpt.com/oauth/client.json';
+        const redirectUri = 'https://chatgpt.com/connector_platform_oauth_redirect';
+
+        // Unknown client rejected with 400
+        const bad = await fetch(
+          `${base}/connect/authorize?${new URLSearchParams({
+            response_type: 'code',
+            client_id: 'https://evil.example/client.json',
+            redirect_uri: 'https://evil.example/cb',
+            code_challenge: challenge,
+            code_challenge_method: 'S256',
+          })}`,
+        );
+        expect(bad.status).toBe(400);
+
+        // Pinned ChatGPT client renders consent form with CSRF token
+        const page = await fetch(
+          `${base}/connect/authorize?${new URLSearchParams({
+            response_type: 'code',
+            client_id: clientId,
+            redirect_uri: redirectUri,
+            code_challenge: challenge,
+            code_challenge_method: 'S256',
+            state: 'st-123',
+          })}`,
+        );
+        expect(page.status).toBe(200);
+        const html = await page.text();
+        expect(html).toContain('Connect ChatGPT to Olympus?');
+        const csrfMatch = /name="csrf" value="([^"]+)"/.exec(html);
+        expect(csrfMatch).not.toBeNull();
+
+        // Approve mints oly2c code and redirects to ChatGPT
+        const approved = await fetch(`${base}/connect/authorize`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ csrf: csrfMatch![1]!, decision: 'approve' }),
+          redirect: 'manual',
+        });
+        expect(approved.status).toBe(302);
+        const loc = new URL(approved.headers.get('location')!);
+        expect(`${loc.origin}${loc.pathname}`).toBe(redirectUri);
+        expect(loc.searchParams.get('state')).toBe('st-123');
+        const code = loc.searchParams.get('code')!;
+        expect(code.startsWith(`oly2c.${bridge.identity.installId}.`)).toBe(true);
+
+        // Exchange code via /connect/token and call MCP ping + resources/list + DELETE
+        const tokResp = await bridge.handleRequest({
+          method: 'POST',
+          path: '/connect/token',
+          headers: [['content-type', 'application/x-www-form-urlencoded']],
+          body: Buffer.from(
+            new URLSearchParams({
+              grant_type: 'authorization_code',
+              code,
+              client_id: clientId,
+              redirect_uri: redirectUri,
+              code_verifier: verifier,
+            }).toString(),
+          ),
+        });
+        expect(tokResp.status).toBe(200);
+        const tok = JSON.parse(Buffer.from(tokResp.body).toString('utf8')) as {
+          access_token: string;
+        };
+
+        const pingResp = await bridge.handleRequest({
+          method: 'POST',
+          path: '/mcp',
+          headers: [
+            ['content-type', 'application/json'],
+            ['authorization', `Bearer ${tok.access_token}`],
+          ],
+          body: Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 42, method: 'ping' })),
+        });
+        expect(pingResp.status).toBe(200);
+        expect(JSON.parse(Buffer.from(pingResp.body).toString('utf8')).result).toEqual({});
+
+        const delResp = await bridge.handleRequest({
+          method: 'DELETE',
+          path: '/mcp',
+          headers: [['authorization', `Bearer ${tok.access_token}`]],
+          body: new Uint8Array(0),
+        });
+        expect(delResp.status).toBe(204);
+      } finally {
+        await consent.close();
+      }
     });
   });
 });

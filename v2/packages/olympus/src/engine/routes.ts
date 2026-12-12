@@ -138,7 +138,17 @@ type AuthGateResult =
   | { readonly ok: true; readonly kind: 'empty' };
 
 const SIGN_IN_OPEN_KEYS = new Set(['token']);
-const SIGN_IN_CALLBACK_KEYS = new Set(['state', 'code', 'error']);
+const SIGN_IN_CALLBACK_KEYS = new Set([
+  'state',
+  'code',
+  'error',
+  'error_description',
+  'scope',
+  'authuser',
+  'prompt',
+  'hd',
+  'iss',
+]);
 const SIGN_IN_PAGE_HEADERS: Readonly<Record<string, string>> = {
   'Cache-Control': 'no-store',
   'Referrer-Policy': 'no-referrer',
@@ -525,6 +535,23 @@ function buildRouteTable(
     ),
     signInCallback: get(
       ENGINE_V1_ROUTES.signInCallback,
+      'sign_in',
+      async ({ rt, query, signInCookie }) => {
+        const parsed = parseStrictQuery(query, SIGN_IN_CALLBACK_KEYS);
+        if (!parsed?.state?.trim() || !signInCookie) return SIGN_IN_REFUSED_RESPONSE;
+        const input: SignInCallbackInput = {
+          state: parsed.state,
+          cookie: signInCookie,
+          ...(parsed.code !== undefined ? { code: parsed.code } : {}),
+          ...(parsed.error !== undefined ? { error: parsed.error } : {}),
+        };
+        const outcome = await rt.signInDoor.completeCallback(input);
+        return outcome === 'done' ? SIGN_IN_DONE_RESPONSE : SIGN_IN_REFUSED_RESPONSE;
+      },
+      { errorPolicy: 'sign_in_page' },
+    ),
+    signInCallbackRelay: get(
+      ENGINE_V1_ROUTES.signInCallbackRelay,
       'sign_in',
       async ({ rt, query, signInCookie }) => {
         const parsed = parseStrictQuery(query, SIGN_IN_CALLBACK_KEYS);

@@ -194,6 +194,8 @@ describe('Dropbox live connector', () => {
       revocationUrl: 'https://api.dropboxapi.com/2/auth/token/revoke',
       scopes: ['files.metadata.read', 'files.content.read', 'sharing.read', 'account_info.read'],
       extraAuthParams: { token_access_type: 'offline' },
+      defaultClientId: '1y1l05nqd24xaaw',
+      callbackRelayUrl: 'https://auth.olympusplugin.ai/oauth/callback/',
     });
     expect(DROPBOX_SOURCE_DESCRIPTOR.http).toEqual({
       signed: ['https://api.dropboxapi.com', 'https://content.dropboxapi.com'],

@@ -28,6 +28,8 @@ export const DROPBOX_SOURCE_DESCRIPTOR: Core.SourceDescriptor =
       revocationUrl: 'https://api.dropboxapi.com/2/auth/token/revoke',
       scopes: ['files.metadata.read', 'files.content.read', 'sharing.read', 'account_info.read'],
       extraAuthParams: { token_access_type: 'offline' },
+      defaultClientId: '1y1l05nqd24xaaw',
+      callbackRelayUrl: 'https://auth.olympusplugin.ai/oauth/callback/',
     },
     http: { signed: ['https://api.dropboxapi.com', 'https://content.dropboxapi.com'] },
     capabilities: {

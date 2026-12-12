@@ -67,6 +67,7 @@ export const ENGINE_V1_ROUTES = {
   unlockRevoke: '/v1/unlock/revoke',
   signInOpen: '/v1/sign-in/open',
   signInCallback: '/v1/sign-in/callback',
+  signInCallbackRelay: '/oauth/callback/:source',
   signInSecret: '/v1/sign-in/secret',
 } as const;
 

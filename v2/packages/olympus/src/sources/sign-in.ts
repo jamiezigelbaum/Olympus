@@ -23,6 +23,7 @@ export type SignInPayload =
       readonly codeVerifier?: string;
       readonly clientId: string;
       readonly clientSecret?: string;
+      readonly provenance: 'publisher' | 'byo';
       cookieValue: string | null;
     }
   | {

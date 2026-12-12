@@ -159,8 +159,8 @@ export function createRemoteMcpHandler(options: RemoteMcpHandlerOptions) {
     if (urlPath !== '/mcp') {
       return jsonResp(404, { error: 'not_found' });
     }
-    if (req.method !== 'POST') {
-      return { status: 405, headers: [['allow', 'POST']], body: new Uint8Array(0) };
+    if (req.method !== 'POST' && req.method !== 'DELETE') {
+      return { status: 405, headers: [['allow', 'POST, DELETE']], body: new Uint8Array(0) };
     }
 
     const authHeader = headerOf(req.headers, 'authorization') ?? '';
@@ -175,6 +175,9 @@ export function createRemoteMcpHandler(options: RemoteMcpHandlerOptions) {
       [AUTHENTICATED_RESPONSE_HEADER, '1'],
       [SURFACE_RESPONSE_HEADER, verified.surface],
     ];
+    if (req.method === 'DELETE') {
+      return { status: 204, headers: authHeaders, body: new Uint8Array(0) };
+    }
 
     let msg: { id?: string | number; method?: string; params?: Record<string, unknown> };
     try {
@@ -213,6 +216,22 @@ export function createRemoteMcpHandler(options: RemoteMcpHandlerOptions) {
             },
           },
         },
+        authHeaders,
+      );
+    }
+
+    if (msg.method === 'ping') {
+      return jsonResp(200, { jsonrpc: '2.0', id: msg.id, result: {} }, authHeaders);
+    }
+
+    if (msg.method === 'resources/list') {
+      return jsonResp(200, { jsonrpc: '2.0', id: msg.id, result: { resources: [] } }, authHeaders);
+    }
+
+    if (msg.method === 'resources/templates/list') {
+      return jsonResp(
+        200,
+        { jsonrpc: '2.0', id: msg.id, result: { resourceTemplates: [] } },
         authHeaders,
       );
     }

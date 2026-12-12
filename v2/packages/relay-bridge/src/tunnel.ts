@@ -38,6 +38,8 @@ export interface RelayTunnelOptions {
     signal: AbortSignal,
   ) => Promise<RelayHttpResponse>;
   readonly createSocket?: (url: string) => RelaySocketLike;
+  readonly pingIntervalMs?: number;
+  readonly onStateChange?: (state: RelayBridgeState, detail?: string | null) => void;
 }
 
 export interface RelayTunnelClient {
@@ -63,21 +65,46 @@ interface InboundStream {
   readonly controller: AbortController;
 }
 
+const DEFAULT_PING_INTERVAL_MS = 30_000; // number-ok: keepalive well under connect-relay's 120s idleTimeout
+
 export function createRelayTunnelClient(options: RelayTunnelOptions): RelayTunnelClient {
   const parsed = new URL(options.relayUrl);
   const relayHost = parsed.host.toLowerCase();
   const wsProto = parsed.protocol === 'http:' || parsed.protocol === 'ws:' ? 'ws:' : 'wss:';
   const connectUrl = `${wsProto}//${parsed.host}${CONNECT_PATH}`;
+  const pingIntervalMs = options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS;
 
   let state: RelayBridgeState = 'stopped';
   let socket: RelaySocketLike | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let pingTimer: ReturnType<typeof setInterval> | null = null;
   let retryAttempt = 0;
   let lastError: string | null = null;
   let supportsSurfaces = false;
   let needsRegister = false;
   let useLegacyAuth = false;
   const streams = new Map<number, InboundStream>();
+
+  const setState = (next: RelayBridgeState, detail?: string | null): void => {
+    if (state === next && detail === undefined) return;
+    state = next;
+    options.onStateChange?.(next, detail);
+  };
+
+  const stopPing = (): void => {
+    if (pingTimer) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
+  };
+
+  const startPing = (ws: RelaySocketLike): void => {
+    stopPing();
+    if (pingIntervalMs <= 0) return;
+    pingTimer = setInterval(() => {
+      if (ws.readyState === 1) sendJson(ws, { type: 'ping' });
+    }, pingIntervalMs);
+  };
 
   const sendJson = (ws: RelaySocketLike, payload: Record<string, unknown>): void => {
     if (ws.readyState === 1) ws.send(JSON.stringify(payload));
@@ -95,7 +122,7 @@ export function createRelayTunnelClient(options: RelayTunnelOptions): RelayTunne
 
   const scheduleReconnect = (): void => {
     if (state === 'stopped') return;
-    state = 'reconnecting';
+    setState('reconnecting', lastError);
     const delay = Math.min(
       options.limits.WORK_RETRY_MAX_MS,
       options.limits.WORK_RETRY_BASE_MS * 2 ** Math.min(retryAttempt, 6), // number-ok: cap backoff exponent at 2^6
@@ -138,7 +165,7 @@ export function createRelayTunnelClient(options: RelayTunnelOptions): RelayTunne
   }
 
   function connectOnce(): void {
-    state = 'connecting';
+    setState('connecting');
     supportsSurfaces = false;
     const ws = options.createSocket
       ? options.createSocket(connectUrl)
@@ -212,13 +239,14 @@ export function createRelayTunnelClient(options: RelayTunnelOptions): RelayTunne
           return;
         }
         if (type === 'ready') {
-          state = 'ready';
           retryAttempt = 0;
           lastError = null;
           needsRegister = false;
           const features = Array.isArray(msg.features) ? msg.features : [];
           supportsSurfaces = features.includes(RELAY_FEATURE_SURFACES);
+          setState('ready');
           sendSurfacesOn(ws);
+          startPing(ws);
           return;
         }
         if (type === 'error') {
@@ -291,6 +319,7 @@ export function createRelayTunnelClient(options: RelayTunnelOptions): RelayTunne
     });
 
     ws.addEventListener('close', () => {
+      stopPing();
       handshakeAbort.abort();
       abortAllStreams();
       if (socket === ws) socket = null;
@@ -308,7 +337,8 @@ export function createRelayTunnelClient(options: RelayTunnelOptions): RelayTunne
       connectOnce();
     },
     stop() {
-      state = 'stopped';
+      setState('stopped');
+      stopPing();
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;

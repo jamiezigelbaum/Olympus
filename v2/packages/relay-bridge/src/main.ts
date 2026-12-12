@@ -10,7 +10,20 @@ import {
   readInstallFacts,
   resolveSurfaceInstall,
 } from '@olympus/olympus/mcp-client';
-import { createRelayBridge } from './index.ts';
+import {
+  DEFAULT_CONSENT_PORT,
+  createRelayBridge,
+  startRelayConsentServer,
+  type RelayConsentServer,
+} from './index.ts';
+
+function parseConsentPort(raw: string | undefined): number | null {
+  if (raw === undefined || raw.trim() === '') return DEFAULT_CONSENT_PORT;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === 'off' || trimmed === '0' || trimmed === 'false') return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isFinite(parsed) && parsed > 0 && parsed <= 65_535 ? parsed : DEFAULT_CONSENT_PORT; // number-ok: TCP port range
+}
 
 export async function startRelayBridgeFromEnv(): Promise<void> {
   const facts = readInstallFacts(process.platform, homedir(), process.env);
@@ -28,14 +41,33 @@ export async function startRelayBridgeFromEnv(): Promise<void> {
     relayUrl,
     client,
     limits: limitsRes.values,
+    onStateChange: (next, detail) => {
+      console.log(
+        `[olympus-relay-bridge] state=${next}${detail ? ` detail=${detail}` : ''} install=${bridge.identity.installId}`,
+      );
+    },
   });
+  const consentPort = parseConsentPort(process.env.OLYMPUS_RELAY_CONSENT_PORT);
+  let consentServer: RelayConsentServer | null = null;
+  if (consentPort !== null) {
+    consentServer = await startRelayConsentServer({
+      oauth: bridge.oauth,
+      relayUrl,
+      tunnel: bridge.tunnel,
+      port: consentPort,
+    });
+  }
   bridge.tunnel.start();
   console.log(
-    `[olympus-relay-bridge] install=${bridge.identity.installId} relay=${relayUrl} engine=${baseUrl}`,
+    `[olympus-relay-bridge] install=${bridge.identity.installId} relay=${relayUrl} engine=${baseUrl}${
+      consentServer ? ` consent=http://${consentServer.host}:${consentServer.port}` : ''
+    }`,
   );
   const stop = () => {
     bridge.tunnel.stop();
-    process.exit(0);
+    void (consentServer ? consentServer.close() : Promise.resolve()).finally(() => {
+      process.exit(0);
+    });
   };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);

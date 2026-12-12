@@ -193,8 +193,13 @@ describe('Google Drive connector', () => {
       revocationUrl: 'https://oauth2.googleapis.com/revoke',
       scopes: ['https://www.googleapis.com/auth/drive.readonly', 'openid'],
       extraAuthParams: { access_type: 'offline', prompt: 'consent' },
+      defaultClientId: '1027907846009-bsl76vuivvlt8hk4d073emj825tei5kd.apps.googleusercontent.com',
+      defaultClientSecret: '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',
     });
-    expect(GDRIVE_SOURCE_DESCRIPTOR.http).toEqual({ signed: ['https://www.googleapis.com'] });
+    expect(GDRIVE_SOURCE_DESCRIPTOR.http).toEqual({
+      signed: ['https://www.googleapis.com'],
+      open: ['https://oauth2.googleapis.com'],
+    });
     expect(GDRIVE_SOURCE_DESCRIPTOR.capabilities).toEqual({
       folders: true,
       conversations: false,

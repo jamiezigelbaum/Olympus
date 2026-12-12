@@ -16,6 +16,7 @@ export * from './protocol.ts';
 export * from './oauth.ts';
 export * from './mcp-handler.ts';
 export * from './tunnel.ts';
+export * from './consent-server.ts';
 
 export interface CreateRelayBridgeOptions {
   readonly dataDir: string;
@@ -25,6 +26,8 @@ export interface CreateRelayBridgeOptions {
   readonly tools?: readonly OlympusToolDefinition[];
   readonly serverVersion?: string;
   readonly createSocket?: (url: string) => RelaySocketLike;
+  readonly pingIntervalMs?: number;
+  readonly onStateChange?: (state: import('./tunnel.ts').RelayBridgeState, detail?: string | null) => void;
   readonly nowMs?: () => number;
 }
 
@@ -57,6 +60,8 @@ export function createRelayBridge(options: CreateRelayBridgeOptions): RelayBridg
     limits: options.limits,
     handleRequest: (req) => handleRequest(req),
     createSocket: options.createSocket,
+    pingIntervalMs: options.pingIntervalMs,
+    onStateChange: options.onStateChange,
   });
   return { identity, oauth, tunnel, handleRequest };
 }

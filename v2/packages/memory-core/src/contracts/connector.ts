@@ -38,6 +38,8 @@ export type SourceAuthSpec =
       readonly dcr?: boolean;
       /** Optional publisher public OAuth client ID (PKCE / Desktop app); overridden by BYO credentials. */
       readonly defaultClientId?: string;
+      /** Optional publisher installed-app non-confidential client secret (e.g. Google Desktop); overridden by BYO. */
+      readonly defaultClientSecret?: string;
       /** Optional HTTPS callback relay URL for providers that forbid loopback HTTP callbacks. */
       readonly callbackRelayUrl?: string;
     }

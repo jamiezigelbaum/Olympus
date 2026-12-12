@@ -1,7 +1,7 @@
 // OAuth2 sign-in protocol adapter, app registration storage, open/callback doors, and revocation
 // (Lane L16, Amendments 21, 44, 46, 51, 57). Delegates lifecycle state, end, and commit to SignInLifecycle.
 
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   checkConnectorUrl,
   type CredentialStore,
@@ -103,7 +103,9 @@ export function createOAuthCoordinator(
       const publisherClientId = auth.defaultClientId?.trim() ?? '';
       const usingPublisher = !byoClientId && publisherClientId.length > 0;
       const clientId = byoClientId || publisherClientId;
-      const clientSecret = usingPublisher ? undefined : secretRec?.secret;
+      const clientSecret = usingPublisher
+        ? auth.defaultClientSecret?.trim() || undefined
+        : secretRec?.secret;
       if (!clientId || (!usingPublisher && auth.clientAuth !== 'none' && !clientSecret)) {
         await lifecycle.end(record);
         return { kind: 'owner_step', step: 'app_registration_at_terminal' };
@@ -123,11 +125,30 @@ export function createOAuthCoordinator(
         throw new EngineApiError('bad_request', 'Source sign-in host is not declared.');
       }
 
-      const redirectUri =
-        usingPublisher && auth.callbackRelayUrl?.trim()
-          ? auth.callbackRelayUrl.trim()
-          : engineUrl(deps.signInCallbackPath).toString();
-      const begun = await beginOAuth2(auth, { redirectUri, clientId, limits: deps.limits });
+      const relayUrl = usingPublisher ? (auth.callbackRelayUrl?.trim() ?? '') : '';
+      const redirectUri = relayUrl || engineUrl(deps.signInCallbackPath).toString();
+      let relayState: string | undefined;
+      if (relayUrl) {
+        const nonce = randomBytes(TOKEN_BYTES).toString('base64url');
+        const payloadJson = JSON.stringify({
+          v: 1,
+          origin: engineUrl('/').origin,
+          source: descriptor.sourceId,
+          nonce,
+          iat: Math.floor((deps.nowMs ?? Date.now)() / 1_000), // number-ok: unix seconds for OAuth relay iat
+        });
+        const seg = Buffer.from(payloadJson, 'utf8').toString('base64url');
+        const sig = createHmac('sha256', randomBytes(TOKEN_BYTES))
+          .update(seg, 'ascii')
+          .digest('base64url');
+        relayState = `${seg}.${sig}`;
+      }
+      const begun = await beginOAuth2(auth, {
+        redirectUri,
+        clientId,
+        ...(relayState ? { state: relayState } : {}),
+        limits: deps.limits,
+      });
       if (!(await lifecycle.ensureLive(record))) return null;
 
       const openToken = randomBytes(TOKEN_BYTES).toString('base64url');
@@ -140,6 +161,7 @@ export function createOAuthCoordinator(
         codeVerifier: begun.codeVerifier,
         clientId: begun.clientId || clientId,
         clientSecret: begun.clientSecret ?? clientSecret,
+        provenance: usingPublisher ? 'publisher' : 'byo',
         cookieValue: null,
       };
       const openUrl = engineUrl(deps.signInOpenPath);
@@ -203,7 +225,7 @@ export function createOAuthCoordinator(
           codeVerifier: payload.codeVerifier,
           clientId: payload.clientId,
           clientSecret: payload.clientSecret,
-          provenance: 'byo',
+          provenance: payload.provenance,
           limits: deps.limits,
           nowMs: deps.nowMs,
         });

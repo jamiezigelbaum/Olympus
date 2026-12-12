@@ -80,7 +80,7 @@ export function formatSignInCookie(value: string, expiresAtMs: number, secure = 
     `${SIGN_IN_COOKIE_NAME}=${encodeURIComponent(value)}`,
     'HttpOnly',
     'SameSite=Lax',
-    'Path=/v1/sign-in/',
+    'Path=/',
     `Expires=${new Date(expiresAtMs).toUTCString()}`,
     ...(secure ? ['Secure'] : []),
   ].join('; ');
