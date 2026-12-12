@@ -286,13 +286,17 @@ export function createGmailConnector(options: GmailConnectorOptions = {}): Core.
       attMarker > 0 || colonIdx > 0 || target.parent_external_id !== null || target.media_kind !== 'email';
 
     if (isAttachment) {
-      const msgId =
+      const rawMsgId =
         target.parent_external_id ??
         (attMarker > 0
           ? target.external_id.slice(0, attMarker)
           : colonIdx > 0
             ? target.external_id.slice(0, colonIdx)
             : target.external_id);
+      const urlMsgMatch = target.canonical_url?.match(/#(?:[^/]+)\/([0-9a-fA-F]{12,})\b/);
+      const msgId =
+        target.parent_external_id ??
+        (/^[0-9a-fA-F]{12,}$/.test(rawMsgId) ? rawMsgId : (urlMsgMatch?.[1] ?? rawMsgId));
       const partKey =
         attMarker > 0
           ? target.external_id.slice(attMarker + 5)
@@ -336,6 +340,12 @@ export function createGmailConnector(options: GmailConnectorOptions = {}): Core.
         const match =
           found.find((a) => partKey && a.partId === partKey) ??
           found.find((a) => titleLower && a.filename.trim().toLowerCase() === titleLower) ??
+          found.find(
+            (a) =>
+              titleLower &&
+              a.filename.trim().length > 0 &&
+              titleLower.includes(a.filename.trim().toLowerCase()),
+          ) ??
           (partKey && /^\d+$/.test(partKey) ? found[Number(partKey)] : undefined) ??
           (found.length === 1 ? found[0] : undefined);
         if (!match) return null;

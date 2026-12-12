@@ -111,6 +111,13 @@ const VERB_HELP: Readonly<
     ' <question>',
     [['--item-id <id>', 'Item IDs to answer from', undefined, 'READ_MAX_ITEMS']],
   ],
+  export: [
+    ' <item_id>',
+    [
+      ['--item-id <id>', 'Item ID to export'],
+      ['--out <path>', 'Output file path or directory (defaults to current directory)'],
+    ],
+  ],
 };
 
 async function formatCommandHelp(

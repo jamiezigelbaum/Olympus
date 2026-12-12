@@ -346,6 +346,7 @@ export interface ConnectorOriginalTarget {
   readonly media_kind: MediaKind;
   readonly title: string | null;
   readonly metadata_json: string | null;
+  readonly canonical_url?: string | null;
 }
 
 export interface ConnectorFetchedOriginal {

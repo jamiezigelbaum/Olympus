@@ -902,4 +902,59 @@ describe('Gmail live connector', () => {
     expect(res3.items_emitted).toBe(0);
     expect(await run3.ctx.getCursor()).toEqual({ historyId: '7777' });
   });
+
+  test('fetchOriginal resolves orphaned migrated attachment via canonical_url message id', async () => {
+    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]);
+    const b64 = Buffer.from(pdfBytes).toString('base64url');
+    const handle = createScriptedConnectorContext('gmail', {
+      partId: 'email',
+      auth: GMAIL_SOURCE_DESCRIPTOR.auth,
+      http: GMAIL_SOURCE_DESCRIPTOR.http,
+      httpHandler: (req) => {
+        const u = new URL(req.url);
+        if (u.pathname === '/gmail/v1/users/me/messages/1907a1b2c3d4e5f6' && u.searchParams.get('format') === 'full') {
+          return {
+            outcome: 'ok',
+            status: 200,
+            headers: {},
+            bodyText: JSON.stringify({
+              id: '1907a1b2c3d4e5f6',
+              payload: {
+                parts: [
+                  {
+                    partId: '1',
+                    filename: 'invoice.pdf',
+                    mimeType: 'application/pdf',
+                    body: { attachmentId: 'ATT_123' },
+                  },
+                ],
+              },
+            }),
+          };
+        }
+        if (u.pathname === '/gmail/v1/users/me/messages/1907a1b2c3d4e5f6/attachments/ATT_123') {
+          return {
+            outcome: 'ok',
+            status: 200,
+            headers: {},
+            bodyText: JSON.stringify({ data: b64 }),
+          };
+        }
+        return { outcome: 'item_bad', status: 404, message: 'not found' };
+      },
+    });
+    const res = await gmailConnector.fetchOriginal!(handle.ctx, {
+      external_id: 'v1NonHexParentId22Char:1',
+      parent_external_id: null,
+      part: 'email',
+      media_kind: 'document',
+      title: 'invoice.pdf',
+      metadata_json: null,
+      canonical_url: 'https://mail.google.com/mail/u/0/#all/1907a1b2c3d4e5f6',
+    });
+    expect(res).not.toBeNull();
+    expect(res!.mime_type).toBe('application/pdf');
+    expect(res!.filename).toBe('invoice.pdf');
+    expect(Array.from(res!.bytes)).toEqual(Array.from(pdfBytes));
+  });
 });

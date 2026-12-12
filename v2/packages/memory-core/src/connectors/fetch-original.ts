@@ -93,6 +93,7 @@ export async function fetchOriginalForItem(
       media_kind: item.media_kind,
       title: item.title,
       metadata_json: item.metadata_json,
+      canonical_url: item.canonical_url,
     };
     const fetched = await connector.fetchOriginal(ctx, target);
     if (fetched && fetched.bytes.byteLength <= maxBytes) {
