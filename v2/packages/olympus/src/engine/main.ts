@@ -17,7 +17,16 @@ import {
   createExtractRunner,
   createPdfExtractor,
 } from '@olympus/extract';
-import { createCredentialStore, holdDataFolder } from '@olympus/lifecycle';
+import {
+  buildServerTunnelPlan,
+  checkForUpdate,
+  createCredentialStore,
+  createEncryptedBackup,
+  deleteSourceData,
+  exportAllData,
+  holdDataFolder,
+  runUpdateNow,
+} from '@olympus/lifecycle';
 import {
   createConnectorRegistry,
   makeIndexVersion,
@@ -93,6 +102,9 @@ export interface ComposeEngineOptions {
   readonly installSignalHandlers?: boolean;
   readonly onSignalStop?: () => void;
   readonly diagnosticLog?: boolean;
+  readonly engineVersion?: string;
+  readonly updateReleaseUrl?: string;
+  readonly updateCommand?: readonly [string, ...string[]];
   readonly nowMs?: () => number;
 }
 
@@ -148,6 +160,154 @@ function createInspectItemExecutor(store: Store, scope: ReadScope): ManageExecut
           action: 'privacy',
           summary: res.summary,
           detail: res.detail as unknown as Readonly<Record<string, unknown>>,
+        },
+      };
+    },
+  };
+}
+
+const LIFECYCLE_OPS = new Set([
+  'delete_source',
+  'check_update',
+  'update_now',
+  'backup',
+  'export_all',
+  'tunnel_info',
+]);
+
+function createLifecycleExecutor(
+  execDeps: {
+    readonly dataDir: string;
+    readonly port: number;
+    readonly limits: Limits;
+    readonly store: Store;
+    readonly credentials: CredentialStore;
+    readonly nowMs: () => number;
+  },
+  engineVersion: string,
+  updateReleaseUrl?: string,
+  updateCommand?: readonly [string, ...string[]],
+): ManageExecutor {
+  return {
+    handles(op: ManageOperation): boolean {
+      return op.action === 'setup' && LIFECYCLE_OPS.has(op.op);
+    },
+    async execute(op, _caller, tap) {
+      if (op.action !== 'setup' || !LIFECYCLE_OPS.has(op.op)) {
+        throw new EngineApiError('bad_request', 'Unsupported lifecycle operation.');
+      }
+      if (op.op === 'check_update') {
+        if (tap === 'check') return { status: 'no_tap_needed' };
+        const res = await checkForUpdate({
+          currentVersion: engineVersion,
+          releaseUrl: updateReleaseUrl,
+          limits: execDeps.limits,
+        });
+        return {
+          status: 'settled',
+          outcome: {
+            status: 'done',
+            action: 'setup',
+            summary: res.message,
+            detail: res as unknown as Readonly<Record<string, unknown>>,
+          },
+        };
+      }
+      if (op.op === 'tunnel_info') {
+        if (tap === 'check') return { status: 'no_tap_needed' };
+        const plan = buildServerTunnelPlan({
+          sshHost: op.ssh_host ?? '',
+          remotePort: execDeps.port,
+          localPort: op.local_port,
+        });
+        return {
+          status: 'settled',
+          outcome: {
+            status: 'done',
+            action: 'setup',
+            summary: `Run on your laptop: ${plan.command} (then open ${plan.dashboard_url})`,
+            detail: plan as unknown as Readonly<Record<string, unknown>>,
+          },
+        };
+      }
+      if (tap === 'check') return { status: 'no_tap_needed' };
+      if (op.op === 'update_now') {
+        const res = await runUpdateNow({
+          currentVersion: engineVersion,
+          releaseUrl: updateReleaseUrl,
+          updateCommand,
+          limits: execDeps.limits,
+        });
+        return {
+          status: 'settled',
+          outcome: {
+            status: 'done',
+            action: 'setup',
+            summary: res.message,
+            detail: res as unknown as Readonly<Record<string, unknown>>,
+          },
+        };
+      }
+      if (op.op === 'delete_source') {
+        let source = op.source?.trim() ?? '';
+        const accountId = op.account_id?.trim() || undefined;
+        if (!source && accountId) {
+          source = (await execDeps.store.getAccount(accountId))?.source ?? '';
+        }
+        if (!source) {
+          throw new EngineApiError('bad_request', 'delete_source requires source or valid account_id.');
+        }
+        const res = await deleteSourceData({
+          store: execDeps.store,
+          source,
+          accountId,
+          removeAccounts: op.remove_accounts,
+          credentialStore: execDeps.credentials,
+        });
+        return {
+          status: 'settled',
+          outcome: {
+            status: 'done',
+            action: 'setup',
+            summary: `Deleted ${res.deleted_items} indexed item(s) for ${res.source}.`,
+            detail: res as unknown as Readonly<Record<string, unknown>>,
+          },
+        };
+      }
+      if (op.op === 'backup') {
+        const res = await createEncryptedBackup({
+          dataDir: execDeps.dataDir,
+          outputPath: op.output_path ?? '',
+          passphrase: op.passphrase ?? '',
+          snapshotDb: execDeps.store.snapshotTo
+            ? (destPath) => execDeps.store.snapshotTo!(destPath)
+            : undefined,
+          includeCredentials: op.include_credentials,
+          includeMedia: op.include_media,
+          nowMs: execDeps.nowMs,
+        });
+        return {
+          status: 'settled',
+          outcome: {
+            status: 'done',
+            action: 'setup',
+            summary: `Encrypted backup written to ${res.output_path} (${res.bytes} bytes). ${res.secret_purge_notice}`,
+            detail: res as unknown as Readonly<Record<string, unknown>>,
+          },
+        };
+      }
+      const res = await exportAllData({
+        store: execDeps.store,
+        outDir: op.out_dir ?? '',
+        nowMs: execDeps.nowMs,
+      });
+      return {
+        status: 'settled',
+        outcome: {
+          status: 'done',
+          action: 'setup',
+          summary: `Exported ${res.items} non-Secret item(s) to ${res.out_dir}.`,
+          detail: res as unknown as Readonly<Record<string, unknown>>,
         },
       };
     },
@@ -301,10 +461,17 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
         nowMs: execDeps.nowMs,
         connectors,
       });
+      const releaseUrl = options.updateReleaseUrl ?? process.env.OLYMPUS_UPDATE_RELEASE_URL?.trim();
       return {
         executors: [
           sourceOps.executor,
           createInspectItemExecutor(execDeps.store, execDeps.elevatedScope),
+          createLifecycleExecutor(
+            execDeps,
+            options.engineVersion ?? '2.0.0-alpha.0',
+            releaseUrl,
+            options.updateCommand,
+          ),
         ],
         signInDoor: sourceOps.signInDoor,
       };

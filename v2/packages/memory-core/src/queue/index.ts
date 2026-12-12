@@ -30,6 +30,14 @@ import {
   runWithPendingConnector,
   type SyncRunnerDeps,
 } from './freshness.ts';
+import { createPacingController } from './pacing.ts';
+export {
+  createPacingController,
+  isOvernightHour,
+  probeHostPacing,
+  resolveIndexingPacing,
+  type PacingDecision,
+} from './pacing.ts';
 import { runPrepareStage, sweepExtractWorkDir } from './prepare.ts';
 import { createWorkerSupervisor } from './spawn.ts';
 import { runEmbedStage, runJudgeStage, runScreenStage, type StageContext } from './stages.ts';
@@ -90,6 +98,12 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     limits,
   });
   const spendGuard = createSpendGuard();
+  const pacing = createPacingController({
+    limits,
+    nowMs,
+    probe: deps.probeHostPacing,
+  });
+  let currentBatchLimit = Math.max(1, limits.JUDGE_BATCH_SIZE);
 
   let state: QueueState = 'idle';
   let accepting = true;
@@ -282,15 +296,31 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       onPreempted: () => {
         preemptedCount += 1;
       },
+      batchLimit: () => currentBatchLimit,
     };
     while (!signal.aborted && state === 'running') {
       wakeupQueued = false;
+      const pace = await pacing.current();
+      currentBatchLimit = pace.batchLimit;
       let worked = false;
       for (const stageFn of runStageList) {
         if (signal.aborted || state !== 'running') break;
         if (await stageFn(ctx)) worked = true;
       }
       if (signal.aborted || state !== 'running') break;
+      if (worked && pace.pauseMs > 0 && !wakeupQueued) {
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, pace.pauseMs);
+          signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(t);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+      }
       if (worked || wakeupQueued) continue;
 
       const busy = inFlight.size > 1 || STAGES.some((s) => stageInFlight[s] > 0);
@@ -425,6 +455,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
         total_parked: cov.parked_failure_count,
         preempted_count: preemptedCount,
         journal_clear_owed_since: journalClearOwedSince,
+        pacing: (await pacing.current()).status,
       };
     },
   };

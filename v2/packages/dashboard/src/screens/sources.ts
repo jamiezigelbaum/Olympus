@@ -87,6 +87,12 @@ export function renderSourcesScreen(input: {
         op: 'disconnect_source',
         account_id: src.account_id,
       });
+      const deletePayload = JSON.stringify({
+        action: 'setup',
+        op: 'delete_source',
+        source: src.source,
+        account_id: src.account_id,
+      });
       const reconnectBtn =
         src.status === 'auth_error'
           ? `<button class="btn primary sm" type="button" data-manage-op='${escapeHtml(
@@ -114,6 +120,7 @@ export function renderSourcesScreen(input: {
             label: `Privacy choice for ${src.display_name || src.source}`,
           })}
           <button class="btn sm danger" type="button" data-confirm="Disconnect this source?" data-manage-op='${escapeHtml(disconnectPayload)}'>Disconnect</button>
+          <button class="btn sm danger" type="button" data-confirm="Delete all indexed data for this source? This cannot be undone." data-manage-op='${escapeHtml(deletePayload)}'>Delete indexed data</button>
           <span class="actmsg" role="status"></span>
         </div>
       </div>`;

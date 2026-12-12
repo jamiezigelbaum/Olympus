@@ -87,6 +87,21 @@ export interface StoreJournalState {
   readonly media_owed: number;
 }
 
+export interface DeleteSourceDataOptions {
+  readonly accountId?: string;
+  readonly removeAccounts?: boolean;
+}
+
+export interface DeleteSourceDataResult {
+  readonly source: string;
+  readonly account_ids: readonly string[];
+  readonly deleted_accounts: number;
+  readonly deleted_items: number;
+  readonly originals_owed: number;
+  readonly media_owed: number;
+  readonly clear_owed_since: number | null;
+}
+
 export interface ScopedItemOriginal {
   readonly item: ScopedItem;
   readonly original: ItemOriginal | null;
@@ -96,6 +111,11 @@ export interface ScopedItemOriginal {
 export interface Store {
   close(): Promise<void>;
   settleJournal(): Promise<StoreJournalState>;
+  snapshotTo?(destPath: string): Promise<void>;
+  deleteSourceData?(
+    source: string,
+    options?: DeleteSourceDataOptions,
+  ): Promise<DeleteSourceDataResult>;
   /**
    * Executes multiple Store writes inside a single outer SQLite transaction so
    * batch syncs and migrations pay one fsync and one post-commit journal check

@@ -35,11 +35,13 @@ export interface StageContext {
   readonly setStageInFlight: (stage: WorkStage, count: number) => void;
   readonly recordFailure: (itemId: string, stage: WorkStage, err: unknown) => Promise<void>;
   readonly onPreempted: () => void;
+  readonly batchLimit?: () => number;
 }
 
 export async function loadPending(ctx: StageContext, stage: WorkStage): Promise<ScopedItem[]> {
+  const limit = ctx.batchLimit ? Math.max(1, ctx.batchLimit()) : ctx.limits.JUDGE_BATCH_SIZE;
   const pending = await ctx.store.nextPendingWork(stage, {
-    limit: ctx.limits.JUDGE_BATCH_SIZE,
+    limit,
     now_ms: ctx.nowMs(),
   });
   if (pending.length === 0) return [];

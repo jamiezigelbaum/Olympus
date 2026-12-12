@@ -28,5 +28,20 @@
     "file": "packages/olympus/src/engine/unlock.ts",
     "call": "unlink",
     "reason": "Removes unlock.json during a terminal reset, under the data folder's hold."
+  },
+  {
+    "file": "packages/lifecycle/src/backup.ts",
+    "call": "unlinkSync",
+    "reason": "Removes the atomic writer's own temp file on write failure and clears stale olympus.db-wal/-shm sidecars under holdDataFolder before restoring olympus.db."
+  },
+  {
+    "file": "packages/lifecycle/src/data-ops.ts",
+    "call": "unlinkSync",
+    "reason": "Removes verified regular Olympus data files inside dataDir under holdDataFolder during explicit confirm:true deleteAllData, or the single verified user service unit file during explicit confirm:true uninstallOlympus (symlinks and cross-device entries are skipped)."
+  },
+  {
+    "file": "packages/lifecycle/src/data-ops.ts",
+    "call": "rmdirSync",
+    "reason": "Removes emptied known Olympus subdirectories inside dataDir under holdDataFolder during explicit confirm:true deleteAllData (non-recursive, same-device, symlinks skipped)."
   }
 ]

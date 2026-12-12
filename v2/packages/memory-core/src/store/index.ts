@@ -8,6 +8,7 @@ import { assertItemSchemaPolicy } from './chunks.ts';
 import { openDatabase } from './driver.ts';
 import { createStoreEntities } from './entities.ts';
 import { createJournalSettler, placeOriginalLocked } from './journal.ts';
+import { deleteSourceDataTx, snapshotStoreTo } from './lifecycle.ts';
 import { readSchemaVersion, runMigrations } from './migrate.ts';
 import { createStoreReaders } from './reads.ts';
 import { applyOwnerRuleChangeTx, evaluateOwnerRuleChange } from './rule-changes.ts';
@@ -50,6 +51,12 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
     },
     settleJournal: async () => {
       throw new Error('Cannot settleJournal inside withWriteBatch');
+    },
+    snapshotTo: async () => {
+      throw new Error('Cannot snapshotTo inside withWriteBatch');
+    },
+    deleteSourceData: async () => {
+      throw new Error('Cannot deleteSourceData inside withWriteBatch');
     },
     withWriteBatch: async <T>(fn: (tx: Store) => Promise<T>): Promise<T> => {
       if (readonly) throw new Error('Store is read-only');
@@ -118,6 +125,13 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
       await waitIfBatchActive();
       return journal.settle();
     },
+    snapshotTo: async (destPath: string) => {
+      await waitIfBatchActive();
+      snapshotStoreTo(db, destPath);
+    },
+    deleteSourceData: guardWrite(async (source, options) =>
+      deleteSourceDataTx(db, source, options, journal.settle, readonly),
+    ),
     withWriteBatch: async <T>(fn: (tx: Store) => Promise<T>): Promise<T> => {
       if (readonly) throw new Error('Store is read-only');
       const prev = batchTail;

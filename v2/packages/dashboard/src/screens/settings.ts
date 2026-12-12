@@ -112,6 +112,27 @@ export function renderSettingsScreen(input: {
       </div>
     </div>
 
+    <h2 class="sect">Updates, backup &amp; server access</h2>
+    <div class="panel">
+      <div class="rowform" style="justify-content:space-between">
+        <div>
+          <div style="font-weight:600">Olympus updates</div>
+          <div class="pnote" style="margin:2px 0 0">Check for a newer release or install updates now (Olympus v${escapeHtml(input.status.engine_version)}).</div>
+        </div>
+        <div class="rowform">
+          <button class="btn sm" type="button" data-manage-op='${escapeHtml(
+            JSON.stringify({ action: 'setup', op: 'check_update' }),
+          )}'>Check for updates</button>
+          <button class="btn sm primary" type="button" data-confirm="Install the latest Olympus update now?" data-manage-op='${escapeHtml(
+            JSON.stringify({ action: 'setup', op: 'update_now' }),
+          )}'>Update now</button>
+          <span class="actmsg" role="status"></span>
+        </div>
+      </div>
+      <div class="pnote" style="margin-top:10px">Encrypted backups &amp; exports run from the CLI (<code>olympus backup</code>, <code>olympus export-all</code>). Backups taken before a Secret purge are not reached by later purges.</div>
+      <div class="pnote" style="margin-top:6px">Running on a server? Open this dashboard over an SSH loopback tunnel: <code>ssh -N -L 18760:127.0.0.1:18760 &lt;server&gt;</code></div>
+    </div>
+
     <h2 class="sect">Doctor checks</h2>
     <div class="srows">${doctorRows || '<div class="srow nodot"><div class="smain"><div class="sline">No doctor checks returned.</div></div></div>'}</div>
 

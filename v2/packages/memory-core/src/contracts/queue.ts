@@ -49,6 +49,27 @@ export interface QueueStageCounts {
 
 export type QueueState = 'idle' | 'running' | 'stopping' | 'stopped';
 
+export type QueuePacingMode = 'full' | 'trickle';
+
+export interface HostPacingSample {
+  readonly is_laptop: boolean;
+  readonly on_power: boolean;
+  readonly idle_ms: number | null;
+}
+
+export interface QueuePacingStatus {
+  readonly mode: QueuePacingMode;
+  readonly reason:
+    | 'desktop_or_server'
+    | 'on_battery'
+    | 'on_power_overnight'
+    | 'on_power_idle'
+    | 'laptop_in_use';
+  readonly is_laptop: boolean;
+  readonly on_power: boolean;
+  readonly idle_ms: number | null;
+}
+
 export interface QueueStatus {
   readonly state: QueueState;
   readonly stages: Readonly<Record<WorkStage, QueueStageCounts>>;
@@ -58,6 +79,7 @@ export interface QueueStatus {
   readonly total_parked: number;
   readonly preempted_count: number;
   readonly journal_clear_owed_since: number | null;
+  readonly pacing?: QueuePacingStatus;
 }
 
 export interface Queue {
@@ -94,6 +116,7 @@ export interface QueueDeps {
   readonly connectors?: readonly Connector[];
   readonly activeIndexVersion?: string;
   readonly nowMs?: () => number;
+  readonly probeHostPacing?: () => Promise<HostPacingSample>;
 }
 
 export type CreateQueue = (deps: QueueDeps) => Queue;

@@ -144,19 +144,33 @@ export type ManageSetupOp = {
   readonly op:
     | 'connect_source'
     | 'disconnect_source'
+    | 'delete_source'
     | 'sync_now'
     | 'open_dashboard_link'
     | 'set_limit'
     | 'set_policy'
-    | 'continue_spending_cap';
+    | 'continue_spending_cap'
+    | 'check_update'
+    | 'update_now'
+    | 'backup'
+    | 'export_all'
+    | 'tunnel_info';
   readonly source?: string;
   readonly account_id?: string;
+  readonly remove_accounts?: boolean;
   readonly limit_name?: LimitName;
   readonly limit_value?: number;
   readonly policy_prompt?: string;
   readonly secure_send_mode?: SecureSendMode;
   readonly bucket?: string;
   readonly new_daily_cap_microusd?: number;
+  readonly output_path?: string;
+  readonly out_dir?: string;
+  readonly passphrase?: string;
+  readonly include_media?: boolean;
+  readonly include_credentials?: boolean;
+  readonly ssh_host?: string;
+  readonly local_port?: number;
 };
 
 export type ManagePrivacyOp = {
@@ -252,10 +266,14 @@ export type ApprovalKind =
   | 'send_secure'
   | 'lower_level'
   | 'connect_source'
+  | 'delete_source'
   | 'continue_spending_cap'
   | 'raise_privacy_limit'
   | 'scheduled_job_grant'
-  | 'switch_to_send_it';
+  | 'switch_to_send_it'
+  | 'update_now'
+  | 'backup'
+  | 'export_all';
 
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
 

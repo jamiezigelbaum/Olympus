@@ -85,9 +85,14 @@ const KNOWN_COMMANDS = new Set([
   'search',
   'answer',
   'export',
+  'backup',
+  'export-all',
+  'delete',
+  'update',
+  'tunnel',
 ]);
 const USAGE =
-  'Usage: olympus <setup|sign-in|status|doctor|list|read|search|answer|export> [options] [--json]\n';
+  'Usage: olympus <setup|sign-in|status|doctor|list|read|search|answer|export|backup|export-all|delete|update|tunnel> [options] [--json]\n';
 const LIMITS_UNAVAILABLE_NOTE = 'Engine is not answering with limits; defaults are not shown.';
 
 const VERB_HELP: Readonly<
@@ -385,6 +390,98 @@ export async function runCli(
             : `Exported ${summary.filename} (${summary.size_bytes} bytes, ${summary.mime_type}) -> ${summary.saved_path}\nsha256: ${summary.sha256}\n`,
           stderr: '',
         };
+      }
+      case 'backup': {
+        const out = optStr('out') ?? p.positionals[0];
+        const passphrase = optStr('passphrase');
+        if (!out || !passphrase) {
+          return {
+            exitCode: 2,
+            stdout: '',
+            stderr: 'backup requires --out <path> and --passphrase <passphrase>\n',
+          };
+        }
+        return finish(
+          await client.manage(
+            {
+              action: 'setup',
+              op: 'backup',
+              output_path: resolve(out),
+              passphrase,
+              ...(p.bools.has('include-media')
+                ? { include_media: p.bools.get('include-media') }
+                : {}),
+              ...(p.bools.has('include-credentials')
+                ? { include_credentials: p.bools.get('include-credentials') }
+                : {}),
+            },
+            turn,
+            callId,
+          ),
+          (m) => `${m.summary}\n`,
+        );
+      }
+      case 'export-all': {
+        const out = optStr('out') ?? p.positionals[0];
+        if (!out) {
+          return { exitCode: 2, stdout: '', stderr: 'export-all requires --out <dir>\n' };
+        }
+        return finish(
+          await client.manage({ action: 'setup', op: 'export_all', out_dir: resolve(out) }, turn, callId),
+          (m) => `${m.summary}\n`,
+        );
+      }
+      case 'delete': {
+        const source = optStr('source') ?? p.positionals[0];
+        const accountId = optStr('account-id');
+        if (!source && !accountId) {
+          return {
+            exitCode: 2,
+            stdout: '',
+            stderr: 'delete requires --source <source> or --account-id <id>\n',
+          };
+        }
+        return finish(
+          await client.manage(
+            {
+              action: 'setup',
+              op: 'delete_source',
+              ...(source ? { source } : {}),
+              ...(accountId ? { account_id: accountId } : {}),
+              ...(p.bools.get('remove-accounts') ? { remove_accounts: true } : {}),
+            },
+            turn,
+            callId,
+          ),
+          (m) => `${m.summary}\n`,
+        );
+      }
+      case 'update': {
+        const op = p.bools.get('now') ? 'update_now' : 'check_update';
+        return finish(
+          await client.manage({ action: 'setup', op }, turn, callId),
+          (m) => `${m.summary}\n`,
+        );
+      }
+      case 'tunnel': {
+        const sshHost = optStr('ssh-host') ?? p.positionals[0];
+        if (!sshHost) {
+          return { exitCode: 2, stdout: '', stderr: 'tunnel requires <ssh-host>\n' };
+        }
+        const localPort = flagInt(p, 'local-port');
+        return finish(
+          await client.manage(
+            {
+              action: 'setup',
+              op: 'tunnel_info',
+              ssh_host: sshHost,
+              ...(localPort !== undefined ? { local_port: localPort } : {}),
+            },
+            turn,
+            callId,
+          ),
+          (m) => `${m.summary}\n`,
+        );
       }
       default:
         return { exitCode: 2, stdout: '', stderr: `Unknown command: ${p.command}\n${USAGE}` };

@@ -91,10 +91,14 @@ const APPROVAL_KINDS: Readonly<Record<ApprovalKind, true>> = {
   send_secure: true,
   lower_level: true,
   connect_source: true,
+  delete_source: true,
   continue_spending_cap: true,
   raise_privacy_limit: true,
   scheduled_job_grant: true,
   switch_to_send_it: true,
+  update_now: true,
+  backup: true,
+  export_all: true,
 };
 
 const APPROVAL_STATUSES: Readonly<Record<ApprovalStatus, true>> = {

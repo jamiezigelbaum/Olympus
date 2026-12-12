@@ -34,9 +34,24 @@ const VALUE_FLAGS = new Set([
   'order',
   'span',
   'out',
+  'passphrase',
+  'ssh-host',
+  'local-port',
 ]);
 
-const BOOL_FLAGS = new Set(['json', 'help', 'fix', 'from-me', 'has-attachment', 'deep-read']);
+const BOOL_FLAGS = new Set([
+  'json',
+  'help',
+  'fix',
+  'from-me',
+  'has-attachment',
+  'deep-read',
+  'include-media',
+  'include-credentials',
+  'remove-accounts',
+  'check',
+  'now',
+]);
 
 const STRING_FILTERS: readonly [string, keyof ItemFilter][] = [
   ['account-id', 'account_id'],
