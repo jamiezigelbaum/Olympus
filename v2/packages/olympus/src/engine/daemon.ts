@@ -27,6 +27,7 @@ import type {
   EnginePostGateDeps,
   HoldDataFolder,
 } from './deps.ts';
+import { createDiagnosticLogger } from './diagnostics.ts';
 import { type LoopbackHttpServer, startLoopbackHttpServer } from './http-server.ts';
 import { createPolicyStore, type PolicyStore, reconcileApprovedLimitRaises } from './policy.ts';
 import { createEngineRouter } from './routes.ts';
@@ -72,6 +73,7 @@ export interface EngineDaemonConfig {
   readonly installSignalHandlers?: boolean;
   readonly onSignalStop?: () => void;
   readonly restart?: () => Promise<void> | void;
+  readonly diagnosticLog?: boolean;
   readonly nowMs?: () => number;
 }
 
@@ -422,6 +424,8 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       return allowed.has(trimmed);
     };
 
+    const diagnostics = config.diagnosticLog === true ? createDiagnosticLogger({ dataDir }) : undefined;
+
     const router = createEngineRouter({
       gate,
       ingest,
@@ -432,6 +436,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       limitsResponse: { engine_version: engineVersion, limits: resolvedLimits.entries },
       getHealth,
       isAllowedHost,
+      diagnostics,
     });
 
     server = await startLoopbackHttpServer(host, requestedPort, router);
@@ -492,6 +497,9 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
           }
           await runStep(() => bgStarted);
           await runStep(() => queue.stop());
+          if (diagnostics) {
+            await runStep(() => diagnostics.flush());
+          }
           if (store) {
             const s = store;
             store = null;

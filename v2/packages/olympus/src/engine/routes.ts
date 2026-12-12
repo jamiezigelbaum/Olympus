@@ -26,6 +26,11 @@ import {
   type SignInSecretResponse,
 } from './api-types.ts';
 import {
+  type DiagnosticLogger,
+  summarizeRequestShape,
+  summarizeResponseMetrics,
+} from './diagnostics.ts';
+import {
   BodyTooLargeError,
   formatSessionCookie,
   formatSignInCookie,
@@ -64,6 +69,7 @@ export interface RouteRuntime {
   readonly limitsResponse: LimitsResponse;
   readonly getHealth: () => HealthResponse;
   readonly isAllowedHost: (hostHeader: string | undefined) => boolean;
+  readonly diagnostics?: DiagnosticLogger;
 }
 
 interface TokenRuleProof {
@@ -554,7 +560,14 @@ export function createEngineRouter(
     buildRouteTable(createEngineValidators(rt.limits)),
   );
   return async (req: HttpRequestContext): Promise<HttpResponseSpec> => {
+    const diag = rt.diagnostics;
+    const startedAt = diag ? Date.now() : 0;
     let matched: AnyRouteRow | null = null;
+    let diagSurface: string | undefined;
+    let diagSecureAgent: boolean | undefined;
+    let diagSessionKind: string | undefined;
+    let diagBodyForShape: unknown;
+    let finalSpec: HttpResponseSpec | undefined;
     try {
       // 1. Match route row in the single table.
       let params: Readonly<Record<string, string>> = {};
@@ -570,16 +583,35 @@ export function createEngineRouter(
 
       // 2. Enforce the allowed Host header on every route.
       if (!rt.isAllowedHost(req.headers.host)) {
-        if (matched?.errorPolicy === 'sign_in_page') return SIGN_IN_REFUSED_RESPONSE;
-        return errorResponse('forbidden', 'Invalid Host header');
+        finalSpec =
+          matched?.errorPolicy === 'sign_in_page'
+            ? SIGN_IN_REFUSED_RESPONSE
+            : errorResponse('forbidden', 'Invalid Host header');
+        return finalSpec;
       }
-      if (!matched) return errorResponse('not_found', 'Not found');
+      if (!matched) {
+        finalSpec = errorResponse('not_found', 'Not found');
+        return finalSpec;
+      }
 
       // 3. Authenticate bearer token (skipped for bearerless sign-in routes) and apply rule.
       const bearer = matched.rule === 'sign_in' ? '' : bearerFrom(req.headers.authorization);
       const auth = bearer ? await rt.tokens.authenticate(bearer) : null;
+      if (diag) {
+        if (auth) {
+          diagSurface = auth.grant.kind === 'ingest' ? 'ingest' : auth.record.surface;
+          if (auth.grant.kind === 'surface') {
+            diagSecureAgent = Boolean(auth.record.is_secure_model_agent);
+          }
+        } else {
+          diagSurface = 'unauthenticated';
+        }
+      }
       const ruleResult = applyTokenRule(matched.rule, auth);
-      if (!ruleResult.ok) return ruleResult.response;
+      if (!ruleResult.ok) {
+        finalSpec = ruleResult.response;
+        return finalSpec;
+      }
 
       const cookie = req.cookies[SESSION_COOKIE_NAME] ?? null;
       const signInCookie = req.cookies[SIGN_IN_COOKIE_NAME] ?? null;
@@ -591,9 +623,15 @@ export function createEngineRouter(
         (ruleResult.kind === 'dashboard' ||
           (ruleResult.kind === 'dashboard_or_cli' && ruleResult.record.surface === 'dashboard'))
       ) {
-        if (!cookie) return errorResponse('unlock_required', 'Dashboard unlock required');
+        if (!cookie) {
+          finalSpec = errorResponse('unlock_required', 'Dashboard unlock required');
+          return finalSpec;
+        }
         const chk = await rt.unlock.checkSession(cookie, false);
-        if (!chk.unlocked) return errorResponse('unlock_required', 'Dashboard unlock required');
+        if (!chk.unlocked) {
+          finalSpec = errorResponse('unlock_required', 'Dashboard unlock required');
+          return finalSpec;
+        }
         dashboardUnlocked = true;
         unlockedFacts = { unlocked: chk.unlocked, fresh_touch: chk.fresh_touch };
       }
@@ -612,6 +650,16 @@ export function createEngineRouter(
           if (err instanceof BodyTooLargeError) throw err;
           throw new EngineApiError('bad_request', 'Invalid JSON body');
         }
+        if (diag) {
+          diagBodyForShape = parsed;
+          if (parsed && typeof parsed === 'object' && 'turn' in parsed) {
+            const rawT = (parsed as { readonly turn?: unknown }).turn;
+            if (rawT && typeof rawT === 'object' && 'session_kind' in rawT) {
+              const sk = (rawT as { readonly session_kind?: unknown }).session_kind;
+              if (typeof sk === 'string') diagSessionKind = sk;
+            }
+          }
+        }
         body = matched.validateBody(parsed);
       }
 
@@ -621,7 +669,8 @@ export function createEngineRouter(
         proof = { full: ruleResult.full };
       } else if (ruleResult.kind === 'ingest') {
         if ((body as IngestEnvelopeBody).source !== ruleResult.source) {
-          return errorResponse('forbidden', 'Ingest token scoped to different source');
+          finalSpec = errorResponse('forbidden', 'Ingest token scoped to different source');
+          return finalSpec;
         }
         proof = { source: ruleResult.source, record: ruleResult.record };
       } else if (ruleResult.kind === 'dashboard' && unlockedFacts) {
@@ -643,6 +692,7 @@ export function createEngineRouter(
           body && typeof body === 'object' && 'turn' in body
             ? (body as { readonly turn: TurnFacts }).turn
             : vouchTurn(ruleResult.record, unlock);
+        if (diag && !diagSessionKind && rawTurn) diagSessionKind = rawTurn.session_kind;
         proof = { caller: { token: ruleResult.record, turn: rawTurn, unlock } };
       }
 
@@ -663,25 +713,28 @@ export function createEngineRouter(
         try {
           const { renewed } = await rt.unlock.checkSession(cookie, true);
           if (renewed) {
-            return {
+            finalSpec = {
               ...spec,
               headers: {
                 ...spec.headers,
                 'Set-Cookie': sessionCookieHeader(rt, cookie, isHttps),
               },
             };
+            return finalSpec;
           }
         } catch {
           console.error('[olympus-engine] session renewal failed');
         }
       }
-      return spec;
+      finalSpec = spec;
+      return finalSpec;
     } catch (err) {
       if (matched?.errorPolicy === 'sign_in_page') {
-        return SIGN_IN_REFUSED_RESPONSE;
+        finalSpec = SIGN_IN_REFUSED_RESPONSE;
+        return finalSpec;
       }
       if (err instanceof BodyTooLargeError) {
-        return {
+        finalSpec = {
           status: 400,
           closeConnection: true,
           body: {
@@ -689,12 +742,14 @@ export function createEngineRouter(
             error: { code: 'bad_request', message: 'Request body exceeds maximum allowed size' },
           },
         };
+        return finalSpec;
       }
       if (err instanceof EngineApiError) {
-        if (matched?.errorPolicy === 'code_only') {
-          return errorResponse(err.code, FIXED_ERROR_MESSAGES[err.code]);
-        }
-        return errorResponse(err.code, err.message, err.detail);
+        finalSpec =
+          matched?.errorPolicy === 'code_only'
+            ? errorResponse(err.code, FIXED_ERROR_MESSAGES[err.code])
+            : errorResponse(err.code, err.message, err.detail);
+        return finalSpec;
       }
       if (isModelCallError(err)) {
         console.error(
@@ -704,14 +759,16 @@ export function createEngineRouter(
           err.model_short_name,
         );
         if (err.kind === 'cap_reached') {
-          return errorResponse('spending_cap_reached', FIXED_ERROR_MESSAGES.spending_cap_reached);
+          finalSpec = errorResponse('spending_cap_reached', FIXED_ERROR_MESSAGES.spending_cap_reached);
+          return finalSpec;
         }
-        return errorResponse(
+        finalSpec = errorResponse(
           'engine_unavailable',
           matched?.errorPolicy === 'code_only'
             ? FIXED_ERROR_MESSAGES.engine_unavailable
             : err.message,
         );
+        return finalSpec;
       }
       if (
         err instanceof RangeError ||
@@ -722,10 +779,11 @@ export function createEngineRouter(
         const safeMsg = err.message.startsWith('call_id does not match')
           ? 'call_id does not match caller scope or input'
           : err.message;
-        return errorResponse(
+        finalSpec = errorResponse(
           'bad_request',
           matched?.errorPolicy === 'code_only' ? FIXED_ERROR_MESSAGES.bad_request : safeMsg,
         );
+        return finalSpec;
       }
       const errTag = err instanceof Error ? err.name : typeof err;
       const rawCode =
@@ -739,7 +797,24 @@ export function createEngineRouter(
         matched?.pattern ?? 'request',
         safeCode ? `${errTag}:${safeCode}` : errTag,
       );
-      return errorResponse('internal_error', FIXED_ERROR_MESSAGES.internal_error);
+      finalSpec = errorResponse('internal_error', FIXED_ERROR_MESSAGES.internal_error);
+      return finalSpec;
+    } finally {
+      if (diag && finalSpec) {
+        const now = Date.now();
+        diag.record({
+          ts: now,
+          method: req.method,
+          route: matched?.pattern ?? 'unmatched',
+          status: finalSpec.status,
+          duration_ms: Math.max(0, now - startedAt),
+          ...(diagSurface ? { surface: diagSurface } : {}),
+          ...(diagSecureAgent !== undefined ? { secure_agent: diagSecureAgent } : {}),
+          ...(diagSessionKind ? { session_kind: diagSessionKind } : {}),
+          ...summarizeRequestShape(diagBodyForShape),
+          ...summarizeResponseMetrics(finalSpec),
+        });
+      }
     }
   };
 }

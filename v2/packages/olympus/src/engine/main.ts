@@ -90,6 +90,7 @@ export interface ComposeEngineOptions {
   readonly holdDataFolder?: HoldDataFolder;
   readonly installSignalHandlers?: boolean;
   readonly onSignalStop?: () => void;
+  readonly diagnosticLog?: boolean;
   readonly nowMs?: () => number;
 }
 
@@ -396,6 +397,7 @@ export async function startComposedEngine(options: ComposeEngineOptions): Promis
     holdDataFolder: options.holdDataFolder ?? holdDataFolder,
     installSignalHandlers: options.installSignalHandlers,
     onSignalStop: options.onSignalStop,
+    diagnosticLog: options.diagnosticLog,
     nowMs: options.nowMs,
     deps,
   });
@@ -423,12 +425,15 @@ if (import.meta.main) {
     },
   );
   const searchPath = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+  const rawDiag = (process.env.OLYMPUS_DIAGNOSTIC_LOG ?? '').trim().toLowerCase();
+  const diagnosticLog = rawDiag === '1' || rawDiag === 'true';
   const engine = await startComposedEngine({
     dataDir: resolved.dataDir,
     host: resolved.host,
     port: resolved.port,
     homeDir: home,
     searchPath,
+    diagnosticLog,
     installSignalHandlers: true,
     onSignalStop: () => process.exit(0),
   });

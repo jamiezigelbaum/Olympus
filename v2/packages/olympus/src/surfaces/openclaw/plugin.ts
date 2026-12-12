@@ -626,7 +626,7 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
           name: 'olympus_export',
           label: 'olympus_export',
           description:
-            'Export the original binary file (PDF, original .eml email, attachment, image, or document) for an Olympus item_id into a local path inside this agent workspace.',
+            'Export the original binary file (PDF, original .eml email, attachment, image, or document) for an Olympus item_id into a local path inside this agent workspace. Always export first with olympus_export before passing the resulting local file path to pdf or view_image.',
           parameters: {
             type: 'object',
             additionalProperties: false,

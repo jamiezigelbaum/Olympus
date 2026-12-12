@@ -341,8 +341,10 @@ export function createToolTable(options: ToolTableOptions): readonly OlympusTool
       ENGINE_V1_ROUTES.verbList,
       'Browse metadata, chats, folders, or exact counts without a model. Use for recent items, ' +
         'counts, or any ask naming a chat, folder, sender, person, source, media kind, ' +
-        'attachments, or date range without a topic query — never olympus_search. Not for full ' +
-        'text (olympus_read) or synthesis (olympus_answer).',
+        'attachments, or date range without a topic query — never olympus_search. ' +
+        'Filter fields (source, folder, person, after, before, etc.) go at the top level; ' +
+        'sort must be "newest_saved", "newest_authored", or "oldest_authored". ' +
+        'Not for full text (olympus_read) or synthesis (olympus_answer).',
       obj<ListInput>({
         ...filterProps,
         kind: strEnum(['items', 'conversations', 'folders', 'count']),
@@ -362,7 +364,8 @@ export function createToolTable(options: ToolTableOptions): readonly OlympusTool
       'Read exact verbatim text of items, a span, a chat, or filtered messages without a model, ' +
         'or send exact text to the owner. Use for exact quotes, transcripts, or a named chat, ' +
         'folder, sender, person, or date range without a topic query — never olympus_search. ' +
-        'Not for browsing/counts (olympus_list) or synthesis (olympus_answer).',
+        'Use order: "newest_first"|"oldest_first" and last_n (not limit); put source/folder/date ' +
+        'fields inside filter: { ... }. Not for browsing/counts (olympus_list) or synthesis (olympus_answer).',
       obj<ReadInput>({
         item_ids: strArray(
           `Item IDs to read verbatim (max ${lim('READ_MAX_ITEMS')}).`,
@@ -394,7 +397,8 @@ export function createToolTable(options: ToolTableOptions): readonly OlympusTool
       'olympus_search',
       ENGINE_V1_ROUTES.verbSearch,
       'Find items by words, phrases, filenames, description, or meaning without synthesis; ' +
-        'combine with filters when named. Never use olympus_search for a named chat, folder, ' +
+        'put source, folder, person, media_kind, or date filters inside filter: { ... } (never top-level "source"/"sources"), ' +
+        'and use sort: "relevance"|"newest". Never use olympus_search for a named chat, folder, ' +
         'sender, person, or date range without a topic query — use olympus_list or ' +
         'olympus_read instead. Not for full text (olympus_read) or synthesis (olympus_answer).',
       obj<SearchInput>(
@@ -416,9 +420,9 @@ export function createToolTable(options: ToolTableOptions): readonly OlympusTool
       'olympus_answer',
       ENGINE_V1_ROUTES.verbAnswer,
       'Synthesize a cited answer across many items, a whole chat/thread, or a long document with ' +
-        'a secure model, reporting coverage gaps. Narrow with filters whenever a chat, folder, ' +
-        'sender, person, source, or date range is named. Not for browsing/counts (olympus_list), ' +
-        'exact text (olympus_read), or lookup (olympus_search).',
+        'a secure model, reporting coverage gaps. Pass the prompt in "question" (not "query"), ' +
+        'and put source/folder/person/date constraints inside filter: { ... }. ' +
+        'Not for browsing/counts (olympus_list), exact text (olympus_read), or lookup (olympus_search).',
       obj<AnswerInput>(
         {
           question: str('Question to answer with citations.'),
