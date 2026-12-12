@@ -177,9 +177,164 @@ async function toRuleChange(
   throw new EngineApiError('not_found', `Privacy op "${op.op}" not handled`);
 }
 
+export interface RuleTargetInfo {
+  readonly label: string;
+  readonly subtitle?: string;
+  readonly source?: string;
+  readonly viewable?: boolean;
+}
+
+const RULE_INFO_BATCH = 50; // number-ok: bounded batch lookup size for rule target titles
+const SHORT_ID_CHARS = 12; // number-ok: abbreviated hex ID display length
+
+async function resolveRuleTargetInfo(
+  deps: PrivacyExecutorDeps,
+  rules: readonly import('@olympus/memory-core').OwnerRule[],
+  caller: CallerContext,
+): Promise<Readonly<Record<string, RuleTargetInfo>>> {
+  const info: Record<string, RuleTargetInfo> = {};
+  const isHumanSurface = caller.surface === 'dashboard' || caller.surface === 'cli';
+
+  const itemIds = [
+    ...new Set(rules.filter((r) => r.target_kind === 'item').map((r) => r.target_id)),
+  ];
+  const itemMap = new Map<string, Awaited<ReturnType<Store['getItems']>>[number]>();
+  for (let i = 0; i < itemIds.length; i += RULE_INFO_BATCH) {
+    const batch = await deps.store.getItems(deps.readScope, itemIds.slice(i, i + RULE_INFO_BATCH));
+    for (const it of batch) itemMap.set(it.id, it);
+  }
+
+  const accountCache = new Map<string, Awaited<ReturnType<Store['getAccount']>>>();
+  const personCache = new Map<string, Awaited<ReturnType<Store['getPersonWithIdentities']>>>();
+  const convCache = new Map<string, { title: string; source: string } | null>();
+  const folderCache = new Map<
+    string,
+    { name: string; path: string | null; source: string } | null
+  >();
+
+  for (const r of rules) {
+    if (r.target_kind === 'item') {
+      const it = itemMap.get(r.target_id);
+      if (!it) {
+        info[r.id] = {
+          label:
+            r.tier === LEVEL_SECRET ? 'Protected item (Secret)' : 'Removed or unavailable item',
+          subtitle: `Item ID ${r.target_id.slice(0, SHORT_ID_CHARS)}…`,
+        };
+        continue;
+      }
+      if (!isHumanSurface && it.tier >= LEVEL_SECURE) {
+        info[r.id] = {
+          label: 'Protected item (Secure)',
+          source: it.source,
+          subtitle: `${it.source} · ${it.media_kind}`,
+        };
+        continue;
+      }
+      const title =
+        it.title?.trim() || it.conversation_title?.trim() || `Untitled ${it.media_kind}`;
+      const parts = [it.source, it.media_kind];
+      if (it.conversation_title?.trim() && it.conversation_title.trim() !== title) {
+        parts.push(it.conversation_title.trim());
+      }
+      info[r.id] = {
+        label: title,
+        source: it.source,
+        subtitle: parts.join(' · '),
+        viewable: true,
+      };
+      continue;
+    }
+
+    if (r.target_kind === 'account') {
+      if (!accountCache.has(r.target_id)) {
+        accountCache.set(r.target_id, await deps.store.getAccount(r.target_id));
+      }
+      const acct = accountCache.get(r.target_id);
+      info[r.id] = acct
+        ? {
+            label: acct.display_name || acct.source,
+            source: acct.source,
+            subtitle: `Account · ${acct.source}`,
+          }
+        : { label: r.target_id, subtitle: 'Account' };
+      continue;
+    }
+
+    if (r.target_kind === 'person') {
+      if (!personCache.has(r.target_id)) {
+        personCache.set(r.target_id, await deps.store.getPersonWithIdentities(r.target_id));
+      }
+      const person = personCache.get(r.target_id);
+      info[r.id] = person
+        ? {
+            label: person.person.display_name,
+            subtitle:
+              person.identities.length > 0
+                ? `Person · ${person.identities.length} linked handle(s)`
+                : 'Person',
+          }
+        : { label: r.target_id, subtitle: 'Person' };
+      continue;
+    }
+
+    if (r.target_kind === 'conversation') {
+      if (!convCache.has(r.target_id)) {
+        const res = await deps.store.listConversations(deps.readScope, {
+          filter: { conversation_id: r.target_id },
+          limit: 1,
+        });
+        const conv = res.conversations[0];
+        convCache.set(
+          r.target_id,
+          conv ? { title: conv.title ?? r.target_id, source: conv.source } : null,
+        );
+      }
+      const conv = convCache.get(r.target_id);
+      info[r.id] = conv
+        ? { label: conv.title, source: conv.source, subtitle: `Chat · ${conv.source}` }
+        : { label: r.target_id, subtitle: 'Chat' };
+      continue;
+    }
+
+    if (
+      r.target_kind === 'folder' ||
+      r.target_kind === 'label' ||
+      r.target_kind === 'tag' ||
+      r.target_kind === 'notebook'
+    ) {
+      if (!folderCache.has(r.target_id)) {
+        const res = await deps.store.listFolders(deps.readScope, {
+          filter: { folder: r.target_id },
+          limit: 1,
+        });
+        const fld = res.folders[0];
+        folderCache.set(
+          r.target_id,
+          fld ? { name: fld.name, path: fld.path, source: fld.source } : null,
+        );
+      }
+      const fld = folderCache.get(r.target_id);
+      info[r.id] = fld
+        ? {
+            label: fld.path || fld.name,
+            source: fld.source,
+            subtitle: `${r.target_kind} · ${fld.source}`,
+          }
+        : { label: r.target_id, subtitle: r.target_kind };
+      continue;
+    }
+
+    info[r.id] = { label: r.target_id, source: r.target_id, subtitle: 'Whole source' };
+  }
+
+  return info;
+}
+
 async function listRulesPage(
   deps: PrivacyExecutorDeps,
   op: ManagePrivacyOp,
+  caller: CallerContext,
   tap: TapProof,
 ): Promise<ManageExecution> {
   if (op.target_kind !== undefined && !isTargetKind(op.target_kind)) {
@@ -214,10 +369,12 @@ async function listRulesPage(
     }
     throw err;
   }
+  const targetInfo = await resolveRuleTargetInfo(deps, page.rules, caller);
   return settled({
     action: 'privacy',
     summary: `Found ${page.rules.length} owner rule(s).`,
     rules: page.rules,
+    detail: { target_info: targetInfo },
     ...(page.next_cursor !== null ? { next_cursor: page.next_cursor } : {}),
   });
 }
@@ -228,7 +385,7 @@ export function createPrivacyExecutor(deps: PrivacyExecutorDeps): ManageExecutor
 
     async execute(op: ManageOperation, caller: CallerContext, tap: TapProof) {
       if (op.action === 'privacy' && op.op === 'list_rules') {
-        return listRulesPage(deps, op, tap);
+        return listRulesPage(deps, op, caller, tap);
       }
       if (op.action === 'privacy' && op.op === 'inspect_item') {
         const itemId = requireId(op.item_id, 'item_id');

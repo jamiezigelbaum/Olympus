@@ -17,6 +17,7 @@ import {
   renderPrivacyPeopleTab,
   renderPrivacyRulesTab,
   type PrivacySubTab,
+  type RuleFilterKind,
 } from './screens/privacy.ts';
 import { renderSettingsScreen } from './screens/settings.ts';
 import { renderSourcePickerScreen, renderSourcesScreen } from './screens/sources.ts';
@@ -29,12 +30,24 @@ import type {
   DashboardResponseSpec,
   DashboardTab,
   OwnerRule,
+  RuleTargetInfo,
   UnlockStatusResponse,
 } from './types.ts';
 
 const AUDIT_PAGE_LIMIT = 100; // number-ok: bounded audit display list
 const PICKER_PAGE_LIMIT = 100; // number-ok: bounded picker page size
 const ITEMS_PAGE_LIMIT = 50; // number-ok: bounded privacy item browser page
+const ITEM_RULES_PAGE_LIMIT = 25; // number-ok: bounded per-item privacy rule page size
+const BROAD_RULE_KINDS = [
+  'source',
+  'account',
+  'conversation',
+  'folder',
+  'label',
+  'tag',
+  'notebook',
+  'person',
+] as const;
 
 function htmlResponse(
   html: string,
@@ -48,10 +61,7 @@ function htmlResponse(
   };
 }
 
-function redirectResponse(
-  location: string,
-  setCookie?: readonly string[],
-): DashboardResponseSpec {
+function redirectResponse(location: string, setCookie?: readonly string[]): DashboardResponseSpec {
   return {
     status: 302,
     headers: {
@@ -117,7 +127,11 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
     req: DashboardRequestContext,
     auth: RequestAuthForward,
   ): Promise<
-    | { readonly unlocked: true; readonly status: UnlockStatusResponse; readonly setCookie?: readonly string[] }
+    | {
+        readonly unlocked: true;
+        readonly status: UnlockStatusResponse;
+        readonly setCookie?: readonly string[];
+      }
     | { readonly unlocked: false; readonly response: DashboardResponseSpec }
   > {
     const res = await client.unlockStatus(auth);
@@ -154,9 +168,39 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
     return { unlocked: true, status: res.data, setCookie: res.setCookie };
   }
 
+  async function fetchOwnerRulesPage(
+    auth: RequestAuthForward,
+    opts: {
+      readonly targetKind?: OwnerRule['target_kind'];
+      readonly limit?: number;
+      readonly cursor?: string;
+    } = {},
+  ): Promise<{
+    readonly rules: readonly OwnerRule[];
+    readonly targetInfo: Readonly<Record<string, RuleTargetInfo>>;
+    readonly nextCursor: string | null;
+  }> {
+    const res = await client.manage(auth, {
+      action: 'privacy',
+      op: 'list_rules',
+      limit: opts.limit ?? PICKER_PAGE_LIMIT,
+      ...(opts.targetKind ? { target_kind: opts.targetKind } : {}),
+      ...(opts.cursor ? { cursor: opts.cursor } : {}),
+    });
+    if (!res.ok || !res.data) return { rules: [], targetInfo: {}, nextCursor: null };
+    const detail = res.data.detail as
+      | { readonly target_info?: Readonly<Record<string, RuleTargetInfo>> }
+      | undefined;
+    return {
+      rules: res.data.rules ?? [],
+      targetInfo: detail?.target_info ?? {},
+      nextCursor: typeof res.data.next_cursor === 'string' ? res.data.next_cursor : null,
+    };
+  }
+
   async function fetchOwnerRules(auth: RequestAuthForward): Promise<readonly OwnerRule[]> {
-    const res = await client.manage(auth, { action: 'privacy', op: 'list_rules', limit: PICKER_PAGE_LIMIT });
-    return res.ok && res.data?.rules ? res.data.rules : [];
+    const page = await fetchOwnerRulesPage(auth, { limit: PICKER_PAGE_LIMIT });
+    return page.rules;
   }
 
   function renderAuthedPage(
@@ -203,11 +247,18 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
 
     // Browser JSON / binary proxy endpoints (CSRF header required)
     if (req.path.startsWith('/dashboard/api/')) {
-      if (req.method !== 'POST') return { status: 405, body: { ok: false, error: { code: 'bad_request', message: 'POST required' } } };
+      if (req.method !== 'POST')
+        return {
+          status: 405,
+          body: { ok: false, error: { code: 'bad_request', message: 'POST required' } },
+        };
       if (!hasCsrfHeader(req)) {
         return {
           status: 403,
-          body: { ok: false, error: { code: 'forbidden', message: 'Missing dashboard CSRF header' } },
+          body: {
+            ok: false,
+            error: { code: 'forbidden', message: 'Missing dashboard CSRF header' },
+          },
         };
       }
 
@@ -243,7 +294,10 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           operation?: Readonly<Record<string, unknown>>;
         };
         if (!body?.operation || typeof body.operation !== 'object') {
-          return { status: 400, body: { ok: false, error: { code: 'bad_request', message: 'Missing operation' } } };
+          return {
+            status: 400,
+            body: { ok: false, error: { code: 'bad_request', message: 'Missing operation' } },
+          };
         }
         return jsonProxyResponse(await client.manage(auth, body.operation));
       }
@@ -260,24 +314,43 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       const approvalMatch = /^\/dashboard\/api\/approvals\/([^/]+)\/decide$/.exec(req.path);
       if (approvalMatch) {
         const approvalId = decodeSegment(approvalMatch[1]!);
-        if (!approvalId) return { status: 400, body: { ok: false, error: { code: 'bad_request', message: 'Invalid approval_id' } } };
+        if (!approvalId)
+          return {
+            status: 400,
+            body: { ok: false, error: { code: 'bad_request', message: 'Invalid approval_id' } },
+          };
         const body = (await req.readJsonBody(DEFAULT_MAX_PROXY_BODY_BYTES)) as {
           decision?: 'approve' | 'deny';
         };
-        const decision = body?.decision === 'approve' || body?.decision === 'deny' ? body.decision : null;
+        const decision =
+          body?.decision === 'approve' || body?.decision === 'deny' ? body.decision : null;
         if (!decision) {
-          return { status: 400, body: { ok: false, error: { code: 'bad_request', message: 'decision must be approve or deny' } } };
+          return {
+            status: 400,
+            body: {
+              ok: false,
+              error: { code: 'bad_request', message: 'decision must be approve or deny' },
+            },
+          };
         }
-        return jsonProxyResponse(await client.decideApproval(auth, approvalId, decision, 'dashboard_touch'));
+        return jsonProxyResponse(
+          await client.decideApproval(auth, approvalId, decision, 'dashboard_touch'),
+        );
       }
 
       const origMatch = /^\/dashboard\/api\/items\/([^/]+)\/original$/.exec(req.path);
       if (origMatch) {
         const itemId = decodeSegment(origMatch[1]!);
-        if (!itemId) return { status: 400, body: { ok: false, error: { code: 'bad_request', message: 'Invalid item_id' } } };
+        if (!itemId)
+          return {
+            status: 400,
+            body: { ok: false, error: { code: 'bad_request', message: 'Invalid item_id' } },
+          };
         const exported = await client.exportOriginal(auth, itemId);
         if (!exported.ok || !exported.data) return jsonProxyResponse(exported);
-        const asciiName = exported.data.filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+        const asciiName = exported.data.filename
+          .replace(/[^\x20-\x7e]/g, '_')
+          .replace(/["\\]/g, '_');
         return {
           status: 200,
           binary: { bytes: exported.data.bytes, contentType: exported.data.contentType },
@@ -300,7 +373,11 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       const st = await client.unlockStatus(auth);
       if (!st.ok || !st.data) {
         return htmlResponse(
-          renderLayout({ title: 'Unavailable', unlocked: false, bodyHtml: '<h1 class="ptitle">Engine unavailable</h1>' }),
+          renderLayout({
+            title: 'Unavailable',
+            unlocked: false,
+            bodyHtml: '<h1 class="ptitle">Engine unavailable</h1>',
+          }),
           503,
         );
       }
@@ -356,16 +433,36 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
     if (req.path === '/') {
       const st = await client.status(auth);
       if (!st.ok || !st.data) {
-        return renderAuthedPage('Home', 'home', gate.status, `<div class="panel err">Could not load status: ${st.errorMessage ?? 'error'}</div>`, gate.setCookie, 502);
+        return renderAuthedPage(
+          'Home',
+          'home',
+          gate.status,
+          `<div class="panel err">Could not load status: ${st.errorMessage ?? 'error'}</div>`,
+          gate.setCookie,
+          502,
+        );
       }
-      return renderAuthedPage('Home', 'home', gate.status, renderHomeScreen(st.data), gate.setCookie);
+      return renderAuthedPage(
+        'Home',
+        'home',
+        gate.status,
+        renderHomeScreen(st.data),
+        gate.setCookie,
+      );
     }
 
     // 2. Sources
     if (req.path === '/sources') {
       const [st, rules] = await Promise.all([client.status(auth), fetchOwnerRules(auth)]);
       if (!st.ok || !st.data) {
-        return renderAuthedPage('Sources', 'sources', gate.status, '<div class="panel err">Could not load sources.</div>', gate.setCookie, 502);
+        return renderAuthedPage(
+          'Sources',
+          'sources',
+          gate.status,
+          '<div class="panel err">Could not load sources.</div>',
+          gate.setCookie,
+          502,
+        );
       }
       return renderAuthedPage(
         'Sources',
@@ -451,11 +548,14 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         );
       }
       if (subTab === 'people') {
-        const res = await client.list(auth, {
-          kind: 'count',
-          group_by: 'person',
-          limit: PICKER_PAGE_LIMIT,
-        });
+        const [res, personRulesPage] = await Promise.all([
+          client.list(auth, {
+            kind: 'count',
+            group_by: 'person',
+            limit: PICKER_PAGE_LIMIT,
+          }),
+          fetchOwnerRulesPage(auth, { targetKind: 'person', limit: PICKER_PAGE_LIMIT }),
+        ]);
         const list =
           res.ok && res.data?.status === 'done'
             ? res.data
@@ -464,13 +564,15 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           'Privacy — People',
           'privacy',
           gate.status,
-          renderPrivacyPeopleTab(list),
+          renderPrivacyPeopleTab({ list, rules: personRulesPage.rules }),
           gate.setCookie,
         );
       }
       if (subTab === 'items') {
         const activeSource = req.query.get('source') ?? '';
         const activeMediaKind = req.query.get('media_kind') ?? '';
+        const activePerson = req.query.get('person') ?? '';
+        const activePersonLabel = req.query.get('person_label') ?? '';
         const cursor = req.query.get('cursor') ?? undefined;
         const [st, listRes] = await Promise.all([
           client.status(auth),
@@ -480,6 +582,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
             limit: ITEMS_PAGE_LIMIT,
             ...(activeSource ? { source: activeSource } : {}),
             ...(activeMediaKind ? { media_kind: activeMediaKind as 'text' } : {}),
+            ...(activePerson ? { person: activePerson } : {}),
             ...(cursor ? { cursor } : {}),
           }),
         ]);
@@ -492,25 +595,73 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           'Privacy — Your items',
           'privacy',
           gate.status,
-          renderPrivacyItemsTab({ list, sources, activeSource, activeMediaKind }),
+          renderPrivacyItemsTab({
+            list,
+            sources,
+            activeSource,
+            activeMediaKind,
+            ...(activePerson ? { activePerson } : {}),
+            ...(activePersonLabel ? { activePersonLabel } : {}),
+          }),
           gate.setCookie,
         );
       }
 
       // Default: Rules
-      const [st, rules] = await Promise.all([client.status(auth), fetchOwnerRules(auth)]);
+      const rawKind = req.query.get('kind');
+      const activeFilter: RuleFilterKind =
+        rawKind === 'sources' ||
+        rawKind === 'chats_folders' ||
+        rawKind === 'people' ||
+        rawKind === 'items'
+          ? rawKind
+          : 'all';
+      const itemCursor =
+        activeFilter === 'items' ? (req.query.get('cursor') ?? undefined) : undefined;
+      const [st, itemRulesPage, ...broadPages] = await Promise.all([
+        client.status(auth),
+        fetchOwnerRulesPage(auth, {
+          targetKind: 'item',
+          limit: ITEM_RULES_PAGE_LIMIT,
+          ...(itemCursor ? { cursor: itemCursor } : {}),
+        }),
+        ...BROAD_RULE_KINDS.map((k) =>
+          fetchOwnerRulesPage(auth, { targetKind: k, limit: PICKER_PAGE_LIMIT }),
+        ),
+      ]);
       const policy = options.getPolicySnapshot?.() ?? {
         secure_send_mode: 'ask_me_first',
         policy_prompt: '',
       };
       if (!st.ok || !st.data) {
-        return renderAuthedPage('Privacy', 'privacy', gate.status, '<div class="panel err">Could not load privacy state.</div>', gate.setCookie, 502);
+        return renderAuthedPage(
+          'Privacy',
+          'privacy',
+          gate.status,
+          '<div class="panel err">Could not load privacy state.</div>',
+          gate.setCookie,
+          502,
+        );
+      }
+      const broadRules: OwnerRule[] = [];
+      const targetInfo: Record<string, RuleTargetInfo> = { ...itemRulesPage.targetInfo };
+      for (const p of broadPages) {
+        broadRules.push(...p.rules);
+        Object.assign(targetInfo, p.targetInfo);
       }
       return renderAuthedPage(
         'Privacy — Rules',
         'privacy',
         gate.status,
-        renderPrivacyRulesTab({ policy, rules, status: st.data }),
+        renderPrivacyRulesTab({
+          policy,
+          broadRules,
+          itemRules: itemRulesPage.rules,
+          targetInfo,
+          activeFilter,
+          nextItemCursor: itemRulesPage.nextCursor,
+          status: st.data,
+        }),
         gate.setCookie,
       );
     }
@@ -522,7 +673,14 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         client.manage(auth, { action: 'doctor' }),
       ]);
       if (!st.ok || !st.data) {
-        return renderAuthedPage('Settings', 'settings', gate.status, '<div class="panel err">Could not load settings.</div>', gate.setCookie, 502);
+        return renderAuthedPage(
+          'Settings',
+          'settings',
+          gate.status,
+          '<div class="panel err">Could not load settings.</div>',
+          gate.setCookie,
+          502,
+        );
       }
       return renderAuthedPage(
         'Settings',

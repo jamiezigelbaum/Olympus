@@ -9,6 +9,25 @@ import type {
   UnlockStatusResponse,
 } from '../types.ts';
 
+function doctorCheckTitle(name: string): string {
+  const map: Readonly<Record<string, string>> = {
+    engine: 'Engine',
+    store: 'Store',
+    surface_tokens: 'Surface tokens',
+    passkeys: 'Passkeys',
+    limits: 'Limits',
+    os_shell_isolation: 'OS shell isolation',
+    journal_clear: 'Secret journal cleanup',
+  };
+  return map[name] ?? name.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
+}
+
+function modelTrustClass(trustKind: string | undefined, hasActive: boolean): string {
+  if (!hasActive) return 'pill warn';
+  if (trustKind === 'local' || trustKind === 'sealed_hardware') return 'pill good';
+  return 'pill';
+}
+
 export function renderSettingsScreen(input: {
   readonly status: StatusResponse;
   readonly unlock: UnlockStatusResponse;
@@ -20,9 +39,9 @@ export function renderSettingsScreen(input: {
   const modelRows = input.status.models
     .map(
       (m) => `<tr>
-        <td><b>${escapeHtml(m.job)}</b></td>
+        <td class="nowrap"><b>${escapeHtml(m.job)}</b></td>
         <td><code>${escapeHtml(m.active?.short_name ?? 'None')}</code></td>
-        <td><span class="pill">${escapeHtml(m.active?.trust_label ?? 'Not configured')}</span></td>
+        <td class="nowrap"><span class="${modelTrustClass(m.active?.trust_kind, Boolean(m.active))}">${escapeHtml(m.active?.trust_label ?? 'Not configured')}</span></td>
         <td style="color:var(--t2)">${escapeHtml(m.reason || 'Configured in models.yaml')}</td>
       </tr>`,
     )
@@ -49,7 +68,7 @@ export function renderSettingsScreen(input: {
       const dot = chk.status === 'ok' ? 'on' : chk.status === 'warn' ? 'attn' : 'bad';
       return `<div class="srow">
         <div class="smain">
-          <div class="stitle"><span class="dot ${dot}" aria-hidden="true"></span><span>${escapeHtml(chk.name)}</span></div>
+          <div class="stitle"><span class="dot ${dot}" aria-hidden="true"></span><span>${escapeHtml(doctorCheckTitle(chk.name))}</span></div>
           <div class="sline">${escapeHtml(chk.message)}</div>
         </div>
       </div>`;
@@ -116,14 +135,14 @@ export function renderSettingsScreen(input: {
     <div class="panel">
       <div class="rowform" style="justify-content:space-between">
         <div>
-          <div style="font-weight:600">Olympus updates</div>
-          <div class="pnote" style="margin:2px 0 0">Check for a newer release or install updates now (Olympus v${escapeHtml(input.status.engine_version)}).</div>
+          <div style="font-weight:600">Olympus version</div>
+          <div class="pnote" style="margin:2px 0 0">Running Olympus v${escapeHtml(input.status.engine_version)}. Check to see if a newer release is published.</div>
         </div>
         <div class="rowform">
           <button class="btn sm" type="button" data-manage-op='${escapeHtml(
             JSON.stringify({ action: 'setup', op: 'check_update' }),
           )}'>Check for updates</button>
-          <button class="btn sm primary" type="button" data-confirm="Install the latest Olympus update now?" data-manage-op='${escapeHtml(
+          <button class="btn sm primary" type="button" hidden data-update-now-btn data-confirm="Install the latest Olympus update now?" data-manage-op='${escapeHtml(
             JSON.stringify({ action: 'setup', op: 'update_now' }),
           )}'>Update now</button>
           <span class="actmsg" role="status"></span>

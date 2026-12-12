@@ -141,6 +141,13 @@ export interface StatusResponse {
   readonly unapproved_limit_raises?: readonly LimitName[];
 }
 
+export interface RuleTargetInfo {
+  readonly label: string;
+  readonly subtitle?: string;
+  readonly source?: string;
+  readonly viewable?: boolean;
+}
+
 export interface DoctorCheck {
   readonly name: string;
   readonly status: 'ok' | 'warn' | 'fail';

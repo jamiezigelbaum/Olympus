@@ -106,7 +106,11 @@ export function selectJobAssignment(
       reason: prefix ? `${prefix}no configured models remain` : 'No models configured for this job',
     };
   }
-  if (!avail || Object.keys(avail).length === 0) {
+  if (
+    !avail ||
+    Object.keys(avail).length === 0 ||
+    chain.every((s) => avail[s.short_name] === undefined)
+  ) {
     const first = chain[0]!;
     return {
       job,
@@ -122,7 +126,11 @@ export function selectJobAssignment(
       const p = skipped.length > 0 ? `Skipped ${skipped.join('; ')}; using ` : 'Reachable: ';
       return { job, chain, active: s, reason: `${prefix}${p}${s.short_name} (${s.trust_label})` };
     }
-    skipped.push(`${s.short_name} (${st?.reason ?? 'unavailable'})`);
+    if (st === undefined) {
+      const p = skipped.length > 0 ? `Skipped ${skipped.join('; ')}; configured ` : 'Configured: ';
+      return { job, chain, active: s, reason: `${prefix}${p}${s.short_name} (${s.trust_label})` };
+    }
+    skipped.push(`${s.short_name} (${st.reason ?? 'unavailable'})`);
   }
   return { job, chain, active: null, reason: `${prefix}No reachable model: ${skipped.join('; ')}` };
 }

@@ -279,6 +279,13 @@ export const DASHBOARD_APP_JS = `(function () {
         return;
       }
       setMsg(msgEl, d.summary || 'Done.', 'ok');
+      if (op.op === 'check_update') {
+        var updBtn = document.querySelector('[data-update-now-btn]');
+        if (updBtn) {
+          var avail = Boolean(d.detail && d.detail.update_available);
+          updBtn.hidden = !avail;
+        }
+      }
       if (d.change_id) {
         showBanner(d.summary || 'Updated.', d.change_id);
       }
@@ -362,6 +369,30 @@ export const DASHBOARD_APP_JS = `(function () {
     for (var i = 0; i < rows.length; i++) {
       var hay = rows[i].getAttribute('data-picker-row') || '';
       rows[i].style.display = !q || hay.indexOf(q) >= 0 ? '' : 'none';
+    }
+  });
+
+  // Live list filter (e.g. Privacy -> People)
+  document.addEventListener('input', function (ev) {
+    var inp = ev.target && ev.target.closest ? ev.target.closest('[data-filter-input]') : null;
+    if (!inp) return;
+    var name = inp.getAttribute('data-filter-input');
+    var list = document.querySelector('[data-filter-list="' + name + '"]');
+    if (!list) return;
+    var q = (inp.value || '').trim().toLowerCase();
+    var rows = list.querySelectorAll('[data-filter-row]');
+    var shown = 0;
+    for (var i = 0; i < rows.length; i++) {
+      var hay = rows[i].getAttribute('data-filter-text') || '';
+      var match = !q || hay.indexOf(q) >= 0;
+      rows[i].style.display = match ? '' : 'none';
+      if (match) shown += 1;
+    }
+    var cnt = document.querySelector('[data-filter-count="' + name + '"]');
+    if (cnt) {
+      cnt.textContent = q
+        ? shown + ' matching of ' + rows.length
+        : 'Showing top ' + rows.length + ' people by indexed activity';
     }
   });
 
