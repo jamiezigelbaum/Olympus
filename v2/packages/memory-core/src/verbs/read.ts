@@ -94,8 +94,8 @@ function buildPayload(
 
 // Account for JSON envelope metadata per formatted message so serialized responses
 // stay safely below typical 64 KiB agent tool-output caps instead of truncating mid-JSON.
-const MESSAGE_ENVELOPE_OVERHEAD_CHARS = 520; // number-ok: approximate FormattedMessage JSON wrapper
-const SAFE_WINDOW_RESPONSE_CHARS = 48_000; // number-ok: headroom under 64 KiB tool result cap
+const MESSAGE_ENVELOPE_OVERHEAD_CHARS = 900; // number-ok: approximate FormattedMessage JSON wrapper
+const SAFE_WINDOW_RESPONSE_CHARS = 44_000; // number-ok: headroom under 64 KiB tool result cap
 
 /** One page-selection function shared by both `read` and `probe` over message windows. */
 function selectBudgetedRows(
