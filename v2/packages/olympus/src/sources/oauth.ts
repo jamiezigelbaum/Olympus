@@ -99,9 +99,12 @@ export function createOAuthCoordinator(
         appKey(descriptor.sourceId, 'client_secret'),
       );
       if (!(await lifecycle.ensureLive(record))) return null;
-      const clientId = idRec?.secret.trim() ?? '';
-      const clientSecret = secretRec?.secret;
-      if (!clientId || (auth.clientAuth !== 'none' && !clientSecret)) {
+      const byoClientId = idRec?.secret.trim() ?? '';
+      const publisherClientId = auth.defaultClientId?.trim() ?? '';
+      const usingPublisher = !byoClientId && publisherClientId.length > 0;
+      const clientId = byoClientId || publisherClientId;
+      const clientSecret = usingPublisher ? undefined : secretRec?.secret;
+      if (!clientId || (!usingPublisher && auth.clientAuth !== 'none' && !clientSecret)) {
         await lifecycle.end(record);
         return { kind: 'owner_step', step: 'app_registration_at_terminal' };
       }
@@ -120,7 +123,10 @@ export function createOAuthCoordinator(
         throw new EngineApiError('bad_request', 'Source sign-in host is not declared.');
       }
 
-      const redirectUri = engineUrl(deps.signInCallbackPath).toString();
+      const redirectUri =
+        usingPublisher && auth.callbackRelayUrl?.trim()
+          ? auth.callbackRelayUrl.trim()
+          : engineUrl(deps.signInCallbackPath).toString();
       const begun = await beginOAuth2(auth, { redirectUri, clientId, limits: deps.limits });
       if (!(await lifecycle.ensureLive(record))) return null;
 

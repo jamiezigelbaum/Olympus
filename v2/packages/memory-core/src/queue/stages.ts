@@ -177,7 +177,7 @@ export async function runJudgeStage(ctx: StageContext): Promise<boolean> {
 }
 
 const BACKGROUND_EMBED_SLICE = 4; // number-ok: keeps each background embed call short so interactive searches preempt at the router lane
-const EMBED_BATCH_MAX_ITEMS = 2; // number-ok: caps CPU-bound embed turns so GPU-bound judge stage is never starved
+const EMBED_BATCH_MAX_ITEMS = 1; // number-ok: 1 item per CPU-bound embed turn so GPU-bound judge stage drains fast
 
 export async function runEmbedStage(ctx: StageContext): Promise<boolean> {
   const items: WorkerEmbedItem[] = (await loadPending(ctx, 'embed', EMBED_BATCH_MAX_ITEMS))

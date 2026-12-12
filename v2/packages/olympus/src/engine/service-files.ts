@@ -42,6 +42,33 @@ export function renderSystemdUserUnit(opts: ServiceFileOptions): string {
   ].join('\n');
 }
 
+export function renderRelaySystemdUserUnit(
+  opts: ServiceFileOptions & { readonly relayUrl?: string },
+): string {
+  const cmd = [opts.execPath, ...(opts.args ?? [])].join(' ');
+  return [
+    '[Unit]',
+    'Description=Olympus Remote MCP Relay Bridge',
+    'After=network-online.target olympus-v2.service',
+    'Wants=olympus-v2.service',
+    '',
+    '[Service]',
+    'Type=simple',
+    `ExecStart=${cmd}`,
+    `Environment="${ENV_DATA_DIR}=${opts.dataDir}"`,
+    `Environment="${ENV_PORT}=${opts.port}"`,
+    ...(opts.relayUrl ? [`Environment="OLYMPUS_RELAY_URL=${opts.relayUrl}"`] : []),
+    'Restart=always',
+    'RestartSec=5',
+    'UMask=0077',
+    'NoNewPrivileges=yes',
+    '',
+    '[Install]',
+    'WantedBy=default.target',
+    '',
+  ].join('\n');
+}
+
 export function renderLaunchdAgentPlist(opts: ServiceFileOptions): string {
   const argsXml = [opts.execPath, ...(opts.args ?? [])]
     .map((a) => `    <string>${escXml(a)}</string>`)

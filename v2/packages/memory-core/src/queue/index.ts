@@ -44,6 +44,7 @@ import { createWorkerSupervisor } from './spawn.ts';
 import { runEmbedStage, runJudgeStage, runScreenStage, type StageContext } from './stages.ts';
 
 const STAGES: readonly WorkStage[] = ['extract', 'screen', 'judge', 'embed'];
+const JUDGE_BURST_TURNS = 8; // number-ok: bursts fast remote/GPU judge batches between slower CPU embed turns
 const THROUGHPUT_WINDOW_MS = 10 * 60 * 1000; // number-ok: 10-minute rolling throughput window
 const THROUGHPUT_MAX_SAMPLES = 256; // number-ok: bounded ring buffer of completion samples per stage
 const MS_PER_MINUTE = 60_000; // number-ok: milliseconds in one minute
@@ -384,7 +385,15 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       let worked = false;
       for (const stageFn of runStageList) {
         if (signal.aborted || state !== 'running') break;
-        if (await stageFn(ctx)) worked = true;
+        if (stageFn === runJudgeStage) {
+          for (let burst = 0; burst < JUDGE_BURST_TURNS; burst += 1) {
+            if (signal.aborted || state !== 'running' || wakeupQueued) break;
+            if (!(await runJudgeStage(ctx))) break;
+            worked = true;
+          }
+        } else if (await stageFn(ctx)) {
+          worked = true;
+        }
       }
       if (signal.aborted || state !== 'running') break;
       if (worked && pace.pauseMs > 0 && !wakeupQueued) {

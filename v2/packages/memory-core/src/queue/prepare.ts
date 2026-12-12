@@ -234,9 +234,11 @@ async function processExtractFile(
   await skipExtract(ctx, item.id, 'unsupported');
 }
 
+const EXTRACT_BATCH_MAX_ITEMS = 2; // number-ok: keeps extract turns short so judge/embed interleave smoothly
+
 export async function runPrepareStage(ctx: StageContext): Promise<boolean> {
   const pending = await ctx.store.nextPendingWork('extract', {
-    limit: ctx.limits.JUDGE_BATCH_SIZE,
+    limit: Math.min(ctx.limits.JUDGE_BATCH_SIZE, EXTRACT_BATCH_MAX_ITEMS),
     now_ms: ctx.nowMs(),
   });
   if (pending.length === 0) return false;
@@ -253,22 +255,21 @@ export async function runPrepareStage(ctx: StageContext): Promise<boolean> {
   );
   if (items.length === 0) return false;
   return withStageFlight(ctx, 'extract', items.length, async () => {
-    const startedAt = ctx.nowMs();
-    let completed = 0;
     for (const item of items) {
+      const itemStarted = ctx.nowMs();
       if (ctx.signal.aborted || item.status !== 'live' || item.extract_status !== 'pending') {
         continue;
       }
       if (item.body_text !== null) {
         await writeExtract(ctx, { item_id: item.id, extract_status: 'ready' });
-        completed += 1;
+        ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
         continue;
       }
       const resolved = await resolveExtractFile(ctx, item, originalsById.get(item.id));
       if (ctx.signal.aborted) break;
       if (resolved.kind === 'skip') {
         await skipExtract(ctx, item.id, resolved.reason);
-        completed += 1;
+        ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
         continue;
       }
       if (resolved.kind === 'retry') {
@@ -281,20 +282,17 @@ export async function runPrepareStage(ctx: StageContext): Promise<boolean> {
           extract_status: 'failed',
           extract_error: resolved.error,
         });
-        completed += 1;
+        ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
         continue;
       }
       try {
         await processExtractFile(ctx, item, resolved.file);
-        completed += 1;
+        ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
       } catch (err) {
         await handleStageErr(ctx, 'extract', [item.id], err);
       } finally {
         await resolved.file.release?.();
       }
-    }
-    if (completed > 0) {
-      ctx.recordCompleted?.('extract', completed, Math.max(1, ctx.nowMs() - startedAt));
     }
   });
 }
