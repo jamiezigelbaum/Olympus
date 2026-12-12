@@ -17,7 +17,7 @@ import { normalizeName } from './format.ts';
 import { getItemsBounded } from './shared.ts';
 
 const RRF_K = 60; // number-ok: standard RRF rank smoothing constant (Cormack et al. 2009)
-const VECTOR_MIN_SIMILARITY = 0.25; // number-ok: cosine floor to drop unrelated semantic tail noise
+const VECTOR_MIN_SIMILARITY = 0.36; // number-ok: cosine floor to drop unrelated semantic tail noise
 const FALLBACK_STOPWORDS = new Set(
   'the and for are but not you all can had her was one our out has his how its may new now old see two way who did get let put say she too use from that this with have been will your what when where which about could would should there their other these those some more most into than then them they also just last look show tell find give list read summarize summary'.split(
     ' ',

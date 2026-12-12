@@ -95,7 +95,7 @@ export async function executeSearch(
   const offset = input.cursor ? decodeSearchCursor(input.cursor, sort) : 0;
 
   const [ret, countRes] = await Promise.all([
-    retrieveCandidates(scope, trimmed, prep.filter, deps, signal),
+    retrieveCandidates(scope, trimmed, prep.filter, deps, signal, { fallbackTerms: true }),
     trimmed
       ? deps.store.countSearchMatches(scope, { query: trimmed, filter: prep.filter })
       : Promise.resolve({ total_matching: 0 as const, facets: EMPTY_FACETS }),
