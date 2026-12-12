@@ -705,7 +705,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
         ? `AND ne.entity_kind IN (${placeholders(entityKinds.length)})`
         : '';
       const kindParams: SqlParam[] = entityKinds ?? [];
-      const rows = tri
+      let rows = tri
         ? db
             .prepare(
               `SELECT ne.entity_kind, ne.target_id, ne.name, ne.source, ne.detail
@@ -728,6 +728,23 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
               ...kindParams,
               fetchLimit,
             );
+      if (rows.length === 0 && tri) {
+        const triTokens = [
+          ...new Set((trimmed.match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => t.length >= 3)),
+        ].slice(0, 6);
+        if (triTokens.length >= 2) {
+          const tokenMatch = triTokens.map((t) => `"${t.replace(/"/g, '""')}"`).join(' ');
+          rows = db
+            .prepare(
+              `SELECT ne.entity_kind, ne.target_id, ne.name, ne.source, ne.detail
+               FROM names_trigram_fts nf
+               CROSS JOIN names_fts_entries ne ON ne.rowid = nf.rowid
+               WHERE names_trigram_fts MATCH ? ${kindSql} LIMIT ?`,
+              'read_names_tri_tok',
+            )
+            .all<NameRow>(fetchLimit, tokenMatch, ...kindParams, fetchLimit);
+        }
+      }
 
       const seen = new Set<string>();
       const raw: {

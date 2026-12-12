@@ -203,9 +203,11 @@ export async function resolveNameCandidates(
   const has = (k: DisambiguationCandidate['kind']) => [...byKey.values()].some((c) => c.kind === k);
 
   if (kinds.includes('conversation') && !has('conversation')) {
-    const { conversations } = await deps.store.listConversations(scope, { limit });
+    const { conversations } = await deps.store.listConversations(scope, {
+      filter: { conversation_query: trimmed },
+      limit,
+    });
     for (const c of conversations) {
-      if (!normalizeName(c.title).includes(qNorm)) continue;
       byKey.set(`conversation:${c.conversation_id}`, {
         kind: 'conversation',
         id: c.conversation_id,
