@@ -260,3 +260,146 @@ test('commitNormalizedBatch enforces junk filtering, real skip mode (with child 
 
     await store.close();
   }));
+
+test('setFolderSyncMode and pruneFilteredItems dry-run and delete junk + skipped-folder items while preserving Secret and clean items', () =>
+  withTempDir('olympus-prune-filtered-', async (dataDir) => {
+    const scope = createElevatedReadScope({
+      maxLevel: LEVEL_SECURE,
+      callerId: 'test-prune-filtered',
+      reason: 'verify-prune-filtered',
+    });
+    const store = await openStore(dataDir, {
+      limits: DEFAULT_LIMITS,
+      secretScreen: createSecretScreen(),
+    });
+    const acct = await store.upsertAccount({
+      source: 'test-drive',
+      part: 'files',
+      external_account_id: 'acct-prune',
+      display_name: 'Test Drive Prune',
+    });
+
+    const workFolder = await store.upsertFolder({
+      account_id: acct.id,
+      external_id: '/Work',
+      name: 'Work',
+      path: '/Work',
+    });
+    const nmFolder = await store.upsertFolder({
+      account_id: acct.id,
+      external_id: '/Work/node_modules/pkg',
+      name: 'pkg',
+      path: '/Work/node_modules/pkg',
+      parent_folder_id: workFolder.id,
+    });
+    const promoParent = await store.upsertFolder({
+      account_id: acct.id,
+      external_id: '/PhotosRaw',
+      name: 'PhotosRaw',
+      path: '/PhotosRaw',
+    });
+    const promoChild = await store.upsertFolder({
+      account_id: acct.id,
+      external_id: '/PhotosRaw/2025',
+      name: '2025',
+      path: '/PhotosRaw/2025',
+      parent_folder_id: promoParent.id,
+    });
+
+    // Seed items directly (simulating legacy pre-filter DB state).
+    const clean = await store.upsertItem({
+      account_id: acct.id,
+      source: 'test-drive',
+      part: 'files',
+      external_id: 'clean-1',
+      folder_ids: [workFolder.id],
+      media_kind: 'document',
+      title: 'budget.md',
+      body_text: 'Annual budget',
+      extract_status: 'ready',
+    });
+    await store.upsertItem({
+      account_id: acct.id,
+      source: 'test-drive',
+      part: 'files',
+      external_id: 'junk-ds-1',
+      folder_ids: [workFolder.id],
+      media_kind: 'document',
+      title: '.DS_Store',
+      extract_status: 'skipped',
+      extract_error: 'no_file',
+    });
+    // Legacy v1-migrated item with empty metadata_json whose path comes from folder_path
+    await store.upsertItem({
+      account_id: acct.id,
+      source: 'test-drive',
+      part: 'files',
+      external_id: 'junk-nm-1',
+      folder_ids: [nmFolder.id],
+      media_kind: 'document',
+      title: 'index.js',
+      body_text: 'module.exports = {}',
+      extract_status: 'ready',
+    });
+    await store.upsertItem({
+      account_id: acct.id,
+      source: 'test-drive',
+      part: 'files',
+      external_id: 'raw-1',
+      folder_ids: [promoChild.id],
+      media_kind: 'image',
+      title: 'IMG_0001.NEF',
+      extract_status: 'skipped',
+      extract_error: 'no_file',
+    });
+    // Secret item inside a skipped folder must NEVER be touched by pruneFilteredItems.
+    const secretItem = await store.upsertItem({
+      account_id: acct.id,
+      source: 'test-drive',
+      part: 'files',
+      external_id: 'secret-raw',
+      folder_ids: [promoChild.id],
+      media_kind: 'document',
+      title: 'seed-phrase.txt',
+      body_text: 'AKIAIOSFODNN7EXAMPLE secret aws key',
+      extract_status: 'ready',
+    });
+    assert.equal(secretItem.tier, 30);
+
+    // Flip /PhotosRaw to 'skip' via findFolderByTarget + setFolderSyncMode
+    const found = await store.findFolderByTarget!({ source: 'test-drive', folder: '/PhotosRaw' });
+    assert.equal(found?.id, promoParent.id);
+    const updated = await store.setFolderSyncMode!(found!.id, 'skip');
+    assert.equal(updated?.sync_mode, 'skip');
+
+    // Dry-run first: must report exact counts without deleting anything
+    const dry = await store.pruneFilteredItems!({ source: 'test-drive', dry_run: true });
+    assert.equal(dry.dry_run, true);
+    assert.equal(dry.matched_skipped_folder_items, 1); // raw-1 (not secret-raw!)
+    assert.equal(dry.matched_junk_items, 2); // junk-ds-1, junk-nm-1
+    assert.equal(dry.deleted_items, 0);
+
+    // Real prune: deletes the 3 matched items, keeps clean-1 untouched
+    const real = await store.pruneFilteredItems!({ source: 'test-drive', dry_run: false });
+    assert.equal(real.dry_run, false);
+    assert.equal(real.deleted_items, 3);
+    assert.equal(real.has_more, false);
+
+    const remaining = await store.listItems(scope, { filter: { account_id: acct.id }, limit: 20 });
+    assert.deepEqual(
+      remaining.items.map((it) => it.id),
+      [clean.item_id],
+    );
+
+    const audit = await store.getIngestionAudit!(scope);
+    assert.equal(audit.accounting_balanced, true);
+    assert.equal(audit.total_live_items, 1);
+    assert.equal(audit.pending_not_in_work_owed, 0);
+    assert.equal(audit.work_owed_not_pending, 0);
+
+    // Flip back to inherit (null)
+    const cleared = await store.setFolderSyncMode!(found!.id, null);
+    assert.equal(cleared?.sync_mode, null);
+
+    await store.close();
+  }));

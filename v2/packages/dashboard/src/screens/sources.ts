@@ -62,7 +62,9 @@ function renderPrivacySelect(input: {
     data-target-id="${escapeHtml(input.targetId)}"${ruleIdAttr}>${opts}</select>`;
 }
 
-function renderConnectorPicker(connectors: readonly StatusAvailableConnector[] | undefined): string {
+function renderConnectorPicker(
+  connectors: readonly StatusAvailableConnector[] | undefined,
+): string {
   if (!connectors || connectors.length === 0) {
     return `<form class="rowform" data-connect-source-form style="margin-bottom:8px">
       <input type="text" name="source" required placeholder="Source ID" autocomplete="off">
@@ -72,10 +74,12 @@ function renderConnectorPicker(connectors: readonly StatusAvailableConnector[] |
   }
 
   const interactive = connectors.filter(
-    (c) => c.auth_kind === 'oauth2' || c.auth_kind === 'custom_session' || c.auth_kind === 'api_key',
+    (c) =>
+      c.auth_kind === 'oauth2' || c.auth_kind === 'custom_session' || c.auth_kind === 'api_key',
   );
   const localOrImport = connectors.filter(
-    (c) => c.auth_kind !== 'oauth2' && c.auth_kind !== 'custom_session' && c.auth_kind !== 'api_key',
+    (c) =>
+      c.auth_kind !== 'oauth2' && c.auth_kind !== 'custom_session' && c.auth_kind !== 'api_key',
   );
 
   const apiKeyDrawers: string[] = [];
@@ -332,6 +336,20 @@ export function renderSourcePickerScreen(input: {
               const rule = folderRules.get(f.folder_id);
               const label = f.path || f.name;
               const filterText = `${label} ${f.grouping_kind}`.toLowerCase();
+              const curSync = f.sync_mode ?? 'inherit';
+              const syncOpts = (
+                [
+                  ['inherit', 'Sync: Default'],
+                  ['full', 'Sync: Full'],
+                  ['names_only', 'Sync: Names only'],
+                  ['skip', 'Sync: Skip'],
+                ] as const
+              )
+                .map(
+                  ([val, text]) =>
+                    `<option value="${val}"${curSync === val ? ' selected' : ''}>${text}</option>`,
+                )
+                .join('');
               return `<div class="srow nodot" data-picker-row="${escapeHtml(filterText)}">
                 <div class="smain">
                   <div class="stitle">
@@ -340,6 +358,7 @@ export function renderSourcePickerScreen(input: {
                   <div class="sline">${formatCount(f.item_count)} items</div>
                 </div>
                 <div class="sact">
+                  <select class="sel sm" data-sync-mode-select data-folder-id="${escapeHtml(f.folder_id)}" aria-label="${escapeHtml(`Sync mode for ${label}`)}">${syncOpts}</select>
                   ${renderPrivacySelect({
                     targetKind: 'folder',
                     targetId: f.folder_id,

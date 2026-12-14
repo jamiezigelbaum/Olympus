@@ -29,6 +29,7 @@ import type {
   ResolvedLimitEntry,
   SearchInput,
   SearchResult,
+  SyncMode,
   TurnFacts,
   VerbOutcome,
 } from '@olympus/memory-core';
@@ -152,6 +153,8 @@ export type ManageSetupOp = {
     | 'disconnect_source'
     | 'delete_source'
     | 'rename_source'
+    | 'set_folder_sync_mode'
+    | 'prune_filtered'
     | 'sync_now'
     | 'open_dashboard_link'
     | 'set_limit'
@@ -179,6 +182,13 @@ export type ManageSetupOp = {
   readonly include_credentials?: boolean;
   readonly ssh_host?: string;
   readonly local_port?: number;
+  readonly folder_id?: string;
+  readonly folder?: string;
+  readonly sync_mode?: SyncMode | 'inherit';
+  readonly include_junk?: boolean;
+  readonly include_skipped_folders?: boolean;
+  readonly dry_run?: boolean;
+  readonly max_items?: number;
 };
 
 export type ManagePeopleOp = {

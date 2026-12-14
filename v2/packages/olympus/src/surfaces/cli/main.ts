@@ -88,11 +88,13 @@ const KNOWN_COMMANDS = new Set([
   'backup',
   'export-all',
   'delete',
+  'folder-mode',
+  'prune',
   'update',
   'tunnel',
 ]);
 const USAGE =
-  'Usage: olympus <setup|sign-in|status|doctor|list|read|search|answer|export|backup|export-all|delete|update|tunnel> [options] [--json]\n';
+  'Usage: olympus <setup|sign-in|status|doctor|list|read|search|answer|export|backup|export-all|delete|folder-mode|prune|update|tunnel> [options] [--json]\n';
 const LIMITS_UNAVAILABLE_NOTE = 'Engine is not answering with limits; defaults are not shown.';
 
 const VERB_HELP: Readonly<
@@ -463,6 +465,77 @@ export async function runCli(
               ...(source ? { source } : {}),
               ...(accountId ? { account_id: accountId } : {}),
               ...(p.bools.get('remove-accounts') ? { remove_accounts: true } : {}),
+            },
+            turn,
+            callId,
+          ),
+          (m) => `${m.summary}\n`,
+        );
+      }
+      case 'folder-mode': {
+        const folderFlag = optStr('folder');
+        const folderId = optStr('folder-id');
+        const folder = folderFlag ?? (folderId ? undefined : p.positionals[0]);
+        const mode = folderFlag || folderId ? p.positionals[0] : p.positionals[1];
+        if ((!folder && !folderId) || !mode) {
+          return {
+            exitCode: 2,
+            stdout: '',
+            stderr:
+              'Usage: olympus folder-mode <folder-or-label> <full|names_only|skip|inherit> [--source <src>] [--account-id <id>]\n',
+          };
+        }
+        if (mode !== 'full' && mode !== 'names_only' && mode !== 'skip' && mode !== 'inherit') {
+          return {
+            exitCode: 2,
+            stdout: '',
+            stderr: `Invalid sync mode "${mode}". Expected one of: full, names_only, skip, inherit.\n`,
+          };
+        }
+        const source = optStr('source');
+        const accountId = optStr('account-id');
+        return finish(
+          await client.manage(
+            {
+              action: 'setup',
+              op: 'set_folder_sync_mode',
+              sync_mode: mode,
+              ...(folderId ? { folder_id: folderId } : { folder }),
+              ...(source ? { source } : {}),
+              ...(accountId ? { account_id: accountId } : {}),
+            },
+            turn,
+            callId,
+          ),
+          (m) => `${m.summary}\n`,
+        );
+      }
+      case 'prune': {
+        const source = optStr('source');
+        const accountId = optStr('account-id');
+        const folderId = optStr('folder-id');
+        const maxItems = flagInt(p, 'max-items');
+        const junkOnly = p.bools.get('junk-only') === true;
+        const skippedOnly = p.bools.get('skipped-folders-only') === true;
+        if (junkOnly && skippedOnly) {
+          return {
+            exitCode: 2,
+            stdout: '',
+            stderr: 'Cannot combine --junk-only and --skipped-folders-only.\n',
+          };
+        }
+        return finish(
+          await client.manage(
+            {
+              action: 'setup',
+              op: 'prune_filtered',
+              ...(source ? { source } : {}),
+              ...(accountId ? { account_id: accountId } : {}),
+              ...(folderId ? { folder_id: folderId } : {}),
+              ...(junkOnly ? { include_junk: true, include_skipped_folders: false } : {}),
+              ...(skippedOnly ? { include_junk: false, include_skipped_folders: true } : {}),
+              ...(p.bools.get('dry-run') ? { dry_run: true } : {}),
+              ...(maxItems !== undefined ? { max_items: maxItems } : {}),
             },
             turn,
             callId,

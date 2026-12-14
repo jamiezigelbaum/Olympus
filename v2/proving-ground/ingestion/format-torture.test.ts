@@ -995,6 +995,35 @@ test(
   () =>
     withTempDir('olympus-torture-doctor-', async (dataDir) => {
       const secretTitle = 'TOP_SECRET_PRIVATE_TITLE_XYZ_987';
+      const seedStore = await openStore(dataDir, {
+        limits: DEFAULT_LIMITS,
+        secretScreen: createSecretScreen(),
+      });
+      const acct = await seedStore.upsertAccount({
+        source: 'dropbox',
+        part: 'files',
+        external_account_id: 'cli-e2e-acct',
+        display_name: 'CLI E2E',
+      });
+      const fSkip = await seedStore.upsertFolder({
+        account_id: acct.id,
+        external_id: '/JunkDump',
+        name: 'JunkDump',
+        path: '/JunkDump',
+      });
+      await seedStore.upsertItem({
+        account_id: acct.id,
+        source: 'dropbox',
+        part: 'files',
+        external_id: 'cli-skip-1',
+        folder_ids: [fSkip.id],
+        media_kind: 'document',
+        title: secretTitle,
+        extract_status: 'skipped',
+        extract_error: 'no_file',
+      });
+      await seedStore.close();
+
       const ctrl: FakeModelControls = { seeCalls: 0, transcribeCalls: 0 };
       const port = await allocateFreePort();
       const engine = await startComposedEngine({
@@ -1043,6 +1072,28 @@ test(
         assert.ok(resFix.stdout.includes('Ingestion audit'));
         assert.ok(resFix.stdout.includes('ingestion.reconciler'));
         assert.ok(formatDoctorPlain(parsed as never).includes('Ingestion audit'));
+
+        // Exercise `folder-mode` and `prune` over /v1/manage on the seeded folder + item.
+        const setMode = await runCli(['folder-mode', '/JunkDump', 'skip', '--source', 'dropbox'], {
+          client,
+        });
+        assert.equal(setMode.exitCode, 0, setMode.stderr);
+        assert.ok(setMode.stdout.includes('skip'));
+
+        const dryPrune = await runCli(['prune', '--source', 'dropbox', '--dry-run', '--json'], {
+          client,
+        });
+        assert.equal(dryPrune.exitCode, 0, dryPrune.stderr);
+        const dryParsed = JSON.parse(dryPrune.stdout) as {
+          detail?: { matched_skipped_folder_items: number; deleted_items: number };
+        };
+        assert.equal(dryParsed.detail?.matched_skipped_folder_items, 1);
+        assert.equal(dryParsed.detail?.deleted_items, 0);
+
+        const realPrune = await runCli(['prune', '--source', 'dropbox', '--json'], { client });
+        assert.equal(realPrune.exitCode, 0, realPrune.stderr);
+        const realParsed = JSON.parse(realPrune.stdout) as { detail?: { deleted_items: number } };
+        assert.equal(realParsed.detail?.deleted_items, 1);
       } finally {
         await engine.stop();
       }

@@ -186,6 +186,22 @@ export const MANAGE_OP_FIELDS: ManageOpFieldTable = Object.freeze({
       disconnect_source: fieldSpec([], ['source', 'account_id']),
       delete_source: fieldSpec([], ['source', 'account_id', 'remove_accounts']),
       rename_source: fieldSpec(['account_id', 'display_name']),
+      set_folder_sync_mode: fieldSpec(
+        ['sync_mode'],
+        ['folder_id', 'folder', 'account_id', 'source', 'sync_mode'],
+      ),
+      prune_filtered: fieldSpec(
+        [],
+        [
+          'source',
+          'account_id',
+          'folder_id',
+          'include_junk',
+          'include_skipped_folders',
+          'dry_run',
+          'max_items',
+        ],
+      ),
       sync_now: fieldSpec([], ['source', 'account_id']),
       open_dashboard_link: fieldSpec([]),
       set_limit: fieldSpec(['limit_name', 'limit_value']),
@@ -353,6 +369,18 @@ function buildManageProperties(sourceIds: readonly string[]): Record<ManageFlatK
     include_credentials: bool('Include encrypted credentials file in backup.'),
     ssh_host: str('SSH host name for server tunnel command.'),
     local_port: int('Local loopback port for SSH tunnel.', 1024), // number-ok: unprivileged TCP port floor
+    folder_id: str('Folder or label ID for set_folder_sync_mode or prune_filtered.'),
+    folder: str('Folder path, label ID, or name for set_folder_sync_mode.'),
+    sync_mode: strEnum(
+      ['full', 'names_only', 'skip', 'inherit'],
+      'Folder or label sync mode (inherit clears explicit override).',
+    ),
+    include_junk: bool('For prune_filtered: include machine-junk files (default true).'),
+    include_skipped_folders: bool(
+      'For prune_filtered: include items under skip-mode folders/labels (default true).',
+    ),
+    dry_run: bool('For prune_filtered: count matched items without deleting.'),
+    max_items: int('For prune_filtered: max items to prune in one call.', 1),
     item: str('Item title.'),
     item_id: priorId('item', 'item'),
     level: {

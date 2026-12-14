@@ -309,6 +309,35 @@ export const DASHBOARD_APP_JS = `(function () {
     });
   });
 
+  // Per-folder / per-label sync mode selector
+  document.addEventListener('change', function (ev) {
+    var sel = ev.target && ev.target.closest ? ev.target.closest('[data-sync-mode-select]') : null;
+    if (!sel) return;
+    var folderId = sel.getAttribute('data-folder-id');
+    var syncMode = sel.value;
+    if (!folderId || !syncMode) return;
+    var row = sel.closest('.sact') || sel.parentElement;
+    var msgEl = row ? row.querySelector('.actmsg') : null;
+    sel.disabled = true;
+    setMsg(msgEl, 'Saving…', '');
+    postJson('/dashboard/api/manage', {
+      operation: {
+        action: 'setup',
+        op: 'set_folder_sync_mode',
+        folder_id: folderId,
+        sync_mode: syncMode,
+      },
+    }).then(function (res) {
+      sel.disabled = false;
+      if (handleErrorRedirect(res)) return;
+      if (!res.ok) {
+        setMsg(msgEl, (res.data && res.data.error && res.data.error.message) || 'Failed', 'error');
+        return;
+      }
+      setMsg(msgEl, 'Saved.', 'ok');
+    });
+  });
+
   // Per-row / per-source privacy selector (R29)
   document.addEventListener('change', function (ev) {
     var sel = ev.target && ev.target.closest ? ev.target.closest('[data-privacy-select]') : null;

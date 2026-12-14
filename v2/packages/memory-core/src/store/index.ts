@@ -7,7 +7,7 @@ import type { Store, StoreDeps } from '../contracts/store.ts';
 import { assertItemSchemaPolicy } from './chunks.ts';
 import { openDatabase } from './driver.ts';
 import { createStoreEntities } from './entities.ts';
-import { readIngestionAudit, reconcileIngestionTx } from './ingestion.ts';
+import { pruneFilteredItemsTx, readIngestionAudit, reconcileIngestionTx } from './ingestion.ts';
 import { createJournalSettler, placeOriginalLocked } from './journal.ts';
 import { deleteSourceDataTx, snapshotStoreTo } from './lifecycle.ts';
 import { readSchemaVersion, runMigrations } from './migrate.ts';
@@ -63,6 +63,9 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
     reconcileIngestion: async () => {
       throw new Error('Cannot reconcileIngestion inside withWriteBatch');
     },
+    pruneFilteredItems: async () => {
+      throw new Error('Cannot pruneFilteredItems inside withWriteBatch');
+    },
     withWriteBatch: async <T>(fn: (tx: Store) => Promise<T>): Promise<T> => {
       if (readonly) throw new Error('Store is read-only');
       return db.runAsyncTransaction(() => fn(txStore));
@@ -107,6 +110,7 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
     renameAccount: guardWrite(entities.renameAccount),
     upsertConversation: guardWrite(entities.upsertConversation),
     upsertFolder: guardWrite(entities.upsertFolder),
+    setFolderSyncMode: guardWrite(entities.setFolderSyncMode),
     upsertPerson: guardWrite(entities.upsertPerson),
     renamePerson: guardWrite(entities.renamePerson),
     upsertIdentity: guardWrite(entities.upsertIdentity),
@@ -143,6 +147,11 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
     reconcileIngestion: guardWrite(async (input) => {
       const result = reconcileIngestionTx(db, limits, input, readonly);
       after();
+      return result;
+    }),
+    pruneFilteredItems: guardWrite(async (input) => {
+      const result = pruneFilteredItemsTx(db, limits, input, journal.settle, readonly);
+      if (!result.dry_run && result.deleted_items > 0) after();
       return result;
     }),
     withWriteBatch: async <T>(fn: (tx: Store) => Promise<T>): Promise<T> => {

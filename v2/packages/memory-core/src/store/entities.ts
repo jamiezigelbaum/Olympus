@@ -309,6 +309,92 @@ export function createStoreEntities(
       return row ?? null;
     },
 
+    async findFolderByTarget(input: {
+      readonly account_id?: string;
+      readonly source?: string;
+      readonly folder: string;
+    }): Promise<Folder | null> {
+      const target = input.folder.trim();
+      if (!target) return null;
+      const byId = db
+        .prepare('SELECT * FROM folders WHERE id = ? LIMIT 1', 'folder_find_id')
+        .get<Folder>(target);
+      if (byId) return byId;
+      const acctId = input.account_id?.trim() || null;
+      const src = input.source?.trim() || null;
+      if (acctId) {
+        return (
+          db
+            .prepare(
+              `SELECT * FROM folders
+                WHERE account_id = ?
+                  AND (external_id = ? OR path = ? OR name = ? OR LOWER(path) = LOWER(?) OR LOWER(external_id) = LOWER(?))
+                ORDER BY CASE
+                  WHEN external_id = ? THEN 0
+                  WHEN path = ? THEN 1
+                  WHEN name = ? THEN 2
+                  ELSE 3
+                END
+                LIMIT 1`,
+              'folder_find_target_acct',
+            )
+            .get<Folder>(acctId, target, target, target, target, target, target, target, target) ??
+          null
+        );
+      }
+      if (src) {
+        return (
+          db
+            .prepare(
+              `SELECT f.* FROM folders f
+                 JOIN accounts a ON a.id = f.account_id
+                WHERE a.source = ?
+                  AND (f.external_id = ? OR f.path = ? OR f.name = ? OR LOWER(f.path) = LOWER(?) OR LOWER(f.external_id) = LOWER(?))
+                ORDER BY CASE
+                  WHEN f.external_id = ? THEN 0
+                  WHEN f.path = ? THEN 1
+                  WHEN f.name = ? THEN 2
+                  ELSE 3
+                END
+                LIMIT 1`,
+              'folder_find_target_src',
+            )
+            .get<Folder>(src, target, target, target, target, target, target, target, target) ??
+          null
+        );
+      }
+      return (
+        db
+          .prepare(
+            `SELECT * FROM folders
+              WHERE external_id = ? OR path = ? OR name = ? OR LOWER(path) = LOWER(?)
+              ORDER BY CASE
+                WHEN external_id = ? THEN 0
+                WHEN path = ? THEN 1
+                WHEN name = ? THEN 2
+                ELSE 3
+              END
+              LIMIT 1`,
+            'folder_find_target_any',
+          )
+          .get<Folder>(target, target, target, target, target, target, target) ?? null
+      );
+    },
+
+    async setFolderSyncMode(folderId: string, syncMode: SyncMode | null): Promise<Folder | null> {
+      if (readonly) throw new Error('Store is read-only');
+      const id = folderId.trim();
+      if (!id) return null;
+      const updated = db
+        .prepare(
+          'UPDATE folders SET sync_mode = ? WHERE id = ? RETURNING *',
+          'folder_set_sync_mode',
+        )
+        .get<Folder>(syncMode, id);
+      if (!updated) return null;
+      return written(updated);
+    },
+
     async resolveFolderSyncModes(
       accountId: string,
       folderIds: readonly string[],

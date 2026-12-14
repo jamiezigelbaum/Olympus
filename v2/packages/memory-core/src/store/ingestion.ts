@@ -1,14 +1,18 @@
 // Ingestion completeness audit and versioned self-healing reconciler.
 // Strictly content-free aggregates and bounded, idempotent SQL transitions.
 
+import { classifyJunkFilePath, classifyJunkFilename } from '../connectors/ingest-filter.ts';
 import type {
   IngestionAuditReport,
   IngestionParkedBucket,
   IngestionReasonBucket,
   IngestionReconcileState,
   IngestionSourceSummary,
+  PruneFilteredItemsInput,
+  PruneFilteredItemsResult,
   ReconcileIngestionInput,
   ReconcileIngestionResult,
+  StoreJournalState,
 } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
 import {
@@ -22,8 +26,10 @@ import {
   type WorkFailureCode,
   type WorkStage,
 } from '../types.ts';
-import type { SqliteDatabase } from './driver.ts';
+import { walkKeysetPages, type SqliteDatabase, type SqlParam } from './driver.ts';
+import { placeholders } from './filters.ts';
 import { parseItemOriginal, parseJsonObject } from './helpers.ts';
+import { runWriteTx } from './write-path.ts';
 
 export const INGESTION_RECONCILER_VERSION = 1;
 const MAX_AUTO_REQUEUE_PER_VERSION = 3; // number-ok: bounded automatic unpark retries per extractor_version
@@ -759,4 +765,227 @@ export function reconcileIngestionTx(
   );
 
   return result;
+}
+
+const PRUNE_MAX_ITEMS_DEFAULT = 50_000; // number-ok: bounded default per prune pass
+const PRUNE_MAX_ITEMS_CAP = 50_000; // number-ok: hard cap per prune transaction to bound SQLite lock time
+const PRUNE_PAGE_SIZE = 2_000; // number-ok: keyset scan page size for pruneFilteredItems
+const PRUNE_DELETE_CHUNK = 500; // number-ok: bound parameter chunk size for DELETE IN (...)
+
+const SKIPPED_FOLDERS_CTE = `
+WITH RECURSIVE skipped_folders(id) AS (
+  SELECT id FROM folders WHERE sync_mode = 'skip'
+  UNION ALL
+  SELECT c.id FROM folders c
+    JOIN skipped_folders s ON c.parent_folder_id = s.id
+   WHERE c.sync_mode IS NULL
+)
+`;
+
+export function pruneFilteredItemsTx(
+  db: SqliteDatabase,
+  _limits: Limits,
+  input: PruneFilteredItemsInput | undefined,
+  settle: () => StoreJournalState,
+  readonly: boolean,
+): PruneFilteredItemsResult {
+  const dryRun = input?.dry_run === true;
+  if (!dryRun && readonly) throw new Error('Store is read-only');
+  const includeJunk = input?.include_junk !== false;
+  const includeSkippedFolders = input?.include_skipped_folders !== false;
+  const source = input?.source?.trim() || null;
+  const accountId = input?.account_id?.trim() || null;
+  const folderId = input?.folder_id?.trim() || null;
+  const maxItems = Math.max(
+    1,
+    Math.min(Math.trunc(input?.max_items ?? PRUNE_MAX_ITEMS_DEFAULT), PRUNE_MAX_ITEMS_CAP),
+  );
+
+  const scopeClauses: string[] = ["i.status = 'live'", 'i.tier != ?'];
+  const scopeParams: SqlParam[] = [LEVEL_SECRET];
+  if (source) {
+    scopeClauses.push('i.source = ?');
+    scopeParams.push(source);
+  }
+  if (accountId) {
+    scopeClauses.push('i.account_id = ?');
+    scopeParams.push(accountId);
+  }
+  if (folderId) {
+    scopeClauses.push(
+      `EXISTS (
+        WITH RECURSIVE sub(id) AS (
+          SELECT ?
+          UNION ALL
+          SELECT c.id FROM folders c JOIN sub s ON c.parent_folder_id = s.id
+        )
+        SELECT 1 FROM item_folders ifd JOIN sub s ON s.id = ifd.folder_id WHERE ifd.item_id = i.id
+      )`,
+    );
+    scopeParams.push(folderId);
+  }
+  const scopeSql = scopeClauses.join(' AND ');
+
+  const matchedIds = new Set<string>();
+  let matchedSkippedFolderItems = 0;
+  let matchedJunkItems = 0;
+  let hasMore = false;
+
+  if (includeSkippedFolders) {
+    const stmt = db.prepare(
+      `${SKIPPED_FOLDERS_CTE}
+       SELECT i.id
+         FROM items i
+        WHERE ${scopeSql}
+          AND i.id > ?
+          AND EXISTS (
+            SELECT 1 FROM item_folders ifd
+              JOIN skipped_folders sf ON sf.id = ifd.folder_id
+             WHERE ifd.item_id = i.id
+          )
+        ORDER BY i.id ASC
+        LIMIT ?`,
+      'prune_scan_skipped_folders',
+    );
+    walkKeysetPages<{ id: string }, string>(
+      stmt,
+      PRUNE_PAGE_SIZE,
+      '',
+      (last) => last.id,
+      (cursor, limit) => [...scopeParams, cursor, limit],
+      (rows) => {
+        for (const row of rows) {
+          if (matchedIds.size >= maxItems) {
+            hasMore = true;
+            return false;
+          }
+          if (!matchedIds.has(row.id)) {
+            matchedIds.add(row.id);
+            matchedSkippedFolderItems += 1;
+          }
+        }
+      },
+    );
+  }
+
+  if (includeJunk && !hasMore) {
+    const stmt = db.prepare(
+      `SELECT i.id, i.media_kind, i.conversation_id, i.parent_item_id, i.title, i.metadata_json, i.original,
+              (SELECT f.path FROM item_folders ifd
+                 JOIN folders f ON f.id = ifd.folder_id
+                WHERE ifd.item_id = i.id AND f.path IS NOT NULL
+                LIMIT 1) AS folder_path
+         FROM items i
+        WHERE ${scopeSql}
+          AND i.id > ?
+          AND i.media_kind != 'email'
+        ORDER BY i.id ASC
+        LIMIT ?`,
+      'prune_scan_junk_files',
+    );
+    walkKeysetPages<
+      {
+        id: string;
+        media_kind: string;
+        conversation_id: string | null;
+        parent_item_id: string | null;
+        title: string | null;
+        metadata_json: string | null;
+        original: string | null;
+        folder_path: string | null;
+      },
+      string
+    >(
+      stmt,
+      PRUNE_PAGE_SIZE,
+      '',
+      (last) => last.id,
+      (cursor, limit) => [...scopeParams, cursor, limit],
+      (rows) => {
+        for (const row of rows) {
+          if (matchedIds.has(row.id)) continue;
+          let isJunk = false;
+          if (row.parent_item_id !== null) {
+            const orig = parseItemOriginal(row.original);
+            const reason = classifyJunkFilename(orig?.filename ?? row.title);
+            isJunk = reason === 'os_junk' || reason === 'lock_file';
+          } else if (row.conversation_id === null) {
+            const meta = parseJsonObject(row.metadata_json ?? undefined);
+            const metaPath = typeof meta.path === 'string' ? meta.path : null;
+            const orig = parseItemOriginal(row.original);
+            const base = row.title ?? orig?.filename ?? null;
+            const candidate =
+              metaPath ??
+              (row.folder_path && base ? `${row.folder_path}/${base}` : (row.folder_path ?? base));
+            isJunk = classifyJunkFilePath(candidate) !== null;
+          }
+          if (!isJunk) continue;
+          if (matchedIds.size >= maxItems) {
+            hasMore = true;
+            return false;
+          }
+          matchedIds.add(row.id);
+          matchedJunkItems += 1;
+        }
+      },
+    );
+  }
+
+  let deletedItems = 0;
+  if (!dryRun && matchedIds.size > 0) {
+    const ids = [...matchedIds];
+    deletedItems = runWriteTx(db, undefined, () => {
+      let total = 0;
+      for (let i = 0; i < ids.length; i += PRUNE_DELETE_CHUNK) {
+        const chunk = ids.slice(i, i + PRUNE_DELETE_CHUNK);
+        const ph = placeholders(chunk.length);
+        db.prepare(
+          `DELETE FROM owner_rules WHERE target_kind = 'item' AND target_id IN (${ph})`,
+          'prune_del_item_rules',
+        ).run(...chunk);
+        const res = db
+          .prepare(`DELETE FROM items WHERE id IN (${ph}) AND tier != ?`, 'prune_del_items')
+          .run(...chunk, LEVEL_SECRET);
+        total += res.changes;
+      }
+      db.prepare(
+        `UPDATE journal_state
+            SET clear_owed_since = COALESCE(clear_owed_since, ?)
+          WHERE id = 1`,
+        'prune_mark_journal',
+      ).run(Date.now());
+      return total;
+    });
+  }
+
+  const journalState =
+    !dryRun && deletedItems > 0
+      ? settle()
+      : (() => {
+          const js = db
+            .prepare('SELECT clear_owed_since FROM journal_state WHERE id = 1', 'prune_get_journal')
+            .get<{ clear_owed_since: number | null }>();
+          const orig = db
+            .prepare('SELECT COUNT(*) AS n FROM originals_owed', 'prune_cnt_orig')
+            .get<{ n: number }>();
+          const media = db
+            .prepare('SELECT COUNT(*) AS n FROM media_owed', 'prune_cnt_media')
+            .get<{ n: number }>();
+          return {
+            clear_owed_since: js?.clear_owed_since ?? null,
+            originals_owed: orig?.n ?? 0,
+            media_owed: media?.n ?? 0,
+          };
+        })();
+
+  return {
+    dry_run: dryRun,
+    matched_junk_items: matchedJunkItems,
+    matched_skipped_folder_items: matchedSkippedFolderItems,
+    deleted_items: deletedItems,
+    has_more: hasMore,
+    originals_owed: journalState.originals_owed,
+    media_owed: journalState.media_owed,
+    clear_owed_since: journalState.clear_owed_since,
+  };
 }

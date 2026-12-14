@@ -55,6 +55,8 @@ const HANDLED_OPS = new Set<ManageSetupOp['op']>([
   'connect_source',
   'disconnect_source',
   'rename_source',
+  'set_folder_sync_mode',
+  'prune_filtered',
   'sync_now',
 ]);
 
@@ -348,6 +350,96 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
     });
   }
 
+  async function handleSetFolderSyncMode(
+    op: ManageSetupOp,
+    tap: TapProof,
+  ): Promise<ManageExecution> {
+    if (tap === 'check') return { status: 'no_tap_needed' };
+    const rawMode = op.sync_mode;
+    if (
+      rawMode !== 'full' &&
+      rawMode !== 'names_only' &&
+      rawMode !== 'skip' &&
+      rawMode !== 'inherit'
+    ) {
+      throw new EngineApiError(
+        'bad_request',
+        'set_folder_sync_mode requires sync_mode of full, names_only, skip, or inherit.',
+      );
+    }
+    if (!deps.store.setFolderSyncMode) {
+      throw new EngineApiError(
+        'engine_unavailable',
+        'Folder sync_mode updates are not supported by store.',
+      );
+    }
+    const rawFolderId = typeof op.folder_id === 'string' ? op.folder_id.trim() : '';
+    const rawFolder = typeof op.folder === 'string' ? op.folder.trim() : '';
+    let folderId = rawFolderId;
+    if (!folderId) {
+      if (!rawFolder) {
+        throw new EngineApiError(
+          'bad_request',
+          'set_folder_sync_mode requires folder_id or folder.',
+        );
+      }
+      if (!deps.store.findFolderByTarget) {
+        throw new EngineApiError('engine_unavailable', 'Folder lookup is not supported by store.');
+      }
+      const found = await deps.store.findFolderByTarget({
+        ...(op.account_id ? { account_id: op.account_id } : {}),
+        ...(op.source ? { source: op.source } : {}),
+        folder: rawFolder,
+      });
+      if (!found) throw new EngineApiError('not_found', `Folder or label not found: ${rawFolder}`);
+      folderId = found.id;
+    }
+    const nextMode = rawMode === 'inherit' ? null : rawMode;
+    const updated = await deps.store.setFolderSyncMode(folderId, nextMode);
+    if (!updated) throw new EngineApiError('not_found', 'Folder not found.');
+    const label = updated.path || updated.name || updated.external_id;
+    const modeLabel = updated.sync_mode ?? 'inherit';
+    return settledSetup(`Set sync mode for "${label}" to ${modeLabel}.`, {
+      detail: {
+        folder_id: updated.id,
+        account_id: updated.account_id,
+        external_id: updated.external_id,
+        name: updated.name,
+        path: updated.path,
+        sync_mode: updated.sync_mode,
+      },
+    });
+  }
+
+  async function handlePruneFiltered(op: ManageSetupOp, tap: TapProof): Promise<ManageExecution> {
+    if (tap === 'check') return { status: 'no_tap_needed' };
+    if (!deps.store.pruneFilteredItems) {
+      throw new EngineApiError(
+        'engine_unavailable',
+        'Filtered item pruning is not supported by store.',
+      );
+    }
+    const res = await deps.store.pruneFilteredItems({
+      ...(op.source ? { source: op.source } : {}),
+      ...(op.account_id ? { account_id: op.account_id } : {}),
+      ...(op.folder_id ? { folder_id: op.folder_id } : {}),
+      ...(op.include_junk !== undefined ? { include_junk: op.include_junk } : {}),
+      ...(op.include_skipped_folders !== undefined
+        ? { include_skipped_folders: op.include_skipped_folders }
+        : {}),
+      ...(op.dry_run !== undefined ? { dry_run: op.dry_run } : {}),
+      ...(op.max_items !== undefined ? { max_items: op.max_items } : {}),
+    });
+    const totalMatched = res.matched_junk_items + res.matched_skipped_folder_items;
+    const more = res.has_more ? ' (more items remain; re-run to continue)' : '';
+    const summary = res.dry_run
+      ? `Dry run: ${totalMatched} item(s) would be pruned (junk=${res.matched_junk_items}, skipped_folders=${res.matched_skipped_folder_items})${more}.`
+      : `Pruned ${res.deleted_items} item(s) (junk=${res.matched_junk_items}, skipped_folders=${res.matched_skipped_folder_items})${more}.`;
+    return settledSetup(summary, {
+      detail: { ...res },
+    });
+  }
+
   const executor: ManageExecutor = {
     handles: (op: ManageOperation) => op.action === 'setup' && HANDLED_OPS.has(op.op),
     async execute(op: ManageOperation, caller: CallerContext, tap: TapProof) {
@@ -360,6 +452,8 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
       if (op.op === 'connect_source') return handleConnect(op, tap);
       if (op.op === 'disconnect_source') return handleDisconnect(op, tap);
       if (op.op === 'rename_source') return handleRenameSource(op, tap);
+      if (op.op === 'set_folder_sync_mode') return handleSetFolderSyncMode(op, tap);
+      if (op.op === 'prune_filtered') return handlePruneFiltered(op, tap);
       return handleSyncNow(op, tap);
     },
   };
@@ -393,11 +487,15 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
       };
 
       await deps.credentialStore.set(credKey, apiKey);
-      let identified: { readonly external_account_id: string; readonly display_name: string } | null =
-        null;
+      let identified: {
+        readonly external_account_id: string;
+        readonly display_name: string;
+      } | null = null;
       try {
-        const runIdentify = async (connector: Connector, ctx: Parameters<NonNullable<Connector['identify']>>[0]) =>
-          connector.identify ? await connector.identify(ctx) : null;
+        const runIdentify = async (
+          connector: Connector,
+          ctx: Parameters<NonNullable<Connector['identify']>>[0],
+        ) => (connector.identify ? await connector.identify(ctx) : null);
         identified = existing
           ? await deps.queue.withConnector(accountId, runIdentify)
           : await deps.queue.withPendingConnector(source, partId, accountId, runIdentify);
@@ -416,7 +514,8 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
         identified?.display_name ||
         existing?.display_name ||
         descriptor.displayName;
-      const externalId = identified?.external_account_id || existing?.external_account_id || accountId;
+      const externalId =
+        identified?.external_account_id || existing?.external_account_id || accountId;
 
       try {
         await deps.store.upsertAccount({
@@ -440,9 +539,9 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
       }
 
       // Trigger initial sync in the background so items start arriving immediately.
-      void deps.queue.requestFreshness({ account_id: accountId, source }, { force: true }).catch(
-        () => undefined,
-      );
+      void deps.queue
+        .requestFreshness({ account_id: accountId, source }, { force: true })
+        .catch(() => undefined);
     });
   }
 

@@ -639,3 +639,24 @@ export interface IngestionAuditReport {
   readonly parked_failures: readonly IngestionParkedBucket[];
   readonly reconcile_state: IngestionReconcileState;
 }
+
+export interface PruneFilteredItemsInput {
+  readonly source?: string;
+  readonly account_id?: string;
+  readonly folder_id?: string;
+  readonly include_junk?: boolean;
+  readonly include_skipped_folders?: boolean;
+  readonly dry_run?: boolean;
+  readonly max_items?: number;
+}
+
+export interface PruneFilteredItemsResult {
+  readonly dry_run: boolean;
+  readonly matched_junk_items: number;
+  readonly matched_skipped_folder_items: number;
+  readonly deleted_items: number;
+  readonly has_more: boolean;
+  readonly originals_owed: number;
+  readonly media_owed: number;
+  readonly clear_owed_since: number | null;
+}

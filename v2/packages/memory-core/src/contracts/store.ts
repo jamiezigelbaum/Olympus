@@ -44,6 +44,8 @@ import type {
   OwnerRuleChange,
   OwnerRuleChangeCheck,
   PendingWorkItem,
+  PruneFilteredItemsInput,
+  PruneFilteredItemsResult,
   ReconcileIngestionInput,
   ReconcileIngestionResult,
   RecordExtractResultInput,
@@ -194,6 +196,7 @@ export interface Store {
   ): Promise<StoreCoverageStats>;
   getIngestionAudit?(scope: ReadScope): Promise<IngestionAuditReport>;
   reconcileIngestion?(input: ReconcileIngestionInput): Promise<ReconcileIngestionResult>;
+  pruneFilteredItems?(input?: PruneFilteredItemsInput): Promise<PruneFilteredItemsResult>;
 
   upsertAccount(input: UpsertAccountInput): Promise<Account>;
   getAccount(accountId: string): Promise<Account | null>;
@@ -207,6 +210,12 @@ export interface Store {
   findConversation(accountId: string, externalId: string): Promise<Conversation | null>;
   upsertFolder(input: UpsertFolderInput): Promise<Folder>;
   findFolder?(accountId: string, externalId: string): Promise<Folder | null>;
+  findFolderByTarget?(input: {
+    readonly account_id?: string;
+    readonly source?: string;
+    readonly folder: string;
+  }): Promise<Folder | null>;
+  setFolderSyncMode?(folderId: string, syncMode: SyncMode | null): Promise<Folder | null>;
   resolveFolderSyncModes?(
     accountId: string,
     folderIds: readonly string[],
