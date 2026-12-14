@@ -209,7 +209,9 @@ describe('Publisher OAuth defaults (relay + Google Desktop)', () => {
       readJsonBody: async () => ({}),
     });
     expect(res.status).toBe(200);
-    expect(seen).toEqual([{ state: 'relay-state-123', code: 'auth-code-456', cookie: 'cookie-val' }]);
+    expect(seen).toEqual([
+      { state: 'relay-state-123', code: 'auth-code-456', cookie: 'cookie-val' },
+    ]);
   });
 
   test('Remote HTTPS dashboardBaseUrl (Tailscale Serve) sets Dropbox relay origin to HTTPS while keeping Google Desktop on loopback', async () => {
@@ -227,16 +229,18 @@ describe('Publisher OAuth defaults (relay + Google Desktop)', () => {
       >,
     );
     expect(dbxStep?.kind).toBe('open_address');
-    expect((dbxStep as { address: string }).address.startsWith(`${tailscaleUrl}/v1/sign-in/open`)).toBe(
-      true,
-    );
+    expect(
+      (dbxStep as { address: string }).address.startsWith(`${tailscaleUrl}/v1/sign-in/open`),
+    ).toBe(true);
     const dbxOpen = await coordinator.openSignIn({
       token: new URL((dbxStep as { address: string }).address).searchParams.get('token') ?? '',
     });
     expect(dbxOpen.kind).toBe('redirect');
     if (dbxOpen.kind === 'redirect') {
       const state = new URL(dbxOpen.location).searchParams.get('state') ?? '';
-      const payload = JSON.parse(Buffer.from(state.split('.')[0]!, 'base64url').toString('utf8')) as {
+      const payload = JSON.parse(
+        Buffer.from(state.split('.')[0]!, 'base64url').toString('utf8'),
+      ) as {
         origin: string;
       };
       expect(payload.origin).toBe(tailscaleUrl);
@@ -246,7 +250,10 @@ describe('Publisher OAuth defaults (relay + Google Desktop)', () => {
     const gmStep = await coordinator.begin(
       gmRec,
       GMAIL_SOURCE_DESCRIPTOR,
-      GMAIL_SOURCE_DESCRIPTOR.auth as Extract<typeof GMAIL_SOURCE_DESCRIPTOR.auth, { kind: 'oauth2' }>,
+      GMAIL_SOURCE_DESCRIPTOR.auth as Extract<
+        typeof GMAIL_SOURCE_DESCRIPTOR.auth,
+        { kind: 'oauth2' }
+      >,
     );
     expect(gmStep?.kind).toBe('open_address');
     const gmOpen = await coordinator.openSignIn({

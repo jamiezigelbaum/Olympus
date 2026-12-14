@@ -146,12 +146,7 @@ describe('SQLite packed 1-bit binary vector blocks + exact float32 rerank', () =
         });
         const queryVec = makeSeededUnitVec(99);
         const alphaVec = makeSeededUnitVec(200);
-        const put = async (
-          accountId: string,
-          source: string,
-          extId: string,
-          vec: Float32Array,
-        ) => {
+        const put = async (accountId: string, source: string, extId: string, vec: Float32Array) => {
           const text = `body ${extId}`;
           const res = await store.upsertItem({
             account_id: accountId,

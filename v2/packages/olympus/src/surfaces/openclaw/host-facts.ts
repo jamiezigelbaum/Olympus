@@ -239,10 +239,7 @@ function collectModelSlotRefs(slot: unknown): string[] | null {
  * strictly to loopback-backed providers (local inference or local verified-enclave proxies).
  * Fails closed on any missing policy, missing provider, or non-loopback endpoint (R21).
  */
-export function verifyOpenClawAgentSecureSlots(
-  openClawConfig: unknown,
-  agentId?: string,
-): boolean {
+export function verifyOpenClawAgentSecureSlots(openClawConfig: unknown, agentId?: string): boolean {
   const id = nonEmpty(agentId);
   if (!id) return false;
   const agent = findAgentConfig(openClawConfig, id);
@@ -284,9 +281,7 @@ export function verifyOpenClawAgentSecureSlots(
     if (!provider || !isLoopbackProviderUrl(provider.baseUrl)) return false;
     const modelPart = ref.slice(slash + 1);
     if (modelPart && modelPart !== '*' && Array.isArray(provider.models)) {
-      const matched = provider.models
-        .map(asObj)
-        .find((m) => m !== null && m.id === modelPart);
+      const matched = provider.models.map(asObj).find((m) => m !== null && m.id === modelPart);
       if (matched && matched.baseUrl !== undefined && !isLoopbackProviderUrl(matched.baseUrl)) {
         return false;
       }

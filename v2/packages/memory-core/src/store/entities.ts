@@ -822,8 +822,8 @@ export function createStoreEntities(
                   fetchLimit,
                 )
             : db
-              .prepare(
-                `WITH cand(item_id, sort_ts) AS (
+                .prepare(
+                  `WITH cand(item_id, sort_ts) AS (
                    SELECT item_id, sort_ts FROM (
                      SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_now
                      WHERE stage = ? AND parked = 0 AND ready_at = 0
@@ -835,16 +835,16 @@ export function createStoreEntities(
                  )
                  SELECT ${cols} FROM cand JOIN items i ON i.id = cand.item_id
                  ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
-                `queue_${stage}`,
-              )
-              .all<Record<string, unknown>>(
-                fetchLimit,
-                stage,
-                fetchLimit,
-                stage,
-                opts.now_ms,
-                fetchLimit,
-              );
+                  `queue_${stage}`,
+                )
+                .all<Record<string, unknown>>(
+                  fetchLimit,
+                  stage,
+                  fetchLimit,
+                  stage,
+                  opts.now_ms,
+                  fetchLimit,
+                );
       for (const r of rows) {
         const id = String(r.id);
         if (!seen.has(id)) {

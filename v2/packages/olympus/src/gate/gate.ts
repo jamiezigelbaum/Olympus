@@ -207,13 +207,19 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
                 metadata: { item_id: itemId },
                 nowMs: now,
               });
-              throw new EngineApiError('approval_required', 'Owner approval required to export Secure item.', {
-                approval_required: approvals.toPromptRef(pending),
-              });
+              throw new EngineApiError(
+                'approval_required',
+                'Owner approval required to export Secure item.',
+                {
+                  approval_required: approvals.toPromptRef(pending),
+                },
+              );
             }
           }
           if (asker.permissions.readCapped) {
-            const unitKey = rec.item.conversation_id ? `conv:${rec.item.conversation_id}` : `item:${rec.item.id}`;
+            const unitKey = rec.item.conversation_id
+              ? `conv:${rec.item.conversation_id}`
+              : `item:${rec.item.id}`;
             const budget = caps.reserveReadUnits(asker, [unitKey], now);
             if (!budget.allowedUnits.has(unitKey)) {
               throw new EngineApiError(
@@ -225,7 +231,10 @@ export function createGateBundle(engine: GateEngineDeps & GateExtraDeps): GateBu
         }
         const fetched = await engine.fetchOriginal(rec);
         if (!fetched) {
-          throw new EngineApiError('not_found', 'Original binary file is not available for this item.');
+          throw new EngineApiError(
+            'not_found',
+            'Original binary file is not available for this item.',
+          );
         }
         const sha256 = createHash('sha256').update(fetched.bytes).digest('hex');
         if (isSecure) {

@@ -216,7 +216,10 @@ describe('OpenClaw R21 per-agent secure slot verification', () => {
       expect(details.secure).toBe(true);
       expect(new Uint8Array(readFileSync(details.saved_path))).toEqual(pdfBytes);
 
-      const escRes = await tool.execute('exp-2', { item_id: 'itm-1', output_path: '../outside.pdf' });
+      const escRes = await tool.execute('exp-2', {
+        item_id: 'itm-1',
+        output_path: '../outside.pdf',
+      });
       expect(escRes.isError).toBe(true);
 
       const protRes = await tool.execute('exp-3', { item_id: 'itm-1', output_path: 'AGENTS.md' });

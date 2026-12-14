@@ -43,7 +43,10 @@ export interface DiagnosticLoggerOptions {
   readonly maxBytes?: number;
 }
 
-function safeSortedKeys(value: unknown, exclude?: ReadonlySet<string>): readonly string[] | undefined {
+function safeSortedKeys(
+  value: unknown,
+  exclude?: ReadonlySet<string>,
+): readonly string[] | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const out: string[] = [];
   for (const key of Object.keys(value as Record<string, unknown>)) {
@@ -72,7 +75,9 @@ export function summarizeRequestShape(body: unknown): {
   };
 }
 
-export function summarizeResponseMetrics(spec: HttpResponseSpec): Pick<
+export function summarizeResponseMetrics(
+  spec: HttpResponseSpec,
+): Pick<
   DiagnosticEntry,
   | 'error_code'
   | 'validation_field'

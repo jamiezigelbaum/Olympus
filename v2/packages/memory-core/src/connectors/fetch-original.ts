@@ -38,7 +38,10 @@ export interface FetchOriginalInput {
 
 function defaultFilename(item: ScopedItem, original: ItemOriginal | null): string {
   const raw = original?.filename?.trim() || item.title?.trim() || item.id;
-  const cleaned = raw.replace(/[\\/\0\r\n]+/g, '_').replace(/^\.+/, '').trim();
+  const cleaned = raw
+    .replace(/[\\/\0\r\n]+/g, '_')
+    .replace(/^\.+/, '')
+    .trim();
   return cleaned || item.id;
 }
 

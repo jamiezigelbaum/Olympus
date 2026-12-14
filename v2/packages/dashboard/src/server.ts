@@ -588,7 +588,9 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           })),
           exceptions: [],
           total_children: flat.length,
-          has_more: Boolean(foldRes.ok && foldRes.data?.status === 'done' && foldRes.data.next_cursor),
+          has_more: Boolean(
+            foldRes.ok && foldRes.data?.status === 'done' && foldRes.data.next_cursor,
+          ),
         };
       }
       const rules = [...convRulesPage.rules, ...folderRulesPage.rules];

@@ -156,7 +156,11 @@ function resolveAgentWorkspace(
   if (Array.isArray(agents.list)) {
     for (const raw of agents.list) {
       const rec = asRecord(raw);
-      if (rec.id === agentId && typeof rec.workspace === 'string' && isAbsolute(rec.workspace.trim())) {
+      if (
+        rec.id === agentId &&
+        typeof rec.workspace === 'string' &&
+        isAbsolute(rec.workspace.trim())
+      ) {
         return rec.workspace.trim();
       }
     }
@@ -170,7 +174,10 @@ async function resolveSafeWorkspaceExportPath(
   filename: string,
 ): Promise<{ readonly absPath: string; readonly relPath: string }> {
   const safeName =
-    filename.replace(/[\\/\0\r\n]+/g, '_').replace(/^\.+/, '').trim() || 'original.bin';
+    filename
+      .replace(/[\\/\0\r\n]+/g, '_')
+      .replace(/^\.+/, '')
+      .trim() || 'original.bin';
   const wsReal = await realpath(workspaceDir);
   let relInput =
     typeof rawOutputPath === 'string' && rawOutputPath.trim().length > 0
@@ -269,12 +276,7 @@ function executeViaClient(
         case 'olympus_manage': {
           const { call_id: initialCallId, ...operation } = args;
           const callId = cid ?? (typeof initialCallId === 'string' ? initialCallId : undefined);
-          return client.manage(
-            operation as unknown as ManageOperation,
-            cleanTurn,
-            callId,
-            signal,
-          );
+          return client.manage(operation as unknown as ManageOperation, cleanTurn, callId, signal);
         }
       }
     },

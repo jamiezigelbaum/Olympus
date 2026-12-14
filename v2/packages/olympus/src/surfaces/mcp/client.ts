@@ -219,7 +219,8 @@ export function createEngineSurfaceClient(
       )) as unknown as VerbOutcome<SurfaceManageResult>,
     manageTyped,
     async exportOriginal(itemId, turn) {
-      const token = options.token ?? (tokenPath !== null ? await readSurfaceToken(tokenPath) : null);
+      const token =
+        options.token ?? (tokenPath !== null ? await readSurfaceToken(tokenPath) : null);
       if (!token) {
         await sendJson<HealthResponse>('GET', ENGINE_V1_ROUTES.health, undefined, null);
         throw new EngineApiError({
@@ -229,12 +230,9 @@ export function createEngineSurfaceClient(
         });
       }
       const path = ENGINE_V1_ROUTES.itemOriginal.replace(':item_id', encodeURIComponent(itemId));
-      return transportBinary(
-        { baseUrl, fetchFn, bearerToken: token },
-        'POST',
-        path,
-        { turn: sanitizeTurnFacts(turn) },
-      );
+      return transportBinary({ baseUrl, fetchFn, bearerToken: token }, 'POST', path, {
+        turn: sanitizeTurnFacts(turn),
+      });
     },
     async decideApproval({ approval_id, decision, channel }) {
       const path = ENGINE_V1_ROUTES.approvalDecide.replace(

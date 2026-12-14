@@ -511,7 +511,9 @@ export function renderSourcePickerScreen(input: {
   const rowsHtml =
     tree.folders.length === 0
       ? `<div class="frow frow-empty"><span class="fmeta">${
-          cur ? 'No subfolders inside this folder.' : 'No folders or labels indexed for this source.'
+          cur
+            ? 'No subfolders inside this folder.'
+            : 'No folders or labels indexed for this source.'
         }</span></div>`
       : tree.folders
           .map((node) =>

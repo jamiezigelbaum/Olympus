@@ -15,7 +15,8 @@ const MAX_FORM_BODY_BYTES = 8_192; // number-ok: consent POST body ceiling
 const CSRF_BYTES = 24; // number-ok: 192-bit single-use CSRF token
 
 const CHATGPT_CODEX_CLIENT_ID = 'https://chatgpt.com/oauth/codex/client.json';
-const CHATGPT_CLIENT_RE = /^https:\/\/chatgpt\.com\/oauth\/(?:[A-Za-z0-9_-]{1,128}\/)?client\.json$/;
+const CHATGPT_CLIENT_RE =
+  /^https:\/\/chatgpt\.com\/oauth\/(?:[A-Za-z0-9_-]{1,128}\/)?client\.json$/;
 const CHATGPT_REDIRECT_RE = /^https:\/\/chatgpt\.com\/connector\/oauth\/([A-Za-z0-9_-]{1,128})$/;
 const CHATGPT_STABLE_REDIRECT = 'https://chatgpt.com/connector_platform_oauth_redirect';
 const CLAUDE_CLIENT_ID = 'https://claude.ai/oauth/mcp-oauth-client-metadata';

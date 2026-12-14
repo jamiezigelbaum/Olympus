@@ -233,7 +233,9 @@ describe('Option A drill-down folder picker', () => {
           body: JSON.stringify({ operation: { action: 'status' } }),
         })
       ).json()) as { data?: { sources?: Array<{ account_id: string; source: string }> } };
-      const accountId = stJson.data!.sources!.find((s) => s.source === TEST_DRIVE_SOURCE)!.account_id;
+      const accountId = stJson.data!.sources!.find(
+        (s) => s.source === TEST_DRIVE_SOURCE,
+      )!.account_id;
 
       await fetch(`${base}/dashboard/api/manage`, {
         method: 'POST',
@@ -272,8 +274,9 @@ describe('Option A drill-down folder picker', () => {
       const treeApiJson = (await treeApiRes.json()) as {
         detail?: { tree?: { folders: Array<{ folder_id: string; name: string }> } };
       };
-      const projectsId = treeApiJson.detail!.tree!.folders.find((f) => f.name === '1 Projects')!
-        .folder_id;
+      const projectsId = treeApiJson.detail!.tree!.folders.find(
+        (f) => f.name === '1 Projects',
+      )!.folder_id;
 
       // 2. Drill into '1 Projects' -> shows breadcrumbs, Back button, "This folder" bar, and 'Alpha'
       const lvl1Res = await fetch(
@@ -302,7 +305,9 @@ describe('Option A drill-down folder picker', () => {
       const alphaTreeJson = (await alphaTreeRes.json()) as {
         detail?: { tree?: { folders: Array<{ folder_id: string; name: string }> } };
       };
-      const alphaId = alphaTreeJson.detail!.tree!.folders.find((f) => f.name === 'Alpha')!.folder_id;
+      const alphaId = alphaTreeJson.detail!.tree!.folders.find(
+        (f) => f.name === 'Alpha',
+      )!.folder_id;
 
       const lvl2Res = await fetch(
         `${base}/sources/${encodeURIComponent(accountId)}/picker?view=folders&parent=${encodeURIComponent(alphaId)}`,

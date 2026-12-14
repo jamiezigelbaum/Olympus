@@ -170,7 +170,11 @@ export async function executeSearch(
   const facetSortValue = (v: number | `${number}+`): number =>
     typeof v === 'number' ? v : Number.parseInt(v, 10) + 1;
   const mergeFacetFloor = (
-    base: readonly { readonly key: string; readonly label: string; readonly count: number | `${number}+` }[],
+    base: readonly {
+      readonly key: string;
+      readonly label: string;
+      readonly count: number | `${number}+`;
+    }[],
     counts: ReadonlyMap<string, number>,
   ) => {
     if (counts.size === 0) return base;

@@ -37,7 +37,9 @@ export interface StageContext {
   readonly recordFailure: (itemId: string, stage: WorkStage, err: unknown) => Promise<void>;
   readonly onPreempted: () => void;
   readonly batchLimit?: () => number;
-  readonly pickNextEmbedPending?: (limit: number) => Promise<readonly { readonly item_id: string }[]>;
+  readonly pickNextEmbedPending?: (
+    limit: number,
+  ) => Promise<readonly { readonly item_id: string }[]>;
 }
 
 export async function loadPending(

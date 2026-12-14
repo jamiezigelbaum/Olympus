@@ -119,7 +119,11 @@ describe('answer small-filter fast path', () => {
         },
       );
 
-      assert.equal(ftsCalled, 0, 'small-filter fast path must bypass full-corpus FTS/vector search');
+      assert.equal(
+        ftsCalled,
+        0,
+        'small-filter fast path must bypass full-corpus FTS/vector search',
+      );
       assert.equal(res.answer, 'Summary ready.');
       const sentIds = new Set(seenEvidence.map((e) => e.item_id));
       assert.equal(sentIds.size, 3);

@@ -117,14 +117,17 @@ export const DASHBOARD_SECURITY_HEADERS: Readonly<Record<string, string>> = Obje
     "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
 });
 
-const TABS: readonly { readonly id: DashboardTab; readonly label: string; readonly href: string }[] =
-  [
-    { id: 'home', label: 'Home', href: '/' },
-    { id: 'sources', label: 'Sources', href: '/sources' },
-    { id: 'privacy', label: 'Privacy', href: '/privacy' },
-    { id: 'settings', label: 'Settings', href: '/settings' },
-    { id: 'advanced', label: 'Advanced', href: '/advanced' },
-  ];
+const TABS: readonly {
+  readonly id: DashboardTab;
+  readonly label: string;
+  readonly href: string;
+}[] = [
+  { id: 'home', label: 'Home', href: '/' },
+  { id: 'sources', label: 'Sources', href: '/sources' },
+  { id: 'privacy', label: 'Privacy', href: '/privacy' },
+  { id: 'settings', label: 'Settings', href: '/settings' },
+  { id: 'advanced', label: 'Advanced', href: '/advanced' },
+];
 
 export interface LayoutOptions {
   readonly title: string;

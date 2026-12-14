@@ -217,7 +217,9 @@ function buildContainerFilterSql(
       params.push(...pred.params);
     } else {
       const pred = folderMatchPredicate(filter.folder, 'fld');
-      clauses.push(`EXISTS (SELECT 1 FROM folders fld WHERE fld.account_id = ${alias}.id AND ${pred.clause})`);
+      clauses.push(
+        `EXISTS (SELECT 1 FROM folders fld WHERE fld.account_id = ${alias}.id AND ${pred.clause})`,
+      );
       params.push(...pred.params);
     }
   }

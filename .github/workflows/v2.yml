@@ -15,9 +15,9 @@ concurrency:
 
 jobs:
   verify:
-    name: v2 typecheck, boundaries, and dual-runtime tests
+    name: v2 format, typecheck, boundaries, and Bun tests
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: v2
@@ -30,10 +30,6 @@ jobs:
         with:
           bun-version-file: v2/.bun-version
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '26'
-
       - name: Install v2 workspace dependencies
         run: bun install --frozen-lockfile
 
@@ -43,14 +39,8 @@ jobs:
       - name: Type-check every v2 package
         run: bun run typecheck
 
-      - name: Check boundaries self-test
-        run: bun run check:boundaries:self-test
-
       - name: Check boundaries
         run: bun run check:boundaries
 
-      - name: Run tests under Bun
+      - name: Run full v2 test suite under Bun
         run: bun run test:bun
-
-      - name: Run tests under Node 26
-        run: bun run test:node

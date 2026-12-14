@@ -176,7 +176,10 @@ function formatOutcome(
     const withheld = searchOutcome.hits.filter(isContentWithheldHit);
     if (withheld.length > 0) {
       const notice = withheld
-        .map((h) => `Item ${h.item_id} (${h.title ?? '(untitled)'}): Confidential, needs your approval.`)
+        .map(
+          (h) =>
+            `Item ${h.item_id} (${h.title ?? '(untitled)'}): Confidential, needs your approval.`,
+        )
         .join('\n');
       return {
         content: [

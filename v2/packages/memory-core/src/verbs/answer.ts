@@ -248,7 +248,8 @@ export async function executeAnswer(
     if (input.deep_read) {
       const maxSections = deps.limits.DEEP_READ_MAX_SECTIONS;
       const isMultiItemBroad =
-        readableCount > 1 && !(selection.kind === 'filter' && selection.conversationId !== undefined);
+        readableCount > 1 &&
+        !(selection.kind === 'filter' && selection.conversationId !== undefined);
       const perItemSectionCap = isMultiItemBroad
         ? Math.max(2, Math.floor(maxSections / Math.min(readableCount, 8))) // number-ok: fair per-item share across broad multi-item deep_read
         : maxSections;
@@ -319,7 +320,8 @@ export async function executeAnswer(
       if (deepSections >= maxSections || remaining <= deps.limits.CHUNK_TARGET_CHARS) break;
     } else if (c.chunk_text ?? item.body_text) {
       const raw = (c.chunk_text ?? item.body_text)!;
-      const capped = fairItemCap !== null && raw.length > fairItemCap ? raw.slice(0, fairItemCap) : raw;
+      const capped =
+        fairItemCap !== null && raw.length > fairItemCap ? raw.slice(0, fairItemCap) : raw;
       if (!pushChunk(item, c.chunk_text ? c.start_char : 0, capped)) break;
     }
   }

@@ -257,9 +257,9 @@ runConnectorConformance(() => {
         expect(baseline.handle.emittedBatches).toHaveLength(1);
         expect(overridden.handle.emittedBatches.length).toBeGreaterThan(1);
         expect(overridden.handle.emittedBatches.every((b) => b.items.length <= 2)).toBe(true);
-        expect(
-          overridden.handle.emittedBatches.every((b) => (b.folders?.length ?? 0) <= 2),
-        ).toBe(true);
+        expect(overridden.handle.emittedBatches.every((b) => (b.folders?.length ?? 0) <= 2)).toBe(
+          true,
+        );
         expect(overridden.handle.committedCursors).toHaveLength(1);
       },
     },
@@ -606,7 +606,11 @@ describe('Local Files connector semantics', () => {
         }),
       });
       const r1 = await localFilesConnector.sync(unconfigured.ctx);
-      expect(r1).toEqual({ outcome: 'ok', items_emitted: 0, message: 'No local folders configured' });
+      expect(r1).toEqual({
+        outcome: 'ok',
+        items_emitted: 0,
+        message: 'No local folders configured',
+      });
 
       // Case 2: run('scan') reports {"status":"no_roots"} and spool/ is empty -> idle ok.
       mkdirSync(join(helperDir, 'spool'), { recursive: true });
@@ -618,7 +622,11 @@ describe('Local Files connector semantics', () => {
         }),
       });
       const r2 = await localFilesConnector.sync(idleJson.ctx);
-      expect(r2).toEqual({ outcome: 'ok', items_emitted: 0, message: 'No local folders configured' });
+      expect(r2).toEqual({
+        outcome: 'ok',
+        items_emitted: 0,
+        message: 'No local folders configured',
+      });
 
       // Case 3: run('scan') returns transient -> propagates transient.
       const transientHandle = createScriptedConnectorContext('local-files', {
@@ -701,7 +709,9 @@ describe('Local Files connector semantics', () => {
         },
       };
 
-      await expect(localFilesConnector.sync(failingCtx)).rejects.toThrow('simulated commit failure');
+      await expect(localFilesConnector.sync(failingCtx)).rejects.toThrow(
+        'simulated commit failure',
+      );
       expect(existsSync(join(spoolDir, '0001.jsonl'))).toBe(true);
       expect(existsSync(join(spoolDir, 'blobs', 'doc.pdf'))).toBe(true);
       expect(handle.localCalls.some((c) => c.kind === 'remove')).toBe(false);

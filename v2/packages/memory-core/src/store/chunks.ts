@@ -291,7 +291,12 @@ export function writeChunksForItem(
           cid,
         );
         if (chunk.embedding) {
-          syncChunkVecBinary(db, Number(existing[idx]!._rowid), chunk.index_version, chunk.embedding);
+          syncChunkVecBinary(
+            db,
+            Number(existing[idx]!._rowid),
+            chunk.index_version,
+            chunk.embedding,
+          );
         }
         delMembers.run(cid);
         for (const memberId of validation.memberLists[idx]!) {
@@ -343,7 +348,12 @@ export function writeChunksForItem(
         now,
       );
       if (chunk.embedding) {
-        syncChunkVecBinary(db, Number(inserted.lastInsertRowid), chunk.index_version, chunk.embedding);
+        syncChunkVecBinary(
+          db,
+          Number(inserted.lastInsertRowid),
+          chunk.index_version,
+          chunk.embedding,
+        );
       }
       for (const memberId of validation.memberLists[idx]!) {
         insMember.run(cid, memberId);

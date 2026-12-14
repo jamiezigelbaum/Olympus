@@ -409,7 +409,9 @@ describe('@olympus/relay-bridge (M5)', () => {
         const meta = await fetch(`${base}/.well-known/oauth-authorization-server`);
         expect(meta.status).toBe(200);
         const metaJson = (await meta.json()) as { authorization_endpoint: string };
-        expect(metaJson.authorization_endpoint).toBe('https://mcp.olympusplugin.ai/connect/authorize');
+        expect(metaJson.authorization_endpoint).toBe(
+          'https://mcp.olympusplugin.ai/connect/authorize',
+        );
 
         const verifier = 'consent-pkce-verifier-0123456789abcdefghijk';
         const challenge = createHash('sha256').update(verifier).digest('base64url');

@@ -6,10 +6,7 @@ import {
   EngineUnavailableError,
   transportJson,
 } from '../../src/surfaces/http-client.ts';
-import {
-  ENGINE_UNAVAILABLE_MESSAGE,
-  REFUSAL_MESSAGES,
-} from '../../src/surfaces/openclaw/http.ts';
+import { ENGINE_UNAVAILABLE_MESSAGE, REFUSAL_MESSAGES } from '../../src/surfaces/openclaw/http.ts';
 
 describe('model_error HTTP 502 mapping', () => {
   test('OpenClaw fixedMessages client reports model_error instead of engine unavailable', async () => {

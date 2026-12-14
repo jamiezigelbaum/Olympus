@@ -414,10 +414,7 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
     });
   }
 
-  async function handleListFolderTree(
-    op: ManageSetupOp,
-    tap: TapProof,
-  ): Promise<ManageExecution> {
+  async function handleListFolderTree(op: ManageSetupOp, tap: TapProof): Promise<ManageExecution> {
     if (tap === 'check') return { status: 'no_tap_needed' };
     const accountId = typeof op.account_id === 'string' ? op.account_id.trim() : '';
     if (!accountId) {

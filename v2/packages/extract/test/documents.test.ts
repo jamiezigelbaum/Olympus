@@ -9,7 +9,9 @@ import {
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 
-function makeMinimalZip(files: readonly { readonly name: string; readonly content: string }[]): Buffer {
+function makeMinimalZip(
+  files: readonly { readonly name: string; readonly content: string }[],
+): Buffer {
   const localParts: Buffer[] = [];
   const cdParts: Buffer[] = [];
   let offset = 0;

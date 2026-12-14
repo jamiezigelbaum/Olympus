@@ -510,8 +510,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
       const scanParams: SqlParam[] = [];
       const indexedTitle = Boolean(parts.titleSql && parts.titleTrigramExpr);
       const useUnionDrive =
-        Boolean(parts.ftsExpr || parts.titleOrFolderSql) &&
-        (!parts.titleSql || indexedTitle);
+        Boolean(parts.ftsExpr || parts.titleOrFolderSql) && (!parts.titleSql || indexedTitle);
       if (parts.ftsExpr) {
         cteParts.push(
           `fts_items(item_id) AS MATERIALIZED (
@@ -728,12 +727,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
                WHERE fold_text(ne.name) LIKE ? ESCAPE '\\' ${kindSql} LIMIT ?`,
               'read_names_like',
             )
-            .all<NameRow>(
-              fetchLimit,
-              `%${escapeLike(folded)}%`,
-              ...kindParams,
-              fetchLimit,
-            );
+            .all<NameRow>(fetchLimit, `%${escapeLike(folded)}%`, ...kindParams, fetchLimit);
       if (rows.length === 0 && tri) {
         const triTokens = [
           ...new Set((trimmed.match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => t.length >= 3)),

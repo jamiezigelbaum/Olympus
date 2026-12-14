@@ -303,7 +303,8 @@ export async function executeRead(
           });
       if (input.order !== undefined || input.cursor !== undefined) {
         const limitTarget = windowLimit();
-        const sort: ListSort = input.order === 'oldest_first' ? 'oldest_authored' : 'newest_authored';
+        const sort: ListSort =
+          input.order === 'oldest_first' ? 'oldest_authored' : 'newest_authored';
         const selected: SelectedPage = { rows: [], usedChars: 0, firstTruncated: false };
         const convFilter = { conversation_id: target.conversation_id };
         let cursor = input.cursor;

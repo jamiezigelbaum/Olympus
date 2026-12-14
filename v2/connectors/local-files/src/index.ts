@@ -7,31 +7,41 @@ import { HANDOVER, normalizeSpoolBatch, parseJsonObj, str } from './normalize.ts
 const PART = 'files';
 const NO_ROOTS = 'No local folders configured';
 
-export const LOCAL_FILES_SOURCE_DESCRIPTOR: M.SourceDescriptor =
-  Object.freeze<M.SourceDescriptor>({
-    sourceId: 'local-files',
-    displayName: 'Local Files',
-    logoSvg:
-      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">' +
-      '<path stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" ' +
-      'd="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2h8.5A1.5 1.5 0 0 1 21 8.5v9A1.5 1.5 0 0 1 19.5 19' +
-      'h-15A1.5 1.5 0 0 1 3 17.5v-11Z"/></svg>',
-    auth: { kind: 'none' },
-    capabilities: { folders: true, conversations: false, labels: false, senders: false, media: true, children: false },
-    ruleGroupings: ['source', 'account', 'folder', 'item'],
-    parts: [
-      {
-        partId: PART,
-        displayName: 'Files',
-        recordKind: 'document',
-        freshness: { mode: 'on_ask', scheduledIntervalLimit: 'SYNC_INTERVAL_FREQUENT_MS' },
-        costModel: { kind: 'free' },
-      },
-    ],
-    local: { helper: 'local-files-scanner', handover: HANDOVER },
-  });
+export const LOCAL_FILES_SOURCE_DESCRIPTOR: M.SourceDescriptor = Object.freeze<M.SourceDescriptor>({
+  sourceId: 'local-files',
+  displayName: 'Local Files',
+  logoSvg:
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">' +
+    '<path stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" ' +
+    'd="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2h8.5A1.5 1.5 0 0 1 21 8.5v9A1.5 1.5 0 0 1 19.5 19' +
+    'h-15A1.5 1.5 0 0 1 3 17.5v-11Z"/></svg>',
+  auth: { kind: 'none' },
+  capabilities: {
+    folders: true,
+    conversations: false,
+    labels: false,
+    senders: false,
+    media: true,
+    children: false,
+  },
+  ruleGroupings: ['source', 'account', 'folder', 'item'],
+  parts: [
+    {
+      partId: PART,
+      displayName: 'Files',
+      recordKind: 'document',
+      freshness: { mode: 'on_ask', scheduledIntervalLimit: 'SYNC_INTERVAL_FREQUENT_MS' },
+      costModel: { kind: 'free' },
+    },
+  ],
+  local: { helper: 'local-files-scanner', handover: HANDOVER },
+});
 
-const syncErr = (res: M.ConnectorLocalFailure, items_emitted: number, skipped: number): M.ConnectorSyncResult => ({
+const syncErr = (
+  res: M.ConnectorLocalFailure,
+  items_emitted: number,
+  skipped: number,
+): M.ConnectorSyncResult => ({
   outcome: res.outcome,
   items_emitted,
   message: res.message,
@@ -40,7 +50,9 @@ const syncErr = (res: M.ConnectorLocalFailure, items_emitted: number, skipped: n
 
 const isNoRootsOutput = (output: string): boolean => {
   const p = parseJsonObj(output);
-  return Boolean(p && (p.no_roots === true || p.configured === false || str(p.status) === 'no_roots'));
+  return Boolean(
+    p && (p.no_roots === true || p.configured === false || str(p.status) === 'no_roots'),
+  );
 };
 
 export function createLocalFilesHelperTable(binDir: string) {
@@ -67,7 +79,11 @@ export function createLocalFilesConnector(): M.Connector {
     },
     async sync(ctx) {
       if (ctx.partId && ctx.partId !== PART) {
-        return { outcome: 'item_bad', items_emitted: 0, message: `Unsupported part: ${ctx.partId}` };
+        return {
+          outcome: 'item_bad',
+          items_emitted: 0,
+          message: `Unsupported part: ${ctx.partId}`,
+        };
       }
       const local = ctx.local;
       if (!local) return { outcome: 'item_bad', items_emitted: 0, message: 'Missing ctx.local' };
@@ -115,7 +131,11 @@ export function createLocalFilesConnector(): M.Connector {
 
         const norm = normalizeSpoolBatch(readRes.bytes, partId, maxExtractBytes, ctx.nowMs());
         if (!norm) {
-          return syncErr({ outcome: 'item_bad', message: `Invalid local-files batch: ${file}` }, total, skipped);
+          return syncErr(
+            { outcome: 'item_bad', message: `Invalid local-files batch: ${file}` },
+            total,
+            skipped,
+          );
         }
         skipped += norm.skipped;
 
@@ -134,7 +154,12 @@ export function createLocalFilesConnector(): M.Connector {
           await ctx.emit({
             ...(off === 0 && remFolders.length > 0 ? { folders: remFolders } : {}),
             items: slice,
-            ...(isLast ? { cursor: { last_scan_ms: Math.trunc(ctx.nowMs()), last_batch: file }, done: fi === files.length - 1 } : {}),
+            ...(isLast
+              ? {
+                  cursor: { last_scan_ms: Math.trunc(ctx.nowMs()), last_batch: file },
+                  done: fi === files.length - 1,
+                }
+              : {}),
           });
           total += slice.length;
         }
@@ -146,7 +171,11 @@ export function createLocalFilesConnector(): M.Connector {
         }
       }
 
-      return { outcome: 'ok', items_emitted: total, ...(skipped ? { items_skipped: skipped } : {}) };
+      return {
+        outcome: 'ok',
+        items_emitted: total,
+        ...(skipped ? { items_skipped: skipped } : {}),
+      };
     },
   };
 }

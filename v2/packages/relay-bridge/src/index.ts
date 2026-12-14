@@ -27,7 +27,10 @@ export interface CreateRelayBridgeOptions {
   readonly serverVersion?: string;
   readonly createSocket?: (url: string) => RelaySocketLike;
   readonly pingIntervalMs?: number;
-  readonly onStateChange?: (state: import('./tunnel.ts').RelayBridgeState, detail?: string | null) => void;
+  readonly onStateChange?: (
+    state: import('./tunnel.ts').RelayBridgeState,
+    detail?: string | null,
+  ) => void;
   readonly nowMs?: () => number;
 }
 

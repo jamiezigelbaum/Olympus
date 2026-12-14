@@ -63,7 +63,14 @@ function makeFixtureConnector(): Connector {
     },
     async sync(ctx) {
       await ctx.emit({
-        folders: [{ external_id: 'fld-1', grouping_kind: 'folder', name: 'General Docs', path: '/General Docs' }],
+        folders: [
+          {
+            external_id: 'fld-1',
+            grouping_kind: 'folder',
+            name: 'General Docs',
+            path: '/General Docs',
+          },
+        ],
         conversations: [
           {
             external_id: 'conv-1',
@@ -86,7 +93,14 @@ function makeFixtureConnector(): Connector {
             folder_external_ids: ['fld-1'],
             sender: {
               is_from_me: false,
-              identities: [{ kind: 'email', value_norm: 'alice@example.com', display_name: 'Alice', name_source: 'profile' }],
+              identities: [
+                {
+                  kind: 'email',
+                  value_norm: 'alice@example.com',
+                  display_name: 'Alice',
+                  name_source: 'profile',
+                },
+              ],
             },
           },
           {
@@ -102,7 +116,14 @@ function makeFixtureConnector(): Connector {
             conversation_external_id: 'conv-1',
             sender: {
               is_from_me: true,
-              identities: [{ kind: 'handle', value_norm: 'me-handle', display_name: 'You', name_source: 'profile' }],
+              identities: [
+                {
+                  kind: 'handle',
+                  value_norm: 'me-handle',
+                  display_name: 'You',
+                  name_source: 'profile',
+                },
+              ],
             },
           },
           {
@@ -112,7 +133,8 @@ function makeFixtureConnector(): Connector {
             message_kind: 'message',
             status: 'live',
             title: 'Recovery Codes',
-            body_text: '-----BEGIN OPENSSH PRIVATE KEY-----\nabc123\n-----END OPENSSH PRIVATE KEY-----',
+            body_text:
+              '-----BEGIN OPENSSH PRIVATE KEY-----\nabc123\n-----END OPENSSH PRIVATE KEY-----',
             authored_at: 1_700_000_003_000,
             saved_at: 1_700_000_003_000,
             conversation_external_id: 'conv-1',
@@ -167,9 +189,10 @@ function makeStubModels(): ModelRouter {
 
 function extractSessionCookie(res: Response): string {
   const anyHeaders = res.headers as Headers & { getSetCookie?: () => string[] };
-  const all = typeof anyHeaders.getSetCookie === 'function'
-    ? anyHeaders.getSetCookie()
-    : [res.headers.get('set-cookie') ?? ''];
+  const all =
+    typeof anyHeaders.getSetCookie === 'function'
+      ? anyHeaders.getSetCookie()
+      : [res.headers.get('set-cookie') ?? ''];
   for (const c of all) {
     const m = /^olympus_session=([^;]+)/.exec(c);
     if (m?.[1]) return `olympus_session=${m[1]}`;

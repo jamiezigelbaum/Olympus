@@ -506,8 +506,7 @@ export function createTransportProvider(
             await endBodyErr(readErr);
           }
           const isCreditsExhausted =
-            res.status === 402 ||
-            /\binsufficient_(?:quota|credits|balance)\b/i.test(errBody);
+            res.status === 402 || /\binsufficient_(?:quota|credits|balance)\b/i.test(errBody);
           if (isCreditsExhausted) {
             await end('body: nonretryable HTTP error', {
               detail: 'provider_credits_exhausted',

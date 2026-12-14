@@ -798,7 +798,10 @@ export function createEngineRouter(
           err.message,
         );
         if (err.kind === 'cap_reached') {
-          finalSpec = errorResponse('spending_cap_reached', FIXED_ERROR_MESSAGES.spending_cap_reached);
+          finalSpec = errorResponse(
+            'spending_cap_reached',
+            FIXED_ERROR_MESSAGES.spending_cap_reached,
+          );
           return finalSpec;
         }
         finalSpec = errorResponse(
@@ -810,8 +813,7 @@ export function createEngineRouter(
       if (
         err instanceof RangeError ||
         (err instanceof Error &&
-          (err.message.startsWith('Invalid ') ||
-            err.message.startsWith('call_id does not match')))
+          (err.message.startsWith('Invalid ') || err.message.startsWith('call_id does not match')))
       ) {
         const safeMsg = err.message.startsWith('call_id does not match')
           ? 'call_id does not match caller scope or input'

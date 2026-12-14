@@ -105,13 +105,15 @@ export class DashboardApiClient {
     }
     const errRec =
       parsed && typeof parsed === 'object' && 'error' in parsed
-        ? (parsed as {
-            readonly error?: {
-              readonly code?: string;
-              readonly message?: string;
-              readonly detail?: Readonly<Record<string, unknown>>;
-            };
-          }).error
+        ? (
+            parsed as {
+              readonly error?: {
+                readonly code?: string;
+                readonly message?: string;
+                readonly detail?: Readonly<Record<string, unknown>>;
+              };
+            }
+          ).error
         : undefined;
     return {
       ok: false,
@@ -129,14 +131,22 @@ export class DashboardApiClient {
 
   unlockChallenge(
     auth: RequestAuthForward,
-    input: { readonly purpose: 'register' | 'authenticate' | 'fresh_touch'; readonly origin: string; readonly label?: string },
+    input: {
+      readonly purpose: 'register' | 'authenticate' | 'fresh_touch';
+      readonly origin: string;
+      readonly label?: string;
+    },
   ): Promise<ApiResult<UnlockChallengeResponse>> {
     return this.#callJson<UnlockChallengeResponse>('POST', '/v1/unlock/challenge', auth, input);
   }
 
   unlockVerifyPasskey(
     auth: RequestAuthForward,
-    input: { readonly challenge_id: string; readonly response_json: string; readonly label?: string },
+    input: {
+      readonly challenge_id: string;
+      readonly response_json: string;
+      readonly label?: string;
+    },
   ): Promise<ApiResult<UnlockSessionResponse>> {
     return this.#callJson<UnlockSessionResponse>('POST', '/v1/unlock/verify-passkey', auth, input);
   }

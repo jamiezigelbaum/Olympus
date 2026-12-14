@@ -297,8 +297,7 @@ export function createGDriveConnector(options: GDriveConnectorOptions = {}): Cor
     const outMime = isWorkspace
       ? 'application/pdf'
       : mime || dlRes.headers['content-type']?.split(';')[0]?.trim() || 'application/octet-stream';
-    const filename =
-      isWorkspace && !name.toLowerCase().endsWith('.pdf') ? `${name}.pdf` : name;
+    const filename = isWorkspace && !name.toLowerCase().endsWith('.pdf') ? `${name}.pdf` : name;
     return { bytes, mime_type: outMime, filename };
   }
 

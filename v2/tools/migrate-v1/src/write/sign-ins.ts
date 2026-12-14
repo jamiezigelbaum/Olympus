@@ -124,9 +124,7 @@ function pickAccountForSource(accounts: readonly Account[], sourceId: string): A
  * Copies v1 OAuth2 refresh tokens and app client credentials from `ownerConfigDir`
  * into the v2 `CredentialStore` for matching migrated accounts. Never prints or returns secrets.
  */
-export async function copyV1OAuthSignIns(
-  opts: CopyV1SignInsOptions,
-): Promise<CopyV1SignInsResult> {
+export async function copyV1OAuthSignIns(opts: CopyV1SignInsOptions): Promise<CopyV1SignInsResult> {
   const handles = readV1Handles(opts.ownerConfigDir);
   if (handles.length === 0) return { copied: [], skipped: [] };
   const secrets = readV1Secrets(opts.ownerConfigDir);
