@@ -16,8 +16,8 @@ concurrency:
 jobs:
   verify:
     name: v2 format, typecheck, boundaries, and Bun tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: v2
