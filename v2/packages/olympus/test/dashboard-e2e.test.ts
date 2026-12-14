@@ -309,6 +309,8 @@ describe('Olympus 2.0 built-in dashboard (M4)', () => {
         await fetch(`${base}/settings`, { headers: { Cookie: cookie } })
       ).text();
       expect(settingsHtml).toContain('Open Advanced');
+      expect(settingsHtml).toContain('[hidden] { display: none !important; }');
+      expect(settingsHtml).toContain('hidden data-update-now-btn');
       expect(settingsHtml).not.toContain('Store custom OAuth app credentials');
       expect(settingsHtml).not.toContain('Models (read-only)');
 

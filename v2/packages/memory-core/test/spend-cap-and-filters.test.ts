@@ -275,7 +275,7 @@ describe('background embed slicing', () => {
 
       const ran = await runEmbedStage(stageCtx);
       expect(ran).toBe(true);
-      expect(batchSizes).toEqual([4, 4, 2]);
+      expect(batchSizes).toEqual([1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
     });
   });
 });

@@ -339,11 +339,21 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
   const searchPath = options.searchPath ?? [];
   const supervisors: LocalRunnerSupervisor[] = [];
   let activePolicy: PolicyReader | null = null;
-  let sourcesCache: { readonly at: number; readonly entries: readonly StatusSourceEntry[] } | null =
-    null;
-  const SOURCES_CACHE_TTL_MS = 10_000; // number-ok: 10s read-through cache for heavy per-account status scans
+  let sourcesCache: {
+    readonly at: number;
+    readonly durationMs: number;
+    readonly entries: readonly StatusSourceEntry[];
+  } | null = null;
+  let sourcesRefreshInFlight: Promise<readonly StatusSourceEntry[]> | null = null;
+  let sourcesRefreshDirty = false;
+  const SOURCES_CACHE_TTL_MS = 30_000; // number-ok: 30s stale-while-revalidate cache for heavy per-account status scans
+  const SOURCES_SLOW_SQL_MS = 50; // number-ok: serve stale-while-revalidate when per-account scans exceed 50ms
   const invalidateSourcesCache = () => {
-    sourcesCache = null;
+    if (!sourcesCache || sourcesCache.durationMs < SOURCES_SLOW_SQL_MS) {
+      sourcesCache = null;
+    } else {
+      sourcesRefreshDirty = true;
+    }
   };
 
   const deps: EngineDependencies = {
@@ -512,37 +522,79 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
         limits: postDeps.limits,
       }),
 
-    statusParts: (postDeps): StatusParts => ({
-      async sources(): Promise<readonly StatusSourceEntry[]> {
-        const now = postDeps.nowMs();
-        if (sourcesCache && now - sourcesCache.at < SOURCES_CACHE_TTL_MS) {
-          return sourcesCache.entries;
-        }
-        const accounts = await postDeps.store.listAccounts();
-        const entries: StatusSourceEntry[] = [];
-        for (const acct of accounts) {
-          const count = await postDeps.store.countItems(postDeps.elevatedScope, {
-            account_id: acct.id,
-          });
-          const cov = await postDeps.store.getCoverageStats(postDeps.elevatedScope, {
-            account_id: acct.id,
-          });
-          entries.push({
-            account_id: acct.id,
-            source: acct.source,
-            part: acct.part,
-            display_name: acct.display_name,
-            status: acct.status,
-            last_success_at: acct.last_success_at,
-            item_count: count.exact_count,
-            pending_extract: cov.pending_extract_count,
-            pending_judge: cov.pending_judge_count,
-            parked_failures: cov.parked_failure_count,
-          });
-        }
-        sourcesCache = { at: now, entries };
-        return entries;
-      },
+    statusParts: (postDeps): StatusParts => {
+      const computeSources = (yieldBetweenAccounts: boolean): Promise<readonly StatusSourceEntry[]> => {
+        if (sourcesRefreshInFlight) return sourcesRefreshInFlight;
+        const started = postDeps.nowMs();
+        const run = (async (): Promise<readonly StatusSourceEntry[]> => {
+          const accounts = await postDeps.store.listAccounts();
+          const entries: StatusSourceEntry[] = [];
+          for (const acct of accounts) {
+            if (yieldBetweenAccounts) {
+              await new Promise<void>((resolve) => {
+                const t = setTimeout(resolve, 0);
+                if (typeof t === 'object' && t && 'unref' in t) t.unref();
+              });
+            }
+            const count = await postDeps.store.countItems(postDeps.elevatedScope, {
+              account_id: acct.id,
+            });
+            const cov = await postDeps.store.getCoverageStats(postDeps.elevatedScope, {
+              account_id: acct.id,
+            });
+            entries.push({
+              account_id: acct.id,
+              source: acct.source,
+              part: acct.part,
+              display_name: acct.display_name,
+              status: acct.status,
+              last_success_at: acct.last_success_at,
+              item_count: count.exact_count,
+              pending_extract: cov.pending_extract_count,
+              pending_judge: cov.pending_judge_count,
+              parked_failures: cov.parked_failure_count,
+            });
+          }
+          const doneAt = postDeps.nowMs();
+          sourcesCache = {
+            at: doneAt,
+            durationMs: Math.max(0, doneAt - started),
+            entries,
+          };
+          sourcesRefreshDirty = false;
+          return entries;
+        })();
+        sourcesRefreshInFlight = run;
+        void run.finally(() => {
+          if (sourcesRefreshInFlight === run) sourcesRefreshInFlight = null;
+        });
+        return run;
+      };
+
+      const scheduleSourcesRefresh = () => {
+        if (sourcesRefreshInFlight) return;
+        const t = setTimeout(() => {
+          void computeSources(true).catch(() => undefined);
+        }, 0);
+        if (typeof t === 'object' && t && 'unref' in t) t.unref();
+      };
+
+      // Pre-warm once in the background after startup so the first dashboard click is instant.
+      scheduleSourcesRefresh();
+
+      return {
+        async sources(): Promise<readonly StatusSourceEntry[]> {
+          const now = postDeps.nowMs();
+          if (sourcesCache) {
+            const fresh = !sourcesRefreshDirty && now - sourcesCache.at < SOURCES_CACHE_TTL_MS;
+            if (fresh) return sourcesCache.entries;
+            if (sourcesCache.durationMs >= SOURCES_SLOW_SQL_MS) {
+              scheduleSourcesRefresh();
+              return sourcesCache.entries;
+            }
+          }
+          return computeSources(false);
+        },
 
       async spending(): Promise<readonly StatusSpendingEntry[]> {
         const day = utcDay(postDeps.nowMs);
@@ -576,7 +628,8 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
       async estimatedRemainingMs(): Promise<number | null> {
         return null;
       },
-    }),
+      };
+    },
   };
 
   return {

@@ -112,6 +112,8 @@ function errorCodeFromStatus(status: number): ApiErrorCode {
       return 'not_found';
     case 429:
       return 'rate_limited';
+    case 502:
+      return 'model_error';
     case 503:
       return 'engine_unavailable';
     default:

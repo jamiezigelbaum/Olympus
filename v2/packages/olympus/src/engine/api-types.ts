@@ -83,6 +83,7 @@ export type ApiErrorCode =
   | 'approval_required'
   | 'spending_cap_reached'
   | 'rate_limited'
+  | 'model_error'
   | 'engine_unavailable'
   | 'internal_error';
 

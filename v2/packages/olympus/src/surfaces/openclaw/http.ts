@@ -57,6 +57,8 @@ export const REFUSAL_MESSAGES: Readonly<Record<ApiErrorCode, string>> = {
   spending_cap_reached: 'Olympus reached its spending cap for this request.',
   not_found: 'The requested Olympus item or route was not found.',
   rate_limited: 'The Olympus engine is rate limiting requests. Try again shortly.',
+  model_error:
+    'The Olympus answer model failed to respond. Olympus is still running — try again, narrow the scope, or use list/read.',
   engine_unavailable: ENGINE_UNAVAILABLE_MESSAGE,
   internal_error: 'The Olympus engine encountered an internal error.',
 };

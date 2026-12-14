@@ -48,6 +48,8 @@ const THROUGHPUT_WINDOW_MS = 10 * 60 * 1000; // number-ok: 10-minute rolling thr
 const THROUGHPUT_MAX_SAMPLES = 256; // number-ok: bounded ring buffer of completion samples per stage
 const MS_PER_MINUTE = 60_000; // number-ok: milliseconds in one minute
 const MIN_THROUGHPUT_SPAN_MS = 1_000; // number-ok: floor divisor to avoid noisy sub-second spikes
+const STATUS_CACHE_TTL_MS = 15_000; // number-ok: 15s stale-while-revalidate cache for heavy SQL count scans
+const STATUS_SLOW_SQL_MS = 50; // number-ok: only cache counts when SQL scan exceeds 50ms (large DBs)
 
 interface ThroughputSample {
   readonly ts: number;
@@ -477,6 +479,74 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     }
   }
 
+  type StatusCountsSnapshot = {
+    readonly cov: Awaited<ReturnType<typeof deps.store.getCoverageStats>>;
+    readonly failures: Awaited<ReturnType<typeof deps.store.listWorkFailures>>;
+    readonly screenCount: number;
+    readonly embedCount: number;
+    readonly fetchedAt: number;
+    readonly durationMs: number;
+  };
+  let statusSnapshot: StatusCountsSnapshot | null = null;
+  let statusRefreshInFlight: Promise<StatusCountsSnapshot> | null = null;
+
+  const refreshStatusSnapshot = (): Promise<StatusCountsSnapshot> => {
+    if (statusRefreshInFlight) return statusRefreshInFlight;
+    const started = nowMs();
+    const run = (async (): Promise<StatusCountsSnapshot> => {
+      const now = nowMs();
+      const [cov, failures, screenCount, embedCount] = await Promise.all([
+        deps.store.getCoverageStats(deps.elevatedScope),
+        deps.store.listWorkFailures({ limit: deps.limits.LIST_MAX_LIMIT }),
+        deps.store.countPendingWork
+          ? deps.store.countPendingWork('screen')
+          : deps.store
+              .nextPendingWork('screen', { limit: deps.limits.STORE_PAGE_ROWS, now_ms: now })
+              .then((r) => r.length),
+        deps.store.countPendingWork
+          ? deps.store.countPendingWork('embed')
+          : deps.store
+              .nextPendingWork('embed', { limit: deps.limits.STORE_PAGE_ROWS, now_ms: now })
+              .then((r) => r.length),
+      ]);
+      const doneAt = nowMs();
+      const snap: StatusCountsSnapshot = {
+        cov,
+        failures,
+        screenCount,
+        embedCount,
+        fetchedAt: doneAt,
+        durationMs: Math.max(0, doneAt - started),
+      };
+      statusSnapshot = snap;
+      return snap;
+    })();
+    statusRefreshInFlight = run;
+    void run.finally(() => {
+      if (statusRefreshInFlight === run) statusRefreshInFlight = null;
+    });
+    return run;
+  };
+
+  const scheduleStatusRefresh = () => {
+    if (statusRefreshInFlight) return;
+    const t = setTimeout(() => {
+      if (state !== 'running') return;
+      void refreshStatusSnapshot().catch(() => undefined);
+    }, 0);
+    if (typeof t === 'object' && t && 'unref' in t) t.unref();
+  };
+
+  const getStatusSnapshot = async (now: number): Promise<StatusCountsSnapshot> => {
+    if (statusSnapshot && statusSnapshot.durationMs >= STATUS_SLOW_SQL_MS) {
+      if (now - statusSnapshot.fetchedAt >= STATUS_CACHE_TTL_MS) {
+        scheduleStatusRefresh();
+      }
+      return statusSnapshot;
+    }
+    return refreshStatusSnapshot();
+  };
+
   const queue: Queue = {
     async start() {
       if (state === 'running') {
@@ -525,6 +595,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       if (accepting && state === 'running') {
         void admit((signal) => runLocalLoop(signal), false);
         void admit((signal) => runJudgeLoop(signal), false);
+        scheduleStatusRefresh();
       }
     },
 
@@ -564,20 +635,8 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
 
     async status() {
       const now = nowMs();
-      const [cov, failures, screenCount, embedCount] = await Promise.all([
-        deps.store.getCoverageStats(deps.elevatedScope),
-        deps.store.listWorkFailures({ limit: deps.limits.LIST_MAX_LIMIT }),
-        deps.store.countPendingWork
-          ? deps.store.countPendingWork('screen')
-          : deps.store
-              .nextPendingWork('screen', { limit: deps.limits.STORE_PAGE_ROWS, now_ms: now })
-              .then((r) => r.length),
-        deps.store.countPendingWork
-          ? deps.store.countPendingWork('embed')
-          : deps.store
-              .nextPendingWork('embed', { limit: deps.limits.STORE_PAGE_ROWS, now_ms: now })
-              .then((r) => r.length),
-      ]);
+      const snap = await getStatusSnapshot(now);
+      const { cov, failures, screenCount, embedCount } = snap;
       const pendingByStage: Record<WorkStage, number> = {
         extract: cov.pending_extract_count,
         screen: screenCount,

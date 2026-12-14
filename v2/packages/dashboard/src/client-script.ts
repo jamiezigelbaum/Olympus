@@ -283,15 +283,21 @@ export const DASHBOARD_APP_JS = `(function () {
       setMsg(msgEl, d.summary || 'Done.', 'ok');
       if (op.op === 'check_update') {
         var updBtn = document.querySelector('[data-update-now-btn]');
-        var avail = Boolean(d.detail && d.detail.update_available);
+        var st = d.detail && d.detail.status;
+        var avail = Boolean(
+          d.detail && (st === 'update_available' || d.detail.update_available === true),
+        );
         if (updBtn) updBtn.hidden = !avail;
         var updStatus = document.querySelector('[data-update-status]');
         if (updStatus && d.summary) updStatus.textContent = d.summary;
-        if (!avail) {
+        setMsg(msgEl, '', '');
+        if (!avail && st === 'up_to_date') {
           btn.textContent = '✓ Up to date';
           btn.classList.add('uptodate');
           btn.disabled = true;
-          setMsg(msgEl, '', '');
+        } else if (!avail && st === 'unavailable') {
+          btn.textContent = 'Check for updates';
+          btn.disabled = false;
         }
       }
       if (d.change_id) {
@@ -626,6 +632,21 @@ export const DASHBOARD_APP_JS = `(function () {
         btn.disabled = false;
         setMsg(msgEl, (err && err.message) || 'Download failed', 'error');
       });
+  });
+
+  // Instant visual feedback on top-nav / sub-tab clicks so navigation feels immediate
+  document.addEventListener('click', function (ev) {
+    if (ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+    var link = ev.target && ev.target.closest ? ev.target.closest('nav.nav a, .tabs a') : null;
+    if (!link) return;
+    var parent = link.parentElement;
+    if (parent) {
+      var siblings = parent.querySelectorAll('a.active');
+      for (var i = 0; i < siblings.length; i++) siblings[i].classList.remove('active');
+    }
+    link.classList.add('active');
+    var main = document.querySelector('main.page');
+    if (main) main.style.opacity = '0.72';
   });
 })();
 `;

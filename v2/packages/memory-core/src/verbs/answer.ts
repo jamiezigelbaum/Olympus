@@ -164,12 +164,22 @@ export async function executeAnswer(
   );
 
   const active = deps.models.getActiveModel('answer');
-  const initialBudget = active?.context_window
-    ? Math.max(
-        deps.limits.CHUNK_TARGET_CHARS,
-        Math.max(1, active.context_window - deps.limits.ANSWER_CONTEXT_RESERVE_TOKENS) * 2,
-      )
+  const systemPrompt = deps.answerSystemPrompt ?? DEFAULT_ANSWER_SYSTEM_PROMPT;
+  // Conservative chars-per-token factor (1.6) plus prompt/header reservation keeps dense
+  // email/URL/HTML evidence safely inside local 32K model context windows.
+  const CHARS_PER_TOKEN_SAFE = 1.6; // number-ok: conservative tokenizer headroom for URLs/HTML/non-ASCII
+  const PROMPT_WRAPPER_OVERHEAD = 128; // number-ok: "Question: ...\n\nEvidence:\n" wrapper chars
+  const CHUNK_HEADER_OVERHEAD = 64; // number-ok: "[cite:id:start-end] ...\n---\n" framing chars
+  const rawBudget = active?.context_window
+    ? Math.floor(
+        Math.max(1, active.context_window - deps.limits.ANSWER_CONTEXT_RESERVE_TOKENS) *
+          CHARS_PER_TOKEN_SAFE,
+      ) -
+      systemPrompt.length -
+      input.question.length -
+      PROMPT_WRAPPER_OVERHEAD
     : deps.limits.TOOL_RESULT_VERBATIM_MAX_CHARS;
+  const initialBudget = Math.max(deps.limits.CHUNK_TARGET_CHARS, rawBudget);
   let remaining = initialBudget;
   const readableCount = ordered.reduce((n, c) => {
     const item = itemsById.get(c.item_id);
@@ -195,24 +205,31 @@ export async function executeAnswer(
   let deepTruncated = false;
 
   const pushChunk = (item: ScopedItem, start: number, raw: string): boolean => {
-    if (remaining <= 0) return false;
-    const text = raw.length > remaining ? raw.slice(0, remaining) : raw;
+    const senderLine = item.resolved_sender
+      ? formatSenderLine(itemTimestampMs(item), item.resolved_sender)
+      : null;
+    const headerChars =
+      CHUNK_HEADER_OVERHEAD +
+      item.id.length +
+      (item.title?.length ?? 0) +
+      (senderLine?.length ?? 0);
+    if (remaining <= headerChars) return false;
+    const availForText = remaining - headerChars;
+    const text = raw.length > availForText ? raw.slice(0, availForText) : raw;
     const end = start + text.length;
     evidence.push({
       item_id: item.id,
       start_char: start,
       end_char: end,
       title: item.title,
-      sender_line: item.resolved_sender
-        ? formatSenderLine(itemTimestampMs(item), item.resolved_sender)
-        : null,
+      sender_line: senderLine,
       text,
       canonical_url: item.canonical_url,
     });
     const spans = sentSpansByItem.get(item.id);
     if (spans) spans.push({ start, end });
     else sentSpansByItem.set(item.id, [{ start, end }]);
-    remaining -= text.length;
+    remaining -= headerChars + text.length;
     if (item.tier > LEVEL_PRIVATE) usedSecure = true;
     return true;
   };
@@ -295,7 +312,7 @@ export async function executeAnswer(
     'answer',
     {
       question: input.question,
-      system_prompt: deps.answerSystemPrompt ?? DEFAULT_ANSWER_SYSTEM_PROMPT,
+      system_prompt: systemPrompt,
       evidence,
     },
     { signal, priority: 'interactive' },

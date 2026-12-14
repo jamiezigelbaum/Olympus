@@ -69,6 +69,7 @@ export const DASHBOARD_CSS = `:root {
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body {
   margin: 0;
   padding: 0;

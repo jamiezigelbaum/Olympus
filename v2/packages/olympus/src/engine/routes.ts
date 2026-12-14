@@ -176,6 +176,8 @@ const FIXED_ERROR_MESSAGES: Readonly<Record<ApiErrorCode, string>> = {
   approval_required: 'Approval required',
   spending_cap_reached: 'Spending cap reached',
   rate_limited: 'Rate limited',
+  model_error:
+    'The answer model failed to respond. Olympus is still running — try again, narrow the scope, or use list/read.',
   engine_unavailable: 'Engine unavailable',
   internal_error: 'Internal server error',
 };
@@ -214,6 +216,7 @@ function errorResponse(
   if (code === 'unauthorized') return { status: 401, body };
   if (code === 'not_found') return { status: 404, body };
   if (code === 'rate_limited') return { status: 429, body };
+  if (code === 'model_error') return { status: 502, body };
   if (code === 'engine_unavailable') return { status: 503, body };
   if (code === 'internal_error') return { status: 500, body };
   return { status: 403, body };
@@ -792,16 +795,15 @@ export function createEngineRouter(
           matched?.pattern ?? 'request',
           err.kind,
           err.model_short_name,
+          err.message,
         );
         if (err.kind === 'cap_reached') {
           finalSpec = errorResponse('spending_cap_reached', FIXED_ERROR_MESSAGES.spending_cap_reached);
           return finalSpec;
         }
         finalSpec = errorResponse(
-          'engine_unavailable',
-          matched?.errorPolicy === 'code_only'
-            ? FIXED_ERROR_MESSAGES.engine_unavailable
-            : err.message,
+          'model_error',
+          matched?.errorPolicy === 'code_only' ? FIXED_ERROR_MESSAGES.model_error : err.message,
         );
         return finalSpec;
       }

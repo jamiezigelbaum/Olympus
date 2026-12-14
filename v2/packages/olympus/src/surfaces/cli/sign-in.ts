@@ -46,6 +46,7 @@ const SIGN_IN_ERROR_LINES: Readonly<Record<ApiErrorCode, string>> = {
   approval_required: 'Sign-in registration refused: owner approval is required.',
   spending_cap_reached: 'Sign-in registration refused: spending cap reached.',
   rate_limited: 'Sign-in registration refused: too many requests; try again later.',
+  model_error: 'Sign-in registration failed: model call error.',
   engine_unavailable: 'Sign-in registration failed: Olympus engine is unavailable.',
   internal_error: 'Sign-in registration failed: engine error.',
 };
