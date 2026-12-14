@@ -16,11 +16,18 @@ import { resolveIdentityPerson, resolveSenderPeople } from '../people/index.ts';
 import {
   createPrivateReadScope,
   ParentItemNotFoundError,
+  type ExtractErrorCode,
   type ExtractStatus,
   type FolderCard,
   type ItemPersonRole,
   type ReadScope,
+  type SyncMode,
 } from '../types.ts';
+import {
+  classifyJunkFilePath,
+  classifyJunkFilename,
+  resolveEffectiveSyncMode,
+} from './ingest-filter.ts';
 import { buildItemOriginal, validateBatchLocalAttachments } from './local-files.ts';
 import { validateNormalizedBatch } from './validate.ts';
 
@@ -215,6 +222,11 @@ export async function commitNormalizedBatch(
   const resolveFolderId = async (tx: Store, externalId: string): Promise<string | null> => {
     const cached = folderMap.get(externalId);
     if (cached !== undefined) return cached;
+    if (tx.findFolder) {
+      const found = (await tx.findFolder(accountId, externalId))?.id ?? null;
+      if (found) folderMap.set(externalId, found);
+      return found;
+    }
     const candidate = hashExternalEntityId('folder', accountId, externalId);
     const res = await tx.listFolders(scope, {
       filter: { account_id: accountId, folder: candidate },
@@ -237,8 +249,10 @@ export async function commitNormalizedBatch(
     let created = 0;
     let updated = 0;
     let rejected = 0;
+    let filtered = 0;
     const errors: IngestItemError[] = [];
     const keptLocalPlacements: { readonly itemId: string; readonly helperRel: string }[] = [];
+    const droppedExternalIds = new Set<string>();
 
     await store.withWriteBatch(async (tx) => {
       for (const c of orderExternal(batch.conversations)) {
@@ -273,12 +287,75 @@ export async function commitNormalizedBatch(
           name: f.name,
           parent_folder_id: parentFolderId,
           path: f.path,
+          ...(f.default_sync_mode !== undefined ? { default_sync_mode: f.default_sync_mode } : {}),
           metadata_json: f.metadata ? JSON.stringify(f.metadata) : undefined,
         });
         folderMap.set(f.external_id, saved.id);
       }
 
-      for (const item of orderExternal(batch.items)) {
+      const orderedItems = orderExternal(batch.items);
+      const itemFolderIdsList: (string[] | undefined)[] = [];
+      const referencedFolderIds = new Set<string>();
+      for (const item of orderedItems) {
+        if (item.folder_external_ids && item.folder_external_ids.length > 0) {
+          const fids: string[] = [];
+          for (const ext of item.folder_external_ids) {
+            const fid = await resolveFolderId(tx, ext);
+            if (fid !== null) {
+              fids.push(fid);
+              referencedFolderIds.add(fid);
+            }
+          }
+          itemFolderIdsList.push(fids);
+        } else {
+          itemFolderIdsList.push(undefined);
+        }
+      }
+      const folderSyncModes: ReadonlyMap<string, SyncMode> =
+        referencedFolderIds.size > 0 && tx.resolveFolderSyncModes
+          ? await tx.resolveFolderSyncModes(accountId, [...referencedFolderIds])
+          : new Map<string, SyncMode>();
+
+      for (let idx = 0; idx < orderedItems.length; idx += 1) {
+        const item = orderedItems[idx]!;
+        const folderIds = itemFolderIdsList[idx];
+
+        if (item.status !== 'deleted') {
+          if (item.parent_external_id && droppedExternalIds.has(item.parent_external_id)) {
+            droppedExternalIds.add(item.external_id);
+            filtered += 1;
+            continue;
+          }
+          if (item.media_kind !== 'email' && item.message_kind === undefined) {
+            const metaPath =
+              item.metadata && typeof item.metadata.path === 'string' ? item.metadata.path : null;
+            const candidatePath = metaPath ?? item.title ?? item.attachment_ref?.filename ?? null;
+            if (classifyJunkFilePath(candidatePath) !== null) {
+              droppedExternalIds.add(item.external_id);
+              filtered += 1;
+              continue;
+            }
+          } else if (item.parent_external_id != null && item.attachment_ref?.filename) {
+            const junkAtt = classifyJunkFilename(item.attachment_ref.filename);
+            if (junkAtt === 'os_junk' || junkAtt === 'lock_file') {
+              droppedExternalIds.add(item.external_id);
+              filtered += 1;
+              continue;
+            }
+          }
+        }
+
+        const effectiveSyncMode: SyncMode | null =
+          item.status !== 'deleted' && folderIds && folderIds.length > 0
+            ? resolveEffectiveSyncMode(folderIds.map((fid) => folderSyncModes.get(fid)))
+            : null;
+        if (effectiveSyncMode === 'skip') {
+          droppedExternalIds.add(item.external_id);
+          filtered += 1;
+          continue;
+        }
+        const isNamesOnly = effectiveSyncMode === 'names_only';
+
         const parentItemId = item.parent_external_id
           ? (itemMap.get(item.parent_external_id) ??
             hashExternalItemId(accountId, item.parent_external_id))
@@ -286,14 +363,6 @@ export async function commitNormalizedBatch(
         const convId = item.conversation_external_id
           ? await resolveConvId(tx, item.conversation_external_id)
           : null;
-        let folderIds: string[] | undefined;
-        if (item.folder_external_ids && item.folder_external_ids.length > 0) {
-          folderIds = [];
-          for (const ext of item.folder_external_ids) {
-            const fid = await resolveFolderId(tx, ext);
-            if (fid !== null) folderIds.push(fid);
-          }
-        }
         const people: { readonly person_id: string; readonly role: ItemPersonRole }[] = [];
         let senderId: string | null = null;
         if (item.sender) {
@@ -310,7 +379,10 @@ export async function commitNormalizedBatch(
           const res = await resolveIdentityPerson(tx, r, source, true);
           if (res.personId) people.push({ person_id: res.personId, role: 'recipient' });
         }
-        const original = buildItemOriginal(item);
+        const original = isNamesOnly ? undefined : buildItemOriginal(item);
+        const bodyText = isNamesOnly ? null : item.body_text;
+        const extractStatus: ExtractStatus = isNamesOnly ? 'skipped' : inferExtractStatus(item);
+        const extractError: ExtractErrorCode | undefined = isNamesOnly ? 'names_only' : undefined;
         try {
           const res = await tx.upsertItem({
             account_id: accountId,
@@ -327,7 +399,7 @@ export async function commitNormalizedBatch(
             forwarded_from: item.sender?.forwarded_from,
             quoted_author: item.sender?.quoted_author,
             canonical_url: item.canonical_url,
-            body_text: item.body_text,
+            body_text: bodyText,
             authored_at: item.authored_at,
             saved_at: item.saved_at,
             saved_at_estimated: item.saved_at_estimated,
@@ -336,7 +408,8 @@ export async function commitNormalizedBatch(
               ? (itemMap.get(item.superseded_by_external_id) ??
                 hashExternalItemId(accountId, item.superseded_by_external_id))
               : null,
-            extract_status: inferExtractStatus(item),
+            extract_status: extractStatus,
+            ...(extractError !== undefined ? { extract_error: extractError } : {}),
             metadata_json: item.metadata ? JSON.stringify(item.metadata) : undefined,
             ...(folderIds && folderIds.length > 0 ? { folder_ids: folderIds } : {}),
             people: people.length > 0 ? people : undefined,
@@ -394,6 +467,7 @@ export async function commitNormalizedBatch(
       created,
       updated,
       rejected,
+      ...(filtered > 0 ? { filtered } : {}),
       ...(errors.length > 0 ? { errors } : {}),
       validationFailed: false,
     };

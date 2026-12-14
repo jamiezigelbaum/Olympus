@@ -1,6 +1,6 @@
 // Gmail Connector: email part (OAuth 2.0 + PKCE, Gmail API v1, historyId + overlap catch-up).
 // Declarative OAuth 2.0 + PKCE (no sign-in methods, never handles credentials, never calls fetch).
-import type * as Core from '@olympus/memory-core';
+import * as Core from '@olympus/memory-core';
 import * as N from './normalize.ts';
 
 export { GMAIL_INLINE_TEXT_MAX_BYTES, htmlToText } from './normalize.ts';
@@ -139,37 +139,60 @@ export function createGmailConnector(options: GmailConnectorOptions = {}): Core.
     if (!p) throw bad('Missing emailAddress in Gmail profile');
     return p;
   }
+  async function resolveLabelSyncMode(
+    ctx: Ctx,
+    labelIds: readonly string[],
+  ): Promise<Core.SyncMode | null> {
+    if (labelIds.length === 0) return null;
+    const modes: (Core.SyncMode | null)[] = [];
+    for (const lid of labelIds) {
+      const explicit = ctx.getFolderSyncMode ? await ctx.getFolderSyncMode(lid) : null;
+      modes.push(explicit ?? (N.DEFAULT_SKIP_GMAIL_LABELS.has(lid) ? 'skip' : null));
+    }
+    return Core.resolveEffectiveSyncMode(modes);
+  }
   async function fetchMsg(
     ctx: Ctx,
     id: string,
     owner: string,
     out: { items: Item[]; convs: Map<string, Conv> },
-  ) {
+  ): Promise<'ok' | 'skipped'> {
     const eid = enc(id);
     let msg: N.Rec;
     try {
       msg = await getJson(ctx, `${ME}messages/${eid}`, [['format', 'full']]);
     } catch (e) {
-      if (is404(e)) return void out.items.push(N.makeDeletedTombstone(id, ctx.nowMs()));
+      if (is404(e)) {
+        out.items.push(N.makeDeletedTombstone(id, ctx.nowMs()));
+        return 'ok';
+      }
       throw e;
     }
+    const labelIds = (
+      Array.isArray(msg.labelIds) ? msg.labelIds.map(N.str).filter(Boolean) : []
+    ) as string[];
+    const mode = await resolveLabelSyncMode(ctx, labelIds);
+    if (mode === 'skip') return 'skipped';
     const parts = N.extractMimeParts(N.asRec(msg.payload));
     const attBodies = new Map<string, string>();
-    for (const a of parts.attachments) {
-      if (!N.isSmallTextAttachment(a)) continue;
-      try {
-        const raw = await getJson(ctx, `${ME}messages/${eid}/attachments/${enc(a.attachmentId)}`);
-        if (typeof raw.data === 'string' && raw.data.trim()) {
-          const bytes = N.decodeBase64UrlBytes(raw.data);
-          if (bytes.length <= N.GMAIL_INLINE_TEXT_MAX_BYTES)
-            attBodies.set(a.attachmentId, new TextDecoder('utf-8').decode(bytes));
+    if (mode !== 'names_only') {
+      for (const a of parts.attachments) {
+        if (!N.isSmallTextAttachment(a)) continue;
+        try {
+          const raw = await getJson(ctx, `${ME}messages/${eid}/attachments/${enc(a.attachmentId)}`);
+          if (typeof raw.data === 'string' && raw.data.trim()) {
+            const bytes = N.decodeBase64UrlBytes(raw.data);
+            if (bytes.length <= N.GMAIL_INLINE_TEXT_MAX_BYTES)
+              attBodies.set(a.attachmentId, new TextDecoder('utf-8').decode(bytes));
+          }
+        } catch (e) {
+          if (!isFail(e) || e[FAIL].outcome !== 'item_bad') throw e;
         }
-      } catch (e) {
-        if (!isFail(e) || e[FAIL].outcome !== 'item_bad') throw e;
       }
     }
     const n = N.normalizeMessage(msg, parts, owner, ctx.nowMs(), attBodies);
     if (n) out.items.push(...n.items), mergeConv(out.convs, n.conversation);
+    return 'ok';
   }
   const identify = (ctx: Ctx) =>
     fetchProfile(ctx)
@@ -223,11 +246,14 @@ export function createGmailConnector(options: GmailConnectorOptions = {}): Core.
         } while (hTok);
         if (!expired) {
           const out = { items: [] as Item[], convs: new Map<string, Conv>() };
-          for (const mid of up) await fetchMsg(ctx, mid, owner, out);
+          for (const mid of up) {
+            if ((await fetchMsg(ctx, mid, owner, out)) === 'skipped') skipped += 1;
+          }
           for (const mid of del) out.items.push(N.makeDeletedTombstone(mid, ctx.nowMs()));
           const c = latestHid ? { historyId: latestHid } : {};
           total += await emitChunked(ctx, labels, [...out.convs.values()], out.items, c, true);
-          return { outcome: 'ok', items_emitted: total };
+          const sk = skipped > 0 ? { items_skipped: skipped } : {};
+          return { outcome: 'ok', items_emitted: total, ...sk };
         }
       }
       let [pTok, pendLabels] = [N.str(cur.listPageToken), labels];
@@ -251,7 +277,7 @@ export function createGmailConnector(options: GmailConnectorOptions = {}): Core.
             continue;
           }
           consec = 0;
-          await fetchMsg(ctx, mid, owner, out);
+          if ((await fetchMsg(ctx, mid, owner, out)) === 'skipped') skipped += 1;
         }
         const lp = N.compact({
           listPageToken: nextTok,
@@ -288,7 +314,10 @@ export function createGmailConnector(options: GmailConnectorOptions = {}): Core.
     const attMarker = target.external_id.indexOf(':att:');
     const colonIdx = target.external_id.indexOf(':');
     const isAttachment =
-      attMarker > 0 || colonIdx > 0 || target.parent_external_id !== null || target.media_kind !== 'email';
+      attMarker > 0 ||
+      colonIdx > 0 ||
+      target.parent_external_id !== null ||
+      target.media_kind !== 'email';
 
     if (isAttachment) {
       const rawMsgId =
@@ -321,7 +350,12 @@ export function createGmailConnector(options: GmailConnectorOptions = {}): Core.
         if (msgRes.outcome !== 'ok') return null;
         const msg = N.parseJson(msgRes.bodyText);
         if (!msg) return null;
-        const found: Array<{ partId: string; filename: string; mimeType: string; attachmentId: string }> = [];
+        const found: Array<{
+          partId: string;
+          filename: string;
+          mimeType: string;
+          attachmentId: string;
+        }> = [];
         const walk = (node: unknown): void => {
           const rec = N.asRec(node);
           if (!rec) return;

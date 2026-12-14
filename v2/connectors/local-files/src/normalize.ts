@@ -1,5 +1,5 @@
 // Local Files JSONL spool batch parsing, folder hierarchy synthesis, and item normalization.
-import { localRelInside } from '@olympus/memory-core';
+import { isJunkFilePath, localRelInside } from '@olympus/memory-core';
 import type * as M from '@olympus/memory-core';
 
 export const HANDOVER = 'spool';
@@ -12,12 +12,27 @@ const AUDIO_EXTS = extSet('.mp3 .m4a .wav .ogg .opus .flac .aac .wma');
 const VIDEO_EXTS = extSet('.mp4 .mov .mkv .webm .avi .m4v');
 const OOXML = 'application/vnd.openxmlformats-officedocument';
 const EXT_MIME: Readonly<Record<string, string>> = Object.freeze({
-  '.pdf': 'application/pdf', '.rtf': 'application/rtf', '.md': 'text/markdown', '.txt': 'text/plain',
-  '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp', '.gif': 'image/gif', '.heic': 'image/heic', '.svg': 'image/svg+xml',
-  '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.ogg': 'audio/ogg',
-  '.opus': 'audio/opus', '.mp4': 'video/mp4', '.mov': 'video/quicktime',
-  '.docx': `${OOXML}.wordprocessingml.document`, '.xlsx': `${OOXML}.spreadsheetml.sheet`,
+  '.pdf': 'application/pdf',
+  '.rtf': 'application/rtf',
+  '.md': 'text/markdown',
+  '.txt': 'text/plain',
+  '.json': 'application/json',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.heic': 'image/heic',
+  '.svg': 'image/svg+xml',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/opus',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.docx': `${OOXML}.wordprocessingml.document`,
+  '.xlsx': `${OOXML}.spreadsheetml.sheet`,
   '.pptx': `${OOXML}.presentationml.presentation`,
 });
 
@@ -47,7 +62,8 @@ export function normalizePath(raw: string): string {
   return lead.length > 1 && lead.endsWith('/') ? lead.slice(0, -1) : lead;
 }
 
-const parentPathOf = (p: string): string | null => (p.lastIndexOf('/') > 0 ? p.slice(0, p.lastIndexOf('/')) : null);
+const parentPathOf = (p: string): string | null =>
+  p.lastIndexOf('/') > 0 ? p.slice(0, p.lastIndexOf('/')) : null;
 const baseNameOf = (p: string): string | undefined => str(p.slice(p.lastIndexOf('/') + 1));
 const extOf = (name: string): string => {
   const base = name.slice(name.lastIndexOf('/') + 1);
@@ -68,7 +84,10 @@ export function mediaKindFor(name: string, mime?: string): M.MediaKind {
   return VIDEO_EXTS.has(ext) ? 'video' : 'document';
 }
 
-export function ensureFolderChain(folderPath: string, byId: Map<string, M.NormalizedFolder>): string | null {
+export function ensureFolderChain(
+  folderPath: string,
+  byId: Map<string, M.NormalizedFolder>,
+): string | null {
   const norm = normalizePath(folderPath);
   if (!norm) return null;
   let cur = '';
@@ -77,7 +96,13 @@ export function ensureFolderChain(folderPath: string, byId: Map<string, M.Normal
     const parent = cur || null;
     cur = `${cur}/${seg}`;
     if (!byId.has(cur)) {
-      byId.set(cur, { external_id: cur, grouping_kind: 'folder', name: seg, path: cur, parent_external_id: parent });
+      byId.set(cur, {
+        external_id: cur,
+        grouping_kind: 'folder',
+        name: seg,
+        path: cur,
+        parent_external_id: parent,
+      });
     }
   }
   return cur || null;
@@ -142,14 +167,18 @@ export function normalizeSpoolBatch(
       skipped += 1;
       continue;
     }
+    const localPath = str(rec.local_path);
+    const validLocal = Boolean(localPath && localRelInside(localPath, HANDOVER));
+    if (validLocal && localPath) spoolFiles.add(localPath);
+    if (isJunkFilePath(normPath || name)) {
+      skipped += 1;
+      continue;
+    }
 
     const rawFolder = str(rec.folder_path) ?? (normPath ? parentPathOf(normPath) : null);
     const folderId = rawFolder ? ensureFolderChain(rawFolder, folders) : null;
     const size = nonNegInt(rec.size_bytes);
     const bodyText = typeof rec.body_text === 'string' ? rec.body_text : undefined;
-    const localPath = str(rec.local_path);
-    const validLocal = Boolean(localPath && localRelInside(localPath, HANDOVER));
-    if (validLocal && localPath) spoolFiles.add(localPath);
 
     let attachment_ref: M.NormalizedAttachmentRef | undefined;
     let skipReason: string | undefined;
@@ -166,7 +195,12 @@ export function normalizeSpoolBatch(
       }
     }
 
-    const meta = compact({ path: normPath || undefined, size_bytes: size, mime_type: mime, attachment_skipped_reason: skipReason });
+    const meta = compact({
+      path: normPath || undefined,
+      size_bytes: size,
+      mime_type: mime,
+      attachment_skipped_reason: skipReason,
+    });
     items.push({
       part: partId,
       external_id: id,

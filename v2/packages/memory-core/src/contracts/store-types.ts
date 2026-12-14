@@ -426,6 +426,7 @@ export interface UpsertFolderInput {
   readonly parent_folder_id?: string | null;
   readonly path?: string | null;
   readonly sync_mode?: SyncMode | null;
+  readonly default_sync_mode?: SyncMode | null;
   readonly metadata_json?: string;
 }
 

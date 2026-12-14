@@ -18,6 +18,7 @@ export interface IngestResponse {
   readonly created: number;
   readonly updated: number;
   readonly rejected: number;
+  readonly filtered?: number;
   readonly errors?: readonly IngestItemError[];
 }
 

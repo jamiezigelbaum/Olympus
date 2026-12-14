@@ -10,6 +10,7 @@ import type {
   MediaKind,
   MessageKind,
   OwnerRuleTargetKind,
+  SyncMode,
 } from '../types.ts';
 
 export interface ApiKeyPlacement {
@@ -140,6 +141,7 @@ export interface NormalizedFolder {
   readonly name: string;
   readonly parent_external_id?: string | null;
   readonly path?: string | null;
+  readonly default_sync_mode?: SyncMode;
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
@@ -294,6 +296,7 @@ export interface ConnectorContext {
   http(req: ConnectorHttpRequest): Promise<ConnectorHttpResponse>;
   getCursor(): Promise<Readonly<Record<string, unknown>>>;
   isKnownExternalId(externalId: string): Promise<boolean>;
+  getFolderSyncMode?(folderExternalId: string): Promise<SyncMode | null>;
   emit(batch: NormalizedBatch): Promise<{ readonly accepted: number }>;
   readonly sessionStore?: CustomSessionStore;
   readonly local?: ConnectorLocal;

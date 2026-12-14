@@ -28,12 +28,18 @@ export function parseProfile(p: Rec) {
   const identity = { external_account_id: email.toLowerCase(), display_name: email };
   return { identity, historyId: idStr(p.historyId) };
 }
+export const DEFAULT_SKIP_GMAIL_LABELS: ReadonlySet<string> = new Set(['SPAM', 'TRASH']);
+
 export const parseLabels = (p: Rec): Core.NormalizedFolder[] =>
   asRecs(p.labels).flatMap((r) => {
     const [external_id, name, type] = [idStr(r.id), str(r.name), str(r.type)];
     const m = type ? { metadata: { type } } : {};
+    const sync =
+      external_id && DEFAULT_SKIP_GMAIL_LABELS.has(external_id)
+        ? { default_sync_mode: 'skip' as const }
+        : {};
     return external_id && name
-      ? [{ external_id, grouping_kind: 'label' as const, name, ...m }]
+      ? [{ external_id, grouping_kind: 'label' as const, name, ...sync, ...m }]
       : [];
   });
 const UTF8 = new TextDecoder('utf-8');

@@ -576,6 +576,7 @@ test(
         elevatedScope: scope,
         dataDir,
         installBinDir: join(dataDir, 'bin'),
+        probeHostPacing: async () => ({ is_laptop: false, on_ac_power: true, idle_ms: 0 }),
       });
 
       await queue.start();
@@ -875,6 +876,7 @@ test(
         elevatedScope: scope,
         dataDir,
         installBinDir: join(dataDir, 'bin'),
+        probeHostPacing: async () => ({ is_laptop: false, on_ac_power: true, idle_ms: 0 }),
       });
       await q1.start();
       try {

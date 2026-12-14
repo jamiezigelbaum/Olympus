@@ -1,6 +1,6 @@
 // Dropbox Connector: files part (OAuth 2.0 + PKCE, recursive list_folder cursors, 409 reset recovery).
 // Declarative OAuth 2.0 + PKCE (no sign-in methods, never handles credentials, never calls fetch).
-import type * as Core from '@olympus/memory-core';
+import * as Core from '@olympus/memory-core';
 import * as N from './normalize.ts';
 
 export { encodeDropboxApiArg, TEXT_INLINE_MAX_BYTES } from './normalize.ts';
@@ -162,6 +162,11 @@ export function createDropboxConnector(options: DropboxConnectorOptions = {}): C
         for (const entry of page.entries) {
           const tag = N.str(entry['.tag']);
           if (tag === 'folder') {
+            const folderPath = N.entryPath(entry);
+            if (folderPath && Core.isJunkFilePath(folderPath, { isDirectory: true })) {
+              skipped += 1;
+              continue;
+            }
             N.normalizeFolderEntry(entry, folders);
           } else if (tag === 'file') {
             const [id, name, size] = [N.str(entry.id), N.str(entry.name), N.nonNegInt(entry.size)];
@@ -169,12 +174,25 @@ export function createDropboxConnector(options: DropboxConnectorOptions = {}): C
               skipped += 1;
               continue;
             }
+            const filePath = N.entryPath(entry);
+            if (Core.isJunkFilePath(filePath || name)) {
+              skipped += 1;
+              continue;
+            }
             if (isBootstrap && (await ctx.isKnownExternalId(id))) {
               skipped += 1;
               continue;
             }
+            const parentPath = N.parentPathOf(filePath);
+            const folderMode =
+              parentPath && ctx.getFolderSyncMode ? await ctx.getFolderSyncMode(parentPath) : null;
+            if (folderMode === 'skip') {
+              skipped += 1;
+              continue;
+            }
+            const namesOnly = folderMode === 'names_only';
             const bodyText =
-              entry.is_downloadable !== false && N.isInlineTextFile(name, size)
+              !namesOnly && entry.is_downloadable !== false && N.isInlineTextFile(name, size)
                 ? await downloadText(ctx, id)
                 : undefined;
             const item = N.buildFileItem(
@@ -185,6 +203,7 @@ export function createDropboxConnector(options: DropboxConnectorOptions = {}): C
               ctx.nowMs(),
               folders,
               bodyText,
+              namesOnly ? { namesOnly: true } : undefined,
             );
             if (item) items.push(item);
             else skipped += 1;
@@ -274,9 +293,12 @@ export function createDropboxConnector(options: DropboxConnectorOptions = {}): C
     if (res.outcome !== 'ok') return null;
     const bytes = res.bodyBytes ?? new Uint8Array(Buffer.from(res.bodyText, 'utf8'));
     const apiResult = N.parseJson(res.headers['dropbox-api-result'] ?? '');
-    const apiName = typeof apiResult?.name === 'string' && apiResult.name.trim() ? apiResult.name.trim() : null;
+    const apiName =
+      typeof apiResult?.name === 'string' && apiResult.name.trim() ? apiResult.name.trim() : null;
     const filename = apiName ?? target.title?.trim() ?? target.external_id;
-    const ext = filename.includes('.') ? filename.slice(filename.lastIndexOf('.') + 1).toLowerCase() : '';
+    const ext = filename.includes('.')
+      ? filename.slice(filename.lastIndexOf('.') + 1).toLowerCase()
+      : '';
     const mime_type =
       MIME_BY_EXT[ext] ??
       res.headers['content-type']?.split(';')[0]?.trim() ??

@@ -20,6 +20,7 @@ const MSG_KIND = new Set(['message', 'reaction', 'edit', 'system']);
 const STATUS = new Set(['live', 'superseded', 'deleted']);
 const CONV_KIND = new Set(['dm', 'group', 'channel', 'thread', 'topic']);
 const GROUP_KIND = new Set(['folder', 'label', 'tag', 'notebook']);
+const SYNC_MODE = new Set(['full', 'names_only', 'skip']);
 const NAME_SRC = new Set(['contact', 'profile', 'raw']);
 const OPT_STR_FIELDS = [
   'parent_external_id',
@@ -280,6 +281,9 @@ export function validateNormalizedBatch(
     }
     if (f.path != null && typeof f.path !== 'string') {
       add('folders.path must be a string or null');
+    }
+    if (f.default_sync_mode !== undefined && !inSet(f.default_sync_mode, SYNC_MODE)) {
+      add('folders.default_sync_mode invalid');
     }
     if (f.metadata !== undefined && !isObj(f.metadata)) add('folders.metadata must be an object');
   });

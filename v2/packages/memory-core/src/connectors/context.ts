@@ -14,7 +14,7 @@ import type {
 import type { CredentialStore } from '../contracts/credential-store.ts';
 import type { Store } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
-import { type Account, createPrivateReadScope, type ReadScope } from '../types.ts';
+import { type Account, createPrivateReadScope, type ReadScope, type SyncMode } from '../types.ts';
 import type { HelperTable } from './helpers.ts';
 import { createConnectorHttpDetailed } from './http.ts';
 import { commitNormalizedBatch, hashExternalItemId, InvalidBatchError } from './ingest.ts';
@@ -87,8 +87,23 @@ const refusePendingDoor = async (): Promise<never> => {
 const PENDING_ACCOUNT_DOORS = Object.freeze({
   getCursor: refusePendingDoor,
   isKnownExternalId: refusePendingDoor,
+  getFolderSyncMode: refusePendingDoor,
   emit: refusePendingDoor,
 });
+
+function folderExternalIdCandidates(folderExternalId: string): string[] {
+  const trimmed = folderExternalId.trim();
+  if (!trimmed) return [];
+  if (!trimmed.startsWith('/')) return [trimmed];
+  const norm = trimmed.replace(/\/+/g, '/').replace(/\/$/, '');
+  if (!norm) return [];
+  const segs = norm.slice(1).split('/').filter(Boolean);
+  const out: string[] = [];
+  for (let i = segs.length; i >= 1; i -= 1) {
+    out.push(`/${segs.slice(0, i).join('/')}`);
+  }
+  return out;
+}
 
 export function createConnectorContext(opts: CreateConnectorContextOptions): ConnectorContext {
   const nowMs = opts.nowMs ?? Date.now;
@@ -173,6 +188,7 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
     opts.descriptor.auth.kind === 'custom_session'
       ? createCustomSessionStore(opts.credentialStore, opts.account.id)
       : undefined;
+  const folderModeCache = new Map<string, SyncMode | null>();
   const accountDoors = opts.pending
     ? PENDING_ACCOUNT_DOORS
     : {
@@ -190,6 +206,32 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
         isKnownExternalId: async (externalId: string) =>
           (await opts.store.getItem(scope, hashExternalItemId(opts.account.id, externalId))) !==
           null,
+        async getFolderSyncMode(folderExternalId: string): Promise<SyncMode | null> {
+          const cached = folderModeCache.get(folderExternalId);
+          if (cached !== undefined) return cached;
+          const resolver = opts.store.resolveFolderSyncModesByExternalId;
+          if (!resolver) {
+            folderModeCache.set(folderExternalId, null);
+            return null;
+          }
+          const candidates = folderExternalIdCandidates(folderExternalId);
+          if (candidates.length === 0) {
+            folderModeCache.set(folderExternalId, null);
+            return null;
+          }
+          const map = await resolver(opts.account.id, candidates);
+          let resolved: SyncMode | null = null;
+          for (const cand of candidates) {
+            const mode = map.get(cand);
+            if (mode !== undefined) {
+              resolved = mode;
+              break;
+            }
+          }
+          if (folderModeCache.size > 4096) folderModeCache.clear();
+          folderModeCache.set(folderExternalId, resolved);
+          return resolved;
+        },
         async emit(batch: Parameters<ConnectorContext['emit']>[0]) {
           const res = await commitNormalizedBatch(batch, {
             store: opts.store,
@@ -209,6 +251,7 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
               first ? `Invalid batch (${first.external_id}): ${first.message}` : 'Invalid batch',
             );
           }
+          if (batch.folders && batch.folders.length > 0) folderModeCache.clear();
           return { accepted: res.accepted };
         },
       };

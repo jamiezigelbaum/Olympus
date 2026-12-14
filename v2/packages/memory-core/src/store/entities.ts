@@ -33,6 +33,7 @@ import {
   type PeopleExclusion,
   type Person,
   type Spending,
+  type SyncMode,
   type WorkFailure,
   type WorkStage,
 } from '../types.ts';
@@ -283,7 +284,7 @@ export function createStoreEntities(
               i.name,
               i.parent_folder_id ?? null,
               i.path ?? null,
-              i.sync_mode ?? null,
+              i.sync_mode ?? i.default_sync_mode ?? null,
               i.metadata_json ?? '{}',
               i.parent_folder_id !== undefined ? 1 : 0,
               i.path !== undefined ? 1 : 0,
@@ -296,6 +297,97 @@ export function createStoreEntities(
           return folder;
         })(),
       );
+    },
+
+    async findFolder(accountId: string, externalId: string): Promise<Folder | null> {
+      const row = db
+        .prepare(
+          'SELECT * FROM folders WHERE account_id = ? AND external_id = ? LIMIT 1',
+          'folder_find_ext',
+        )
+        .get<Folder>(accountId, externalId);
+      return row ?? null;
+    },
+
+    async resolveFolderSyncModes(
+      accountId: string,
+      folderIds: readonly string[],
+    ): Promise<ReadonlyMap<string, SyncMode>> {
+      const unique = [...new Set(folderIds.filter((id) => id.length > 0))];
+      const out = new Map<string, SyncMode>();
+      if (unique.length === 0) return out;
+      const chunkSize = 200; // number-ok: SQLite bound parameter chunk size
+      for (let i = 0; i < unique.length; i += chunkSize) {
+        const chunk = unique.slice(i, i + chunkSize);
+        const rows = db
+          .prepare(
+            `WITH RECURSIVE anc(root_id, folder_id, parent_folder_id, sync_mode, depth) AS (
+               SELECT id, id, parent_folder_id, sync_mode, 0
+                 FROM folders
+                WHERE account_id = ? AND id IN (${placeholders(chunk.length)})
+               UNION ALL
+               SELECT a.root_id, p.id, p.parent_folder_id, p.sync_mode, a.depth + 1
+                 FROM anc a
+                 JOIN folders p ON p.id = a.parent_folder_id
+                WHERE a.sync_mode IS NULL AND a.depth < ?
+             )
+             SELECT root_id, sync_mode FROM anc WHERE sync_mode IS NOT NULL`,
+            'folder_resolve_sync_modes',
+          )
+          .all<{ root_id: string; sync_mode: SyncMode }>(
+            chunk.length,
+            accountId,
+            ...chunk,
+            limits.LIST_MAX_LIMIT,
+          );
+        for (const row of rows) out.set(row.root_id, row.sync_mode);
+      }
+      return out;
+    },
+
+    async resolveFolderSyncModesByExternalId(
+      accountId: string,
+      externalIds: readonly string[],
+    ): Promise<ReadonlyMap<string, SyncMode>> {
+      const unique = [...new Set(externalIds.filter((id) => id.length > 0))];
+      const out = new Map<string, SyncMode>();
+      if (unique.length === 0) return out;
+      const chunkSize = 200; // number-ok: SQLite bound parameter chunk size
+      for (let i = 0; i < unique.length; i += chunkSize) {
+        const chunk = unique.slice(i, i + chunkSize);
+        const rows = db
+          .prepare(
+            `WITH RECURSIVE anc(root_ext, folder_id, parent_folder_id, sync_mode, depth) AS (
+               SELECT external_id, id, parent_folder_id, sync_mode, 0
+                 FROM folders
+                WHERE account_id = ? AND external_id IN (${placeholders(chunk.length)})
+               UNION ALL
+               SELECT a.root_ext, p.id, p.parent_folder_id, p.sync_mode, a.depth + 1
+                 FROM anc a
+                 JOIN folders p ON p.id = a.parent_folder_id
+                WHERE a.sync_mode IS NULL AND a.depth < ?
+             )
+             SELECT root_ext, sync_mode FROM anc WHERE sync_mode IS NOT NULL`,
+            'folder_resolve_sync_modes_ext',
+          )
+          .all<{ root_ext: string; sync_mode: SyncMode }>(
+            chunk.length * 4,
+            accountId,
+            ...chunk,
+            limits.LIST_MAX_LIMIT,
+          );
+        for (const row of rows) {
+          const prev = out.get(row.root_ext);
+          if (
+            prev === undefined ||
+            row.sync_mode === 'skip' ||
+            (row.sync_mode === 'names_only' && prev !== 'skip')
+          ) {
+            out.set(row.root_ext, row.sync_mode);
+          }
+        }
+      }
+      return out;
     },
 
     async upsertPerson(i: UpsertPersonInput): Promise<Person> {

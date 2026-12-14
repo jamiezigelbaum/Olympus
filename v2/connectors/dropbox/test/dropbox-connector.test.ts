@@ -812,4 +812,111 @@ describe('Dropbox live connector', () => {
       },
     ]);
   });
+
+  test('skips junk files/dirs and skip-mode folders without downloads, and strips downloads for names_only folders', async () => {
+    const downloaded: string[] = [];
+    const handle = createScriptedConnectorContext('dropbox', {
+      partId: 'files',
+      auth: DROPBOX_SOURCE_DESCRIPTOR.auth,
+      http: DROPBOX_SOURCE_DESCRIPTOR.http,
+      httpHandler: (req) => {
+        const url = new URL(req.url);
+        if (url.pathname === '/2/files/list_folder') {
+          return okJson({
+            cursor: 'cur-filter',
+            has_more: false,
+            entries: [
+              {
+                '.tag': 'folder',
+                id: 'id:f-nm',
+                name: 'node_modules',
+                path_display: '/Work/node_modules',
+                path_lower: '/work/node_modules',
+              },
+              {
+                '.tag': 'file',
+                id: 'id:junk-ds',
+                name: '.DS_Store',
+                path_display: '/Work/.DS_Store',
+                path_lower: '/work/.ds_store',
+                size: 100,
+                server_modified: '2026-01-01T00:00:00Z',
+              },
+              {
+                '.tag': 'file',
+                id: 'id:junk-nm',
+                name: 'index.js',
+                path_display: '/Work/node_modules/pkg/index.js',
+                path_lower: '/work/node_modules/pkg/index.js',
+                size: 100,
+                server_modified: '2026-01-01T00:00:00Z',
+              },
+              {
+                '.tag': 'file',
+                id: 'id:skip-txt',
+                name: 'dump.md',
+                path_display: '/Backups/dump.md',
+                path_lower: '/backups/dump.md',
+                size: 50,
+                server_modified: '2026-01-01T00:00:00Z',
+              },
+              {
+                '.tag': 'file',
+                id: 'id:names-txt',
+                name: 'old.md',
+                path_display: '/Archive/old.md',
+                path_lower: '/archive/old.md',
+                size: 50,
+                server_modified: '2026-01-01T00:00:00Z',
+              },
+              {
+                '.tag': 'file',
+                id: 'id:names-pdf',
+                name: 'old.pdf',
+                path_display: '/Archive/old.pdf',
+                path_lower: '/archive/old.pdf',
+                size: 2048,
+                server_modified: '2026-01-01T00:00:00Z',
+              },
+              {
+                '.tag': 'file',
+                id: 'id:work-md',
+                name: 'plan.md',
+                path_display: '/Work/plan.md',
+                path_lower: '/work/plan.md',
+                size: 12,
+                server_modified: '2026-01-01T00:00:00Z',
+              },
+            ],
+          });
+        }
+        if (url.pathname === '/2/files/download') {
+          downloaded.push(String(req.headers?.['Dropbox-API-Arg'] ?? ''));
+          return okText('clean plan text');
+        }
+        return { outcome: 'item_bad', status: 404, message: 'unexpected' };
+      },
+    });
+    const ctxWithModes = {
+      ...handle.ctx,
+      async getFolderSyncMode(folderExternalId: string) {
+        if (folderExternalId === '/Backups') return 'skip' as const;
+        if (folderExternalId === '/Archive') return 'names_only' as const;
+        return null;
+      },
+    };
+    const res = await dropboxConnector.sync(ctxWithModes);
+    expect(res.outcome).toBe('ok');
+    expect(res.items_emitted).toBe(3); // old.md, old.pdf, plan.md
+    expect(res.items_skipped).toBe(4); // node_modules dir, .DS_Store, index.js, dump.md
+    expect(downloaded).toHaveLength(1);
+    expect(downloaded[0]).toContain('id:work-md');
+    const items = handle.emittedBatches.flatMap((b) => b.items);
+    const oldMd = items.find((i) => i.external_id === 'id:names-txt')!;
+    const oldPdf = items.find((i) => i.external_id === 'id:names-pdf')!;
+    const workMd = items.find((i) => i.external_id === 'id:work-md')!;
+    expect(oldMd.body_text).toBeUndefined();
+    expect(oldPdf.attachment_ref).toBeUndefined();
+    expect(workMd.body_text).toBe('clean plan text');
+  });
 });

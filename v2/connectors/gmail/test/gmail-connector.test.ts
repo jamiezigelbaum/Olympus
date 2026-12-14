@@ -917,7 +917,10 @@ describe('Gmail live connector', () => {
       http: GMAIL_SOURCE_DESCRIPTOR.http,
       httpHandler: (req) => {
         const u = new URL(req.url);
-        if (u.pathname === '/gmail/v1/users/me/messages/1907a1b2c3d4e5f6' && u.searchParams.get('format') === 'full') {
+        if (
+          u.pathname === '/gmail/v1/users/me/messages/1907a1b2c3d4e5f6' &&
+          u.searchParams.get('format') === 'full'
+        ) {
           return {
             outcome: 'ok',
             status: 200,
@@ -961,5 +964,127 @@ describe('Gmail live connector', () => {
     expect(res!.mime_type).toBe('application/pdf');
     expect(res!.filename).toBe('invoice.pdf');
     expect(Array.from(res!.bytes)).toEqual(Array.from(pdfBytes));
+  });
+
+  test('defaults SPAM and TRASH labels to skip and respects owner label sync_mode overrides during history sync', async () => {
+    const fetchedAttachments: string[] = [];
+    const handle = createScriptedConnectorContext('gmail', {
+      partId: 'email',
+      auth: GMAIL_SOURCE_DESCRIPTOR.auth,
+      http: GMAIL_SOURCE_DESCRIPTOR.http,
+      initialCursor: { historyId: '900' },
+      httpHandler: (req) => {
+        const u = new URL(req.url);
+        if (u.pathname === '/gmail/v1/users/me/profile') {
+          return okJson({ emailAddress: 'owner@example.com', historyId: '950' });
+        }
+        if (u.pathname === '/gmail/v1/users/me/labels') {
+          return okJson({
+            labels: [
+              { id: 'INBOX', name: 'INBOX', type: 'system' },
+              { id: 'SPAM', name: 'SPAM', type: 'system' },
+              { id: 'TRASH', name: 'TRASH', type: 'system' },
+              { id: 'CATEGORY_PROMOTIONS', name: 'CATEGORY_PROMOTIONS', type: 'system' },
+            ],
+          });
+        }
+        if (u.pathname === '/gmail/v1/users/me/history') {
+          return okJson({
+            historyId: '950',
+            history: [
+              {
+                messagesAdded: [
+                  { message: { id: 'm-spam' } },
+                  { message: { id: 'm-promo' } },
+                  { message: { id: 'm-good' } },
+                ],
+              },
+            ],
+          });
+        }
+        if (u.pathname === '/gmail/v1/users/me/messages/m-spam') {
+          return okJson({
+            id: 'm-spam',
+            threadId: 't-spam',
+            labelIds: ['SPAM'],
+            internalDate: '1767225600000',
+            payload: {
+              headers: [
+                { name: 'From', value: 'spammer@bad.example' },
+                { name: 'Subject', value: 'Spam offer' },
+              ],
+              parts: [
+                {
+                  partId: '1',
+                  filename: 'spam.txt',
+                  mimeType: 'text/plain',
+                  body: { attachmentId: 'ATT_SPAM', size: 10 },
+                },
+              ],
+            },
+          });
+        }
+        if (u.pathname === '/gmail/v1/users/me/messages/m-promo') {
+          return okJson({
+            id: 'm-promo',
+            threadId: 't-promo',
+            labelIds: ['INBOX', 'CATEGORY_PROMOTIONS'],
+            internalDate: '1767225600000',
+            payload: {
+              headers: [
+                { name: 'From', value: 'deals@shop.example' },
+                { name: 'Subject', value: 'Big sale' },
+              ],
+              parts: [
+                {
+                  partId: '1',
+                  filename: 'promo.txt',
+                  mimeType: 'text/plain',
+                  body: { attachmentId: 'ATT_PROMO', size: 10 },
+                },
+              ],
+            },
+          });
+        }
+        if (u.pathname === '/gmail/v1/users/me/messages/m-good') {
+          return okJson({
+            id: 'm-good',
+            threadId: 't-good',
+            labelIds: ['INBOX'],
+            internalDate: '1767225600000',
+            snippet: 'Real human email',
+            payload: {
+              headers: [
+                { name: 'From', value: 'friend@example.com' },
+                { name: 'Subject', value: 'Dinner tonight' },
+              ],
+            },
+          });
+        }
+        if (u.pathname.includes('/attachments/')) {
+          fetchedAttachments.push(u.pathname);
+          return okJson({ data: 'aGVsbG8=' });
+        }
+        return { outcome: 'item_bad', status: 404, message: 'unexpected' };
+      },
+    });
+    const ctxWithModes = {
+      ...handle.ctx,
+      async getFolderSyncMode(labelId: string) {
+        if (labelId === 'CATEGORY_PROMOTIONS') return 'skip' as const;
+        return null;
+      },
+    };
+    const res = await gmailConnector.sync(ctxWithModes);
+    expect(res.outcome).toBe('ok');
+    expect(res.items_emitted).toBe(1);
+    expect(res.items_skipped).toBe(2);
+    expect(fetchedAttachments).toEqual([]);
+    const labels = handle.emittedBatches.flatMap((b) => b.folders ?? []);
+    expect(labels.find((l) => l.external_id === 'SPAM')?.default_sync_mode).toBe('skip');
+    expect(labels.find((l) => l.external_id === 'TRASH')?.default_sync_mode).toBe('skip');
+    expect(labels.find((l) => l.external_id === 'INBOX')?.default_sync_mode).toBeUndefined();
+    const items = handle.emittedBatches.flatMap((b) => b.items);
+    expect(items.map((i) => i.external_id)).toEqual(['m-good']);
   });
 });

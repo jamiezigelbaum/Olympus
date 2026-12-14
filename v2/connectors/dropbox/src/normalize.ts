@@ -66,11 +66,11 @@ export function normalizePath(raw: string): string {
   const lead = cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
   return lead.length > 1 && lead.endsWith('/') ? lead.slice(0, -1) : lead;
 }
-function parentPathOf(path: string): string | null {
+export function parentPathOf(path: string): string | null {
   const idx = path.lastIndexOf('/');
   return idx > 0 ? path.slice(0, idx) : null;
 }
-function entryPath(entry: Rec): string {
+export function entryPath(entry: Rec): string {
   const raw = str(entry.path_display) ?? str(entry.path_lower);
   if (raw) return normalizePath(raw);
   const name = str(entry.name);
@@ -150,21 +150,24 @@ export function buildFileItem(
   nowMs: number,
   folders: Map<string, Core.NormalizedFolder>,
   bodyText?: string,
+  options?: { readonly namesOnly?: boolean },
 ): Core.NormalizedItem | null {
   const [id, name] = [str(entry.id), str(entry.name)];
   if (!id || !name) return null;
   const normPath = entryPath(entry);
   const parentPath = parentPathOf(normPath);
   if (parentPath) ensureFolderChain(parentPath, folders);
+  const namesOnly = options?.namesOnly === true;
   const size = nonNegInt(entry.size);
   const mime = entry.is_downloadable !== false ? BINARY_MIME[extOf(name)] : undefined;
   const tooLarge =
+    !namesOnly &&
     bodyText === undefined &&
     size !== undefined &&
     ((mime !== undefined && size > maxExtractBytes) ||
       (TEXT_EXTS.has(extOf(name)) && size > maxExtractBytes));
   const attachment_ref: Core.NormalizedAttachmentRef | undefined =
-    bodyText === undefined && mime && (size ?? 0) <= maxExtractBytes
+    !namesOnly && bodyText === undefined && mime && (size ?? 0) <= maxExtractBytes
       ? {
           url: `${contentBase}/files/download?arg=${encodeURIComponent(JSON.stringify({ path: id }))}`,
           mime_type: mime,

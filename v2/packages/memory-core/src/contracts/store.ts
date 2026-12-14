@@ -21,6 +21,7 @@ import type {
   Person,
   ReadScope,
   Spending,
+  SyncMode,
   WorkFailure,
   WorkStage,
 } from '../types.ts';
@@ -205,6 +206,15 @@ export interface Store {
   upsertConversation(input: UpsertConversationInput): Promise<Conversation>;
   findConversation(accountId: string, externalId: string): Promise<Conversation | null>;
   upsertFolder(input: UpsertFolderInput): Promise<Folder>;
+  findFolder?(accountId: string, externalId: string): Promise<Folder | null>;
+  resolveFolderSyncModes?(
+    accountId: string,
+    folderIds: readonly string[],
+  ): Promise<ReadonlyMap<string, SyncMode>>;
+  resolveFolderSyncModesByExternalId?(
+    accountId: string,
+    externalIds: readonly string[],
+  ): Promise<ReadonlyMap<string, SyncMode>>;
   applyFolderMembers(input: ApplyFolderMembersInput): Promise<ApplyFolderMembersResult>;
   upsertPerson(input: UpsertPersonInput): Promise<Person>;
   renamePerson?(personId: string, displayName: string): Promise<Person | null>;
