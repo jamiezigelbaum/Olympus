@@ -8,6 +8,7 @@ import type {
   ApprovalRecord,
   BinaryExportResult,
   DashboardHandlerOptions,
+  FolderTreeLevel,
   ListInput,
   ListResult,
   ManageOpPayload,
@@ -181,6 +182,46 @@ export class DashboardApiClient {
       operation,
       turn: dashboardTurnFacts(),
     });
+  }
+
+  async folderTree(
+    auth: RequestAuthForward,
+    accountId: string,
+    parentFolderId?: string | null,
+    limit?: number,
+  ): Promise<ApiResult<FolderTreeLevel>> {
+    const res = await this.manage(auth, {
+      action: 'setup',
+      op: 'list_folder_tree',
+      account_id: accountId,
+      ...(parentFolderId ? { parent_folder_id: parentFolderId } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        ...(res.errorCode ? { errorCode: res.errorCode } : {}),
+        ...(res.errorMessage ? { errorMessage: res.errorMessage } : {}),
+        ...(res.errorDetail ? { errorDetail: res.errorDetail } : {}),
+        ...(res.setCookie ? { setCookie: res.setCookie } : {}),
+      };
+    }
+    const tree = (res.data?.detail as { readonly tree?: FolderTreeLevel } | undefined)?.tree;
+    if (!tree) {
+      return {
+        ok: false,
+        status: 502,
+        errorCode: 'internal_error',
+        errorMessage: 'Folder tree response was missing tree payload.',
+      };
+    }
+    return {
+      ok: true,
+      status: res.status,
+      data: tree,
+      ...(res.setCookie ? { setCookie: res.setCookie } : {}),
+    };
   }
 
   list(auth: RequestAuthForward, input: ListInput): Promise<ApiResult<VerbOutcome<ListResult>>> {

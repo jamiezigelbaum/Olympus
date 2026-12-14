@@ -154,6 +154,7 @@ export type ManageSetupOp = {
     | 'delete_source'
     | 'rename_source'
     | 'set_folder_sync_mode'
+    | 'list_folder_tree'
     | 'prune_filtered'
     | 'sync_now'
     | 'open_dashboard_link'
@@ -183,12 +184,14 @@ export type ManageSetupOp = {
   readonly ssh_host?: string;
   readonly local_port?: number;
   readonly folder_id?: string;
+  readonly parent_folder_id?: string;
   readonly folder?: string;
   readonly sync_mode?: SyncMode | 'inherit';
   readonly include_junk?: boolean;
   readonly include_skipped_folders?: boolean;
   readonly dry_run?: boolean;
   readonly max_items?: number;
+  readonly limit?: number;
 };
 
 export type ManagePeopleOp = {

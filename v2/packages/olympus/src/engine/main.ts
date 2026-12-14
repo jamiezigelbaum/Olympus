@@ -476,6 +476,7 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
       activePolicy = execDeps.policy;
       const sourceOps = createSourceOperations({
         store: execDeps.store,
+        readScope: execDeps.elevatedScope,
         credentialStore: execDeps.credentials,
         queue: execDeps.queue,
         limits: execDeps.limits,
@@ -492,7 +493,10 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
         handles: (op) => inner.handles(op),
         async execute(op, caller, tap, callId) {
           const res = await inner.execute(op, caller, tap, callId);
-          if (tap !== 'check' && res.status === 'settled') invalidateSourcesCache();
+          const isReadOnlySetup = op.action === 'setup' && op.op === 'list_folder_tree';
+          if (tap !== 'check' && res.status === 'settled' && !isReadOnlySetup) {
+            invalidateSourcesCache();
+          }
           return res;
         },
       });

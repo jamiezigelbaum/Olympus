@@ -526,23 +526,21 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
     if (pickerMatch) {
       const accountId = decodeSegment(pickerMatch[1]!);
       if (!accountId) return null;
-      const viewParam = req.query.get('view') === 'folders' ? 'folders' : 'conversations';
+      const parentFolderId = req.query.get('parent')?.trim() || null;
+      const viewParam =
+        req.query.get('view') === 'folders' || parentFolderId ? 'folders' : 'conversations';
       const cursor = req.query.get('cursor') ?? undefined;
-      const [st, rules, convRes, foldRes] = await Promise.all([
+      const [st, convRulesPage, folderRulesPage, convRes, treeRes] = await Promise.all([
         client.status(auth),
-        fetchOwnerRules(auth),
+        fetchOwnerRulesPage(auth, { targetKind: 'conversation', limit: PICKER_PAGE_LIMIT }),
+        fetchOwnerRulesPage(auth, { targetKind: 'folder', limit: PICKER_PAGE_LIMIT }),
         client.list(auth, {
           account_id: accountId,
           kind: 'conversations',
           limit: PICKER_PAGE_LIMIT,
           ...(viewParam === 'conversations' && cursor ? { cursor } : {}),
         }),
-        client.list(auth, {
-          account_id: accountId,
-          kind: 'folders',
-          limit: PICKER_PAGE_LIMIT,
-          ...(viewParam === 'folders' && cursor ? { cursor } : {}),
-        }),
+        client.folderTree(auth, accountId, parentFolderId),
       ]);
       const account = st.data?.sources.find((s) => s.account_id === accountId);
       if (!account) {
@@ -557,10 +555,43 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       }
       const emptyList = { kind: 'conversations' as const, total_matching: 0, next_cursor: null };
       const convs = convRes.ok && convRes.data?.status === 'done' ? convRes.data : emptyList;
-      const folders =
-        foldRes.ok && foldRes.data?.status === 'done'
-          ? foldRes.data
-          : { kind: 'folders' as const, total_matching: 0, next_cursor: null };
+      let folderTree = treeRes.ok ? treeRes.data : undefined;
+      if (!folderTree) {
+        // Fallback for mock engines without list_folder_tree.
+        const foldRes = await client.list(auth, {
+          account_id: accountId,
+          kind: 'folders',
+          limit: PICKER_PAGE_LIMIT,
+        });
+        const flat =
+          foldRes.ok && foldRes.data?.status === 'done' ? (foldRes.data.folders ?? []) : [];
+        folderTree = {
+          account_id: accountId,
+          hierarchical: false,
+          current_folder: null,
+          breadcrumbs: [],
+          folders: flat.map((f) => ({
+            folder_id: f.folder_id,
+            external_id: f.folder_id,
+            grouping_kind: f.grouping_kind,
+            name: f.path || f.name,
+            path: f.path,
+            parent_folder_id: f.parent_folder_id,
+            has_children: false,
+            direct_item_count: f.item_count,
+            subtree_item_count: f.item_count,
+            sync_mode: f.sync_mode ?? null,
+            effective_sync_mode: f.sync_mode ?? null,
+            inherited_sync_mode: null,
+            inherited_from_name: null,
+            has_mixed_descendants: false,
+          })),
+          exceptions: [],
+          total_children: flat.length,
+          has_more: Boolean(foldRes.ok && foldRes.data?.status === 'done' && foldRes.data.next_cursor),
+        };
+      }
+      const rules = [...convRulesPage.rules, ...folderRulesPage.rules];
       const sourceDisplayName = st.data?.available_connectors?.find(
         (c) => c.source_id === account.source,
       )?.display_name;
@@ -572,7 +603,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           account,
           ...(sourceDisplayName ? { sourceDisplayName } : {}),
           conversations: convs,
-          folders,
+          folderTree,
           rules,
           mode: viewParam,
           nowMs: nowMs(),

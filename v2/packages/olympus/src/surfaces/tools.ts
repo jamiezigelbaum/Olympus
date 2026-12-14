@@ -190,6 +190,7 @@ export const MANAGE_OP_FIELDS: ManageOpFieldTable = Object.freeze({
         ['sync_mode'],
         ['folder_id', 'folder', 'account_id', 'source', 'sync_mode'],
       ),
+      list_folder_tree: fieldSpec(['account_id'], ['account_id', 'parent_folder_id', 'limit']),
       prune_filtered: fieldSpec(
         [],
         [
@@ -370,6 +371,7 @@ function buildManageProperties(sourceIds: readonly string[]): Record<ManageFlatK
     ssh_host: str('SSH host name for server tunnel command.'),
     local_port: int('Local loopback port for SSH tunnel.', 1024), // number-ok: unprivileged TCP port floor
     folder_id: str('Folder or label ID for set_folder_sync_mode or prune_filtered.'),
+    parent_folder_id: str('Parent folder ID for list_folder_tree (omit for root level).'),
     folder: str('Folder path, label ID, or name for set_folder_sync_mode.'),
     sync_mode: strEnum(
       ['full', 'names_only', 'skip', 'inherit'],

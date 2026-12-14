@@ -385,14 +385,57 @@ export function createStoreEntities(
       if (readonly) throw new Error('Store is read-only');
       const id = folderId.trim();
       if (!id) return null;
-      const updated = db
-        .prepare(
-          'UPDATE folders SET sync_mode = ? WHERE id = ? RETURNING *',
-          'folder_set_sync_mode',
-        )
-        .get<Folder>(syncMode, id);
-      if (!updated) return null;
-      return written(updated);
+      return db.transaction(() => {
+        const prev = db
+          .prepare('SELECT * FROM folders WHERE id = ?', 'folder_get_before_mode')
+          .get<Folder>(id);
+        if (!prev) return null;
+        const updated = db
+          .prepare(
+            'UPDATE folders SET sync_mode = ? WHERE id = ? RETURNING *',
+            'folder_set_sync_mode',
+          )
+          .get<Folder>(syncMode, id);
+        if (!updated) return null;
+        // When changing a folder's sync_mode, clear redundant/less-strict sync_mode on descendants
+        // (both via parent_folder_id and via path prefix for v1-migrated folders) so inheritance works.
+        if (syncMode !== null) {
+          const clearModes: SyncMode[] =
+            syncMode === 'skip'
+              ? ['full', 'names_only', 'skip']
+              : syncMode === 'names_only'
+                ? ['full', 'names_only']
+                : prev.sync_mode
+                  ? [prev.sync_mode, 'full']
+                  : ['full'];
+          const ph = placeholders(clearModes.length);
+          db.prepare(
+            `WITH RECURSIVE desc(id) AS (
+               SELECT id FROM folders WHERE parent_folder_id = ?
+               UNION ALL
+               SELECT c.id FROM folders c JOIN desc d ON c.parent_folder_id = d.id
+             )
+             UPDATE folders
+                SET sync_mode = NULL
+              WHERE id IN (SELECT id FROM desc)
+                AND sync_mode IN (${ph})`,
+            'folder_cascade_mode_parent',
+          ).run(id, ...clearModes);
+          const normPath = prev.path?.trim().replace(/\/+$/, '');
+          if (normPath && normPath.startsWith('/') && normPath.length > 1) {
+            db.prepare(
+              `UPDATE folders
+                  SET sync_mode = NULL
+                WHERE account_id = ?
+                  AND id != ?
+                  AND LOWER(path) LIKE LOWER(?) || '/%'
+                  AND sync_mode IN (${ph})`,
+              'folder_cascade_mode_path',
+            ).run(prev.account_id, id, normPath, ...clearModes);
+          }
+        }
+        return written(updated);
+      })();
     },
 
     async resolveFolderSyncModes(

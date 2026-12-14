@@ -11,6 +11,8 @@ import {
   tierName,
 } from '../html.ts';
 import type {
+  FolderTreeLevel,
+  FolderTreeNode,
   ListResult,
   OwnerRule,
   StatusAvailableConnector,
@@ -280,11 +282,110 @@ export function renderSourcesScreen(input: {
   `;
 }
 
+const SYNC_SEGMENT_OPTIONS = [
+  ['full', 'Full'],
+  ['names_only', 'Names'],
+  ['skip', 'Skip'],
+] as const;
+
+function syncModeShortLabel(mode: 'full' | 'names_only' | 'skip'): string {
+  if (mode === 'skip') return 'Skip';
+  if (mode === 'names_only') return 'Names';
+  return 'Full';
+}
+
+function renderFolderTreeRow(input: {
+  readonly node: FolderTreeNode;
+  readonly baseHref: string;
+  readonly hierarchical: boolean;
+  readonly rule?: OwnerRule;
+  readonly isThisFolder?: boolean;
+}): string {
+  const { node, baseHref, hierarchical, rule, isThisFolder } = input;
+  const initSync = node.sync_mode ?? 'inherit';
+  const inheritedSync = node.inherited_sync_mode ?? 'full';
+  const effectiveSync = node.effective_sync_mode ?? 'full';
+  const inheritedFrom = node.inherited_from_name ?? '';
+  const initPriv = rule && rule.tier !== null ? String(rule.tier) : 'default';
+  const privTintClass = initPriv === 'default' ? '' : ` priv-${initPriv}`;
+  const count = hierarchical ? node.subtree_item_count : node.direct_item_count;
+  const countLabel = `${formatCount(count)} ${count === 1 ? 'item' : 'items'}`;
+  const childHref = `${baseHref}?view=folders&parent=${encodeURIComponent(node.folder_id)}`;
+  const filterText = `${node.name} ${node.path ?? ''} ${node.grouping_kind}`.toLowerCase();
+
+  const segButtons = SYNC_SEGMENT_OPTIONS.map(([val, text]) => {
+    const isExplicit = node.sync_mode === val;
+    const isInherited = node.sync_mode === null && effectiveSync === val;
+    const cls = isExplicit ? 'seg-opt on' : isInherited ? 'seg-opt inherited' : 'seg-opt';
+    const title = isExplicit
+      ? 'Explicitly set — click again to inherit'
+      : isInherited
+        ? `Inherited from ${inheritedFrom || 'default'}`
+        : '';
+    return `<button class="${cls}" type="button" data-fseg-val="${val}" aria-pressed="${isExplicit || isInherited ? 'true' : 'false'}"${title ? ` title="${escapeHtml(title)}"` : ''}>${text}</button>`;
+  }).join('');
+
+  const privOpts = [
+    ['default', 'Auto'],
+    [String(LEVEL_PRIVATE), 'Internal'],
+    [String(LEVEL_SECURE), 'Confidential'],
+    [String(LEVEL_SECRET), 'Secret'],
+  ]
+    .map(
+      ([val, text]) =>
+        `<option value="${val}"${val === initPriv ? ' selected' : ''}>${text}</option>`,
+    )
+    .join('');
+
+  const privHidden = effectiveSync === 'skip' ? ' hidden' : '';
+  const ruleIdAttr = rule ? ` data-rule-id="${escapeHtml(rule.id)}"` : '';
+  const mixedTag = node.has_mixed_descendants
+    ? '<span class="ftag-mixed" title="Subfolders use different sync modes">Mixed</span>'
+    : '';
+
+  const leftHtml = isThisFolder
+    ? `<span class="this-tag">This folder</span>
+       <span class="fname">${escapeHtml(node.name)}</span>
+       ${mixedTag}
+       <span class="fmeta">${escapeHtml(countLabel)}</span>`
+    : `${
+        node.has_children
+          ? `<a class="fchev" data-tree-nav href="${childHref}" aria-label="${escapeHtml(`Open ${node.name}`)}">&#8250;</a>`
+          : '<span class="fchev-gap" aria-hidden="true"></span>'
+      }
+       ${
+         node.has_children
+           ? `<a class="fname fname-link" data-tree-nav href="${childHref}">${escapeHtml(node.name)}</a>`
+           : `<span class="fname">${escapeHtml(node.name)}</span>`
+       }
+       ${mixedTag}
+       <span class="fmeta">${escapeHtml(countLabel)}</span>`;
+
+  const rowClass = isThisFolder ? 'frow this-row' : 'frow';
+  const pickerAttr = isThisFolder ? '' : ` data-picker-row="${escapeHtml(filterText)}"`;
+
+  return `<div class="${rowClass}"${pickerAttr} data-ftree-row
+    data-folder-id="${escapeHtml(node.folder_id)}"
+    data-folder-name="${escapeHtml(node.name)}"
+    data-init-sync="${escapeHtml(initSync)}"
+    data-cur-sync="${escapeHtml(initSync)}"
+    data-inherited-sync="${escapeHtml(inheritedSync)}"
+    data-inherited-from="${escapeHtml(inheritedFrom)}"
+    data-init-priv="${escapeHtml(initPriv)}"
+    data-cur-priv="${escapeHtml(initPriv)}"${ruleIdAttr}>
+    <div class="frow-left">${leftHtml}</div>
+    <div class="frow-ctrl">
+      <div class="seg fseg" role="group" aria-label="${escapeHtml(`Sync mode for ${node.name}`)}">${segButtons}</div>
+      <select class="priv-pill${privTintClass}" data-ftree-priv aria-label="${escapeHtml(`Privacy for ${node.name}`)}"${privHidden}>${privOpts}</select>
+    </div>
+  </div>`;
+}
+
 export function renderSourcePickerScreen(input: {
   readonly account: StatusSourceEntry;
   readonly sourceDisplayName?: string;
   readonly conversations: ListResult;
-  readonly folders: ListResult;
+  readonly folderTree: FolderTreeLevel;
   readonly rules: readonly OwnerRule[];
   readonly mode: 'conversations' | 'folders';
   readonly nowMs: number;
@@ -298,7 +399,8 @@ export function renderSourcePickerScreen(input: {
 
   const baseHref = `/sources/${encodeURIComponent(input.account.account_id)}/picker`;
   const hasConvs = (input.conversations.conversations?.length ?? 0) > 0;
-  const hasFolders = (input.folders.folders?.length ?? 0) > 0;
+  const hasFolders =
+    input.folderTree.total_children > 0 || input.folderTree.current_folder !== null;
   const activeMode =
     input.mode === 'folders' && !hasFolders && hasConvs
       ? 'conversations'
@@ -314,18 +416,18 @@ export function renderSourcePickerScreen(input: {
   }
   if (hasFolders || !hasConvs) {
     tabItems.push(
-      `<a class="subtab${activeMode === 'folders' ? ' on' : ''}" href="${baseHref}?view=folders">Folders &amp; labels (${formatCount(input.folders.folders?.length ?? 0)})</a>`,
+      `<a class="subtab${activeMode === 'folders' ? ' on' : ''}" href="${baseHref}?view=folders">Folders &amp; labels</a>`,
     );
   }
   const tabs = tabItems.length > 1 ? `<div class="subtabs">${tabItems.join('')}</div>` : '';
 
-  let listHtml = '';
-  let nextCursor: string | null | undefined;
+  const acctLabel = formatAccountLabel(input.account);
+  const sourceHeading = input.sourceDisplayName ?? formatSourceTitle(input.account.source);
 
   if (activeMode === 'conversations') {
     const convs = input.conversations.conversations ?? [];
-    nextCursor = input.conversations.next_cursor;
-    listHtml =
+    const nextCursor = input.conversations.next_cursor;
+    const listHtml =
       convs.length === 0
         ? '<div class="srow nodot"><div class="smain"><div class="sline">No chats or threads indexed for this source.</div></div></div>'
         : convs
@@ -351,68 +453,137 @@ export function renderSourcePickerScreen(input: {
               </div>`;
             })
             .join('');
-  } else {
-    const folders = input.folders.folders ?? [];
-    nextCursor = input.folders.next_cursor;
-    listHtml =
-      folders.length === 0
-        ? '<div class="srow nodot"><div class="smain"><div class="sline">No folders or labels indexed for this source.</div></div></div>'
-        : folders
-            .map((f) => {
-              const rule = folderRules.get(f.folder_id);
-              const label = f.path || f.name;
-              const filterText = `${label} ${f.grouping_kind}`.toLowerCase();
-              const curSync = f.sync_mode ?? 'inherit';
-              const syncOpts = (
-                [
-                  ['inherit', 'Sync: Default'],
-                  ['full', 'Sync: Full'],
-                  ['names_only', 'Sync: Names only'],
-                  ['skip', 'Sync: Skip'],
-                ] as const
-              )
-                .map(
-                  ([val, text]) =>
-                    `<option value="${val}"${curSync === val ? ' selected' : ''}>${text}</option>`,
-                )
-                .join('');
-              return `<div class="srow nodot" data-picker-row="${escapeHtml(filterText)}">
-                <div class="smain">
-                  <div class="stitle">
-                    <span>${escapeHtml(label)}</span>
-                  </div>
-                  <div class="sline">${formatCount(f.item_count)} items</div>
-                </div>
-                <div class="sact">
-                  <select class="sel sm" data-sync-mode-select data-folder-id="${escapeHtml(f.folder_id)}" aria-label="${escapeHtml(`Sync mode for ${label}`)}">${syncOpts}</select>
-                  ${renderPrivacySelect({
-                    targetKind: 'folder',
-                    targetId: f.folder_id,
-                    currentRule: rule,
-                    label: `Privacy choice for ${label}`,
-                  })}
-                  <span class="actmsg" role="status"></span>
-                </div>
-              </div>`;
-            })
-            .join('');
+    const nextLink = nextCursor
+      ? `<div class="pbuttons"><a class="btn sm" href="${baseHref}?view=conversations&cursor=${encodeURIComponent(nextCursor)}">Next page</a></div>`
+      : '';
+    return `
+      <p class="pnote"><a href="/sources">&larr; Back to Sources</a></p>
+      <h1 class="ptitle">${escapeHtml(sourceHeading)} <span class="sublabel">${escapeHtml(acctLabel)}</span></h1>
+      <p class="pintro">Set privacy defaults for individual chats and threads.</p>
+      ${tabs}
+      <div class="rowform" style="margin-bottom:12px">
+        <input type="text" data-picker-filter placeholder="Filter chats…" style="flex:1 1 240px" autocomplete="off">
+      </div>
+      <div class="srows">${listHtml}</div>
+      ${nextLink}
+    `;
   }
 
-  const nextLink = nextCursor
-    ? `<div class="pbuttons"><a class="btn sm" href="${baseHref}?view=${activeMode}&cursor=${encodeURIComponent(nextCursor)}">Next page</a></div>`
-    : '';
-  const acctLabel = formatAccountLabel(input.account);
+  // Option A drill-down folder picker (1.x design + quiet inline privacy pill)
+  const tree = input.folderTree;
+  const cur = tree.current_folder;
+  let crumbsHtml = '';
+  if (cur) {
+    const parentHref = cur.parent_folder_id
+      ? `${baseHref}?view=folders&parent=${encodeURIComponent(cur.parent_folder_id)}`
+      : `${baseHref}?view=folders`;
+    const trail = [
+      `<a data-tree-nav href="${baseHref}?view=folders">${escapeHtml(sourceHeading)}</a>`,
+      ...tree.breadcrumbs.map((b, idx) =>
+        idx === tree.breadcrumbs.length - 1
+          ? `<span class="ftree-cur">${escapeHtml(b.name)}</span>`
+          : `<a data-tree-nav href="${baseHref}?view=folders&parent=${encodeURIComponent(b.folder_id)}">${escapeHtml(b.name)}</a>`,
+      ),
+    ].join('<span class="ftree-sep" aria-hidden="true">/</span>');
+    crumbsHtml = `<div class="ftree-crumbs">
+      <a class="btn sm" data-tree-nav href="${parentHref}">&larr; Back</a>
+      <nav class="ftree-trail" aria-label="Folder path">${trail}</nav>
+    </div>`;
+  }
 
-  const sourceHeading = input.sourceDisplayName ?? formatSourceTitle(input.account.source);
+  const thisFolderHtml = cur
+    ? `<div class="ftree-this">${renderFolderTreeRow({
+        node: cur,
+        baseHref,
+        hierarchical: tree.hierarchical,
+        rule: folderRules.get(cur.folder_id),
+        isThisFolder: true,
+      })}</div>`
+    : '';
+
+  const filterBarHtml =
+    tree.folders.length > 0
+      ? `<div class="rowform" style="margin-bottom:10px">
+          <input type="text" data-picker-filter placeholder="Filter folders…" style="flex:1 1 240px" autocomplete="off">
+        </div>`
+      : '';
+
+  const rowsHtml =
+    tree.folders.length === 0
+      ? `<div class="frow frow-empty"><span class="fmeta">${
+          cur ? 'No subfolders inside this folder.' : 'No folders or labels indexed for this source.'
+        }</span></div>`
+      : tree.folders
+          .map((node) =>
+            renderFolderTreeRow({
+              node,
+              baseHref,
+              hierarchical: tree.hierarchical,
+              rule: folderRules.get(node.folder_id),
+            }),
+          )
+          .join('');
+
+  const moreNoteHtml = tree.has_more
+    ? `<p class="pnote" style="margin-top:8px">Showing first ${formatCount(tree.folders.length)} of ${formatCount(tree.total_children)} folders at this level.</p>`
+    : '';
+
+  let exceptionsHtml = '';
+  if (!cur && tree.exceptions.length > 0) {
+    const excItems = tree.exceptions
+      .map((ex) => {
+        const targetParent = ex.parent_folder_id || ex.folder_id;
+        const href = `${baseHref}?view=folders&parent=${encodeURIComponent(targetParent)}`;
+        const label = ex.path || ex.name;
+        const badgeCls =
+          ex.sync_mode === 'skip'
+            ? 'pill warn'
+            : ex.sync_mode === 'names_only'
+              ? 'pill'
+              : 'pill good';
+        return `<a class="fexc-item" data-tree-nav href="${href}">
+          <span class="fexc-path">${escapeHtml(label)}</span>
+          <span class="fexc-right">
+            <span class="${badgeCls}">${syncModeShortLabel(ex.sync_mode)}</span>
+            <span class="fexc-arrow" aria-hidden="true">&#8250;</span>
+          </span>
+        </a>`;
+      })
+      .join('');
+    exceptionsHtml = `<div class="fexc-section">
+      <div class="sect" style="margin-top:22px">Exceptions (${formatCount(tree.exceptions.length)})</div>
+      <p class="pnote">Folders with their own sync mode instead of inheriting from their parent.</p>
+      <div class="fexc-list">${excItems}</div>
+    </div>`;
+  }
+
+  const introText = tree.hierarchical
+    ? 'Choose how each folder is synced and its privacy level. Subfolders inherit from their parent unless you set an exception.'
+    : 'Choose how each label or folder is synced and its privacy level.';
+
   return `
-    <p class="pnote"><a href="/sources">&larr; Back to Sources</a></p>
+    <p class="pnote"><a data-tree-nav href="/sources">&larr; Back to Sources</a></p>
     <h1 class="ptitle">${escapeHtml(sourceHeading)} <span class="sublabel">${escapeHtml(acctLabel)}</span></h1>
-    <p class="pintro">Set privacy defaults for individual chats, threads, folders, or labels.</p>
+    <p class="pintro">${introText}</p>
     ${tabs}
-    <div class="rowform" style="margin-bottom:12px">
-      <input type="text" data-picker-filter placeholder="Filter…" style="flex:1 1 240px" autocomplete="off">
+    <div class="ftree" data-folder-tree data-account-id="${escapeHtml(input.account.account_id)}">
+      ${crumbsHtml}
+      ${thisFolderHtml}
+      ${filterBarHtml}
+      <div class="ftree-rows">${rowsHtml}</div>
+      ${moreNoteHtml}
+      ${exceptionsHtml}
+      <div class="picker-savebar" data-ftree-savebar hidden>
+        <div class="picker-save-copy">
+          <strong data-ftree-save-title>Unsaved changes</strong>
+          <span class="pnote" data-ftree-save-detail style="margin:0"></span>
+        </div>
+        <div class="picker-save-actions">
+          <span class="actmsg" data-ftree-save-msg role="status"></span>
+          <button class="btn sm" type="button" data-ftree-discard>Discard</button>
+          <button class="btn primary sm" type="button" data-ftree-save>Save changes</button>
+        </div>
+      </div>
     </div>
-    <div class="srows">${listHtml}</div>
-    ${nextLink}
   `;
 }

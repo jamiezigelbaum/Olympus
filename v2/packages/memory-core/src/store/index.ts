@@ -7,6 +7,7 @@ import type { Store, StoreDeps } from '../contracts/store.ts';
 import { assertItemSchemaPolicy } from './chunks.ts';
 import { openDatabase } from './driver.ts';
 import { createStoreEntities } from './entities.ts';
+import { readFolderTreeLevel } from './folder-tree.ts';
 import { pruneFilteredItemsTx, readIngestionAudit, reconcileIngestionTx } from './ingestion.ts';
 import { createJournalSettler, placeOriginalLocked } from './journal.ts';
 import { deleteSourceDataTx, snapshotStoreTo } from './lifecycle.ts';
@@ -60,6 +61,7 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
       throw new Error('Cannot deleteSourceData inside withWriteBatch');
     },
     getIngestionAudit: async (scope) => readIngestionAudit(db, limits, scope),
+    getFolderTreeLevel: async (scope, input) => readFolderTreeLevel(db, limits, scope, input),
     reconcileIngestion: async () => {
       throw new Error('Cannot reconcileIngestion inside withWriteBatch');
     },
@@ -144,6 +146,7 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
       deleteSourceDataTx(db, source, options, journal.settle, readonly),
     ),
     getIngestionAudit: async (scope) => readIngestionAudit(db, limits, scope),
+    getFolderTreeLevel: async (scope, input) => readFolderTreeLevel(db, limits, scope, input),
     reconcileIngestion: guardWrite(async (input) => {
       const result = reconcileIngestionTx(db, limits, input, readonly);
       after();

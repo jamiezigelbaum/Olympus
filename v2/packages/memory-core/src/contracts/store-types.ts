@@ -660,3 +660,51 @@ export interface PruneFilteredItemsResult {
   readonly media_owed: number;
   readonly clear_owed_since: number | null;
 }
+
+export interface FolderTreeNode {
+  readonly folder_id: string;
+  readonly external_id: string;
+  readonly grouping_kind: GroupingKind;
+  readonly name: string;
+  readonly path: string | null;
+  readonly parent_folder_id: string | null;
+  readonly has_children: boolean;
+  readonly direct_item_count: number;
+  readonly subtree_item_count: number;
+  readonly sync_mode: SyncMode | null;
+  readonly effective_sync_mode: SyncMode | null;
+  readonly inherited_sync_mode: SyncMode | null;
+  readonly inherited_from_name: string | null;
+  readonly has_mixed_descendants: boolean;
+}
+
+export interface FolderTreeBreadcrumb {
+  readonly folder_id: string;
+  readonly name: string;
+  readonly path: string | null;
+}
+
+export interface FolderTreeException {
+  readonly folder_id: string;
+  readonly name: string;
+  readonly path: string | null;
+  readonly sync_mode: SyncMode;
+  readonly parent_folder_id: string | null;
+}
+
+export interface FolderTreeLevelInput {
+  readonly account_id: string;
+  readonly parent_folder_id?: string | null;
+  readonly limit?: number;
+}
+
+export interface FolderTreeLevel {
+  readonly account_id: string;
+  readonly hierarchical: boolean;
+  readonly current_folder: FolderTreeNode | null;
+  readonly breadcrumbs: readonly FolderTreeBreadcrumb[];
+  readonly folders: readonly FolderTreeNode[];
+  readonly exceptions: readonly FolderTreeException[];
+  readonly total_children: number;
+  readonly has_more: boolean;
+}

@@ -31,6 +31,8 @@ import type {
   ApplyFolderMembersResult,
   AccountHealthPatch,
   ApplyOwnerRuleChangeResult,
+  FolderTreeLevel,
+  FolderTreeLevelInput,
   IdentityKey,
   ItemOriginal,
   ImportSettledItemInput,
@@ -216,6 +218,10 @@ export interface Store {
     readonly folder: string;
   }): Promise<Folder | null>;
   setFolderSyncMode?(folderId: string, syncMode: SyncMode | null): Promise<Folder | null>;
+  getFolderTreeLevel?(
+    scope: ReadScope,
+    input: FolderTreeLevelInput,
+  ): Promise<FolderTreeLevel>;
   resolveFolderSyncModes?(
     accountId: string,
     folderIds: readonly string[],

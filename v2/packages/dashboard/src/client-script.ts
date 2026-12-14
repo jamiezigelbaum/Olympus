@@ -815,6 +815,284 @@ export const DASHBOARD_APP_JS = `(function () {
       });
   });
 
+  // Option A drill-down folder picker: staged sync-mode segmented pills + quiet privacy select
+  function syncFolderRowVisuals(row) {
+    var initSync = row.getAttribute('data-init-sync') || 'inherit';
+    var curSync = row.getAttribute('data-cur-sync') || 'inherit';
+    var inhSync = row.getAttribute('data-inherited-sync') || 'full';
+    var inhFrom = row.getAttribute('data-inherited-from') || '';
+    var initPriv = row.getAttribute('data-init-priv') || 'default';
+    var curPriv = row.getAttribute('data-cur-priv') || 'default';
+    var effSync = curSync === 'inherit' ? inhSync : curSync;
+
+    var btns = row.querySelectorAll('[data-fseg-val]');
+    for (var i = 0; i < btns.length; i++) {
+      var b = btns[i];
+      var v = b.getAttribute('data-fseg-val');
+      b.classList.remove('on', 'inherited');
+      if (curSync !== 'inherit' && v === curSync) {
+        b.classList.add('on');
+        b.setAttribute('aria-pressed', 'true');
+        b.setAttribute('title', 'Explicitly set — click again to inherit');
+      } else if (curSync === 'inherit' && v === effSync) {
+        b.classList.add('inherited');
+        b.setAttribute('aria-pressed', 'true');
+        b.setAttribute('title', 'Inherited from ' + (inhFrom || 'default'));
+      } else {
+        b.setAttribute('aria-pressed', 'false');
+        b.removeAttribute('title');
+      }
+    }
+
+    var privSel = row.querySelector('[data-ftree-priv]');
+    if (privSel) {
+      privSel.hidden = effSync === 'skip';
+      privSel.classList.remove('priv-10', 'priv-20', 'priv-30');
+      if (curPriv !== 'default') privSel.classList.add('priv-' + curPriv);
+    }
+
+    var dirty = curSync !== initSync || curPriv !== initPriv;
+    row.classList.toggle('frow-dirty', dirty);
+  }
+
+  function collectFolderTreeChanges(treeEl) {
+    var rows = treeEl.querySelectorAll('[data-ftree-row]');
+    var syncChanges = [];
+    var privChanges = [];
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      var fid = r.getAttribute('data-folder-id');
+      var fname = r.getAttribute('data-folder-name') || fid;
+      var initSync = r.getAttribute('data-init-sync') || 'inherit';
+      var curSync = r.getAttribute('data-cur-sync') || 'inherit';
+      var initPriv = r.getAttribute('data-init-priv') || 'default';
+      var curPriv = r.getAttribute('data-cur-priv') || 'default';
+      var ruleId = r.getAttribute('data-rule-id') || '';
+      if (curSync !== initSync) {
+        syncChanges.push({ row: r, folderId: fid, folderName: fname, syncMode: curSync });
+      }
+      if (curPriv !== initPriv) {
+        privChanges.push({ row: r, folderId: fid, folderName: fname, level: curPriv, ruleId: ruleId });
+      }
+    }
+    return { syncChanges: syncChanges, privChanges: privChanges };
+  }
+
+  function updateFolderTreeSaveBar(treeEl) {
+    var bar = treeEl.querySelector('[data-ftree-savebar]');
+    if (!bar) return;
+    var ch = collectFolderTreeChanges(treeEl);
+    var total = ch.syncChanges.length + ch.privChanges.length;
+    bar.hidden = total === 0;
+    if (total === 0) return;
+
+    var titleEl = bar.querySelector('[data-ftree-save-title]');
+    var detailEl = bar.querySelector('[data-ftree-save-detail]');
+    var msgEl = bar.querySelector('[data-ftree-save-msg]');
+    if (msgEl) setMsg(msgEl, '', '');
+
+    var parts = [];
+    if (ch.syncChanges.length > 0) {
+      parts.push(
+        ch.syncChanges.length + ' folder sync ' + (ch.syncChanges.length === 1 ? 'change' : 'changes'),
+      );
+    }
+    if (ch.privChanges.length > 0) {
+      parts.push(
+        ch.privChanges.length + ' privacy ' + (ch.privChanges.length === 1 ? 'change' : 'changes'),
+      );
+    }
+    if (titleEl) titleEl.textContent = 'What happens when you save: ' + parts.join(' · ');
+
+    var details = [];
+    var skipCount = 0;
+    var namesCount = 0;
+    var fullCount = 0;
+    var inheritCount = 0;
+    for (var i = 0; i < ch.syncChanges.length; i++) {
+      var m = ch.syncChanges[i].syncMode;
+      if (m === 'skip') skipCount++;
+      else if (m === 'names_only') namesCount++;
+      else if (m === 'full') fullCount++;
+      else inheritCount++;
+    }
+    if (skipCount > 0) details.push(skipCount + ' Skip (won’t ingest new files)');
+    if (namesCount > 0) details.push(namesCount + ' Names only (titles & paths only)');
+    if (fullCount > 0) details.push(fullCount + ' Full');
+    if (inheritCount > 0) details.push(inheritCount + ' reset to inherit');
+    if (ch.privChanges.length > 0) details.push('privacy defaults updated for selected folders');
+    if (detailEl) detailEl.textContent = details.join(' · ');
+  }
+
+  document.addEventListener('click', function (ev) {
+    var segBtn = ev.target && ev.target.closest ? ev.target.closest('[data-fseg-val]') : null;
+    if (!segBtn) return;
+    var row = segBtn.closest('[data-ftree-row]');
+    var treeEl = segBtn.closest('[data-folder-tree]');
+    if (!row || !treeEl) return;
+    var clicked = segBtn.getAttribute('data-fseg-val');
+    var curSync = row.getAttribute('data-cur-sync') || 'inherit';
+    var nextSync = curSync === clicked ? 'inherit' : clicked;
+    row.setAttribute('data-cur-sync', nextSync);
+    syncFolderRowVisuals(row);
+    updateFolderTreeSaveBar(treeEl);
+  });
+
+  document.addEventListener('change', function (ev) {
+    var sel = ev.target && ev.target.closest ? ev.target.closest('[data-ftree-priv]') : null;
+    if (!sel) return;
+    var row = sel.closest('[data-ftree-row]');
+    var treeEl = sel.closest('[data-folder-tree]');
+    if (!row || !treeEl) return;
+    row.setAttribute('data-cur-priv', sel.value || 'default');
+    syncFolderRowVisuals(row);
+    updateFolderTreeSaveBar(treeEl);
+  });
+
+  document.addEventListener('click', function (ev) {
+    var discBtn = ev.target && ev.target.closest ? ev.target.closest('[data-ftree-discard]') : null;
+    if (!discBtn) return;
+    var treeEl = discBtn.closest('[data-folder-tree]');
+    if (!treeEl) return;
+    var rows = treeEl.querySelectorAll('[data-ftree-row]');
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      var initSync = r.getAttribute('data-init-sync') || 'inherit';
+      var initPriv = r.getAttribute('data-init-priv') || 'default';
+      r.setAttribute('data-cur-sync', initSync);
+      r.setAttribute('data-cur-priv', initPriv);
+      var privSel = r.querySelector('[data-ftree-priv]');
+      if (privSel) privSel.value = initPriv;
+      syncFolderRowVisuals(r);
+    }
+    updateFolderTreeSaveBar(treeEl);
+  });
+
+  document.addEventListener('click', function (ev) {
+    var saveBtn = ev.target && ev.target.closest ? ev.target.closest('[data-ftree-save]') : null;
+    if (!saveBtn) return;
+    var treeEl = saveBtn.closest('[data-folder-tree]');
+    if (!treeEl) return;
+    var ch = collectFolderTreeChanges(treeEl);
+    var total = ch.syncChanges.length + ch.privChanges.length;
+    if (total === 0) return;
+
+    var discBtn = treeEl.querySelector('[data-ftree-discard]');
+    var msgEl = treeEl.querySelector('[data-ftree-save-msg]');
+    saveBtn.disabled = true;
+    if (discBtn) discBtn.disabled = true;
+    setMsg(msgEl, 'Saving…', '');
+
+    var chain = Promise.resolve();
+    var failed = false;
+
+    ch.syncChanges.forEach(function (item) {
+      chain = chain.then(function () {
+        if (failed) return;
+        return postJson('/dashboard/api/manage', {
+          operation: {
+            action: 'setup',
+            op: 'set_folder_sync_mode',
+            folder_id: item.folderId,
+            sync_mode: item.syncMode,
+          },
+        }).then(function (res) {
+          if (handleErrorRedirect(res)) {
+            failed = true;
+            return;
+          }
+          if (!res.ok) {
+            failed = true;
+            setMsg(
+              msgEl,
+              (res.data && res.data.error && res.data.error.message) ||
+                'Could not save sync mode for ' + item.folderName,
+              'error',
+            );
+            return;
+          }
+          item.row.setAttribute('data-init-sync', item.syncMode);
+          syncFolderRowVisuals(item.row);
+        });
+      });
+    });
+
+    ch.privChanges.forEach(function (item) {
+      chain = chain.then(function () {
+        if (failed) return;
+        var op =
+          item.level === 'default'
+            ? item.ruleId
+              ? { action: 'privacy', op: 'remove_rule', rule_id: item.ruleId }
+              : null
+            : {
+                action: 'privacy',
+                op: 'set_rule',
+                target_kind: 'folder',
+                target_id: item.folderId,
+                level: Number(item.level),
+              };
+        if (!op) {
+          item.row.setAttribute('data-init-priv', 'default');
+          syncFolderRowVisuals(item.row);
+          return;
+        }
+        return manageWithInlineFreshTouch(op, msgEl).then(function (res) {
+          if (handleErrorRedirect(res)) {
+            failed = true;
+            return;
+          }
+          if (!res.ok) {
+            failed = true;
+            setMsg(
+              msgEl,
+              (res.data && res.data.error && res.data.error.message) ||
+                'Could not save privacy for ' + item.folderName,
+              'error',
+            );
+            return;
+          }
+          var d = res.data || {};
+          if (d.approval_required && d.approval_required.approval_url) {
+            failed = true;
+            window.location.href = d.approval_required.approval_url;
+            return;
+          }
+          item.row.setAttribute('data-init-priv', item.level);
+          var nextRuleId = d.detail && d.detail.rule_id;
+          if (item.level === 'default') item.row.removeAttribute('data-rule-id');
+          else if (nextRuleId) item.row.setAttribute('data-rule-id', nextRuleId);
+          syncFolderRowVisuals(item.row);
+        });
+      });
+    });
+
+    chain.then(function () {
+      saveBtn.disabled = false;
+      if (discBtn) discBtn.disabled = false;
+      if (failed) return;
+      setMsg(msgEl, 'Saved.', 'ok');
+      window.setTimeout(function () {
+        window.location.reload();
+      }, 280);
+    });
+  });
+
+  // Warn before navigating away from a folder level with unsaved staged edits
+  document.addEventListener('click', function (ev) {
+    if (ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+    var nav = ev.target && ev.target.closest ? ev.target.closest('[data-tree-nav]') : null;
+    if (!nav) return;
+    var treeEl = document.querySelector('[data-folder-tree]');
+    if (!treeEl) return;
+    var ch = collectFolderTreeChanges(treeEl);
+    if (ch.syncChanges.length + ch.privChanges.length > 0) {
+      if (!window.confirm('You have unsaved folder changes. Leave this folder without saving?')) {
+        ev.preventDefault();
+      }
+    }
+  });
+
   // Instant visual feedback on top-nav / sub-tab clicks so navigation feels immediate
   document.addEventListener('click', function (ev) {
     if (ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;

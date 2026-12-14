@@ -11,6 +11,7 @@ import type {
   FreshnessReport,
   Limits,
   Queue,
+  ReadScope,
   SourceDescriptor,
   Store,
 } from '@olympus/memory-core';
@@ -33,6 +34,7 @@ import { createSignInLifecycle, toTypedError } from './sign-in.ts';
 
 export interface SourceOperationsDeps {
   readonly store: Store;
+  readonly readScope?: ReadScope;
   readonly credentialStore: CredentialStore;
   readonly queue: Pick<Queue, 'requestFreshness' | 'withConnector' | 'withPendingConnector'>;
   readonly limits: Limits;
@@ -56,6 +58,7 @@ const HANDLED_OPS = new Set<ManageSetupOp['op']>([
   'disconnect_source',
   'rename_source',
   'set_folder_sync_mode',
+  'list_folder_tree',
   'prune_filtered',
   'sync_now',
 ]);
@@ -411,6 +414,36 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
     });
   }
 
+  async function handleListFolderTree(
+    op: ManageSetupOp,
+    tap: TapProof,
+  ): Promise<ManageExecution> {
+    if (tap === 'check') return { status: 'no_tap_needed' };
+    const accountId = typeof op.account_id === 'string' ? op.account_id.trim() : '';
+    if (!accountId) {
+      throw new EngineApiError('bad_request', 'list_folder_tree requires account_id.');
+    }
+    if (!deps.store.getFolderTreeLevel || !deps.readScope) {
+      throw new EngineApiError(
+        'engine_unavailable',
+        'Hierarchical folder tree is not supported by store.',
+      );
+    }
+    const parentId =
+      typeof op.parent_folder_id === 'string' && op.parent_folder_id.trim()
+        ? op.parent_folder_id.trim()
+        : null;
+    const tree = await deps.store.getFolderTreeLevel(deps.readScope, {
+      account_id: accountId,
+      parent_folder_id: parentId,
+      ...(typeof op.limit === 'number' && Number.isFinite(op.limit) ? { limit: op.limit } : {}),
+    });
+    return settledSetup(
+      `Loaded ${tree.folders.length} of ${tree.total_children} folder(s) for account.`,
+      { detail: { tree } },
+    );
+  }
+
   async function handlePruneFiltered(op: ManageSetupOp, tap: TapProof): Promise<ManageExecution> {
     if (tap === 'check') return { status: 'no_tap_needed' };
     if (!deps.store.pruneFilteredItems) {
@@ -453,6 +486,7 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
       if (op.op === 'disconnect_source') return handleDisconnect(op, tap);
       if (op.op === 'rename_source') return handleRenameSource(op, tap);
       if (op.op === 'set_folder_sync_mode') return handleSetFolderSyncMode(op, tap);
+      if (op.op === 'list_folder_tree') return handleListFolderTree(op, tap);
       if (op.op === 'prune_filtered') return handlePruneFiltered(op, tap);
       return handleSyncNow(op, tap);
     },
