@@ -133,11 +133,40 @@ function stripNullish(value: unknown): unknown {
   return value;
 }
 
-function normalizeFilterHostArgs(raw: Record<string, unknown>): Record<string, unknown> {
+const LIST_EXTRA_KEYS = new Set(['kind', 'group_by', 'sort', 'limit', 'cursor', 'call_id']);
+const SEARCH_ALLOWED_KEYS = new Set(['query', 'filter', 'sort', 'limit', 'cursor', 'call_id']);
+const READ_ALLOWED_KEYS = new Set([
+  'item_ids',
+  'conversation_id',
+  'last_n',
+  'filter',
+  'order',
+  'cursor',
+  'span',
+  'send_to_owner',
+  'call_id',
+]);
+const ANSWER_ALLOWED_KEYS = new Set(['question', 'filter', 'limit', 'call_id']);
+
+function pickKeys(
+  rec: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    if (allowed.has(k)) out[k] = v;
+  }
+  return out;
+}
+
+function normalizeFilterHostArgs(
+  raw: Record<string, unknown>,
+  allowedKeys?: ReadonlySet<string>,
+): Record<string, unknown> {
   const cleaned = stripNullish(raw) as Record<string, unknown>;
   const filter: Record<string, unknown> =
     cleaned.filter && typeof cleaned.filter === 'object' && !Array.isArray(cleaned.filter)
-      ? { ...(cleaned.filter as Record<string, unknown>) }
+      ? pickKeys(cleaned.filter as Record<string, unknown>, FILTER_KEYS)
       : {};
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(cleaned)) {
@@ -150,7 +179,7 @@ function normalizeFilterHostArgs(raw: Record<string, unknown>): Record<string, u
       if (filter[k] === undefined) filter[k] = v;
       continue;
     }
-    out[k] = v;
+    if (!allowedKeys || allowedKeys.has(k)) out[k] = v;
   }
   if (Object.keys(filter).length > 0) out.filter = filter;
   return out;
@@ -161,12 +190,14 @@ function normalizeListArgs(raw: Record<string, unknown>): Record<string, unknown
   const out: Record<string, unknown> = {};
   if (cleaned.filter && typeof cleaned.filter === 'object' && !Array.isArray(cleaned.filter)) {
     for (const [k, v] of Object.entries(cleaned.filter as Record<string, unknown>)) {
-      out[k === 'sources' ? 'source' : k] = v;
+      const mapped = k === 'sources' ? 'source' : k;
+      if (FILTER_KEYS.has(mapped)) out[mapped] = v;
     }
   }
   for (const [k, v] of Object.entries(cleaned)) {
     if (k === 'filter') continue;
-    out[k === 'sources' ? 'source' : k] = v;
+    const mapped = k === 'sources' ? 'source' : k;
+    if (FILTER_KEYS.has(mapped) || LIST_EXTRA_KEYS.has(mapped)) out[mapped] = v;
   }
   return out;
 }
@@ -399,29 +430,40 @@ export function createRemoteMcpHandler(options: RemoteMcpHandlerOptions) {
           );
         } else if (name === 'olympus_read') {
           outcome = await options.client.read(
-            normalizeFilterHostArgs(args) as unknown as ReadInput,
+            normalizeFilterHostArgs(args, READ_ALLOWED_KEYS) as unknown as ReadInput,
             turn,
           );
         } else if (name === 'olympus_search') {
-          const norm = normalizeFilterHostArgs(args);
+          const rawAliased = {
+            ...args,
+            ...(typeof args.query !== 'string' && typeof args.question === 'string'
+              ? { query: args.question }
+              : typeof args.query !== 'string' && typeof args.q === 'string'
+                ? { query: args.q }
+                : {}),
+          };
+          const norm = normalizeFilterHostArgs(rawAliased, SEARCH_ALLOWED_KEYS);
           const q = typeof norm.query === 'string' ? norm.query.trim() : '';
           if (!q) {
             const listInput = normalizeListArgs({
               ...norm,
               sort: norm.sort === 'newest' ? 'newest_saved' : undefined,
             });
-            delete listInput.query;
             outcome = await options.client.list(listInput as unknown as ListInput, turn);
           } else {
             outcome = await options.client.search(norm as unknown as SearchInput, turn);
           }
-        } else if (name === 'olympus_answer') {
-          const norm = normalizeFilterHostArgs(args);
-          if (typeof norm.question !== 'string' && typeof norm.query === 'string') {
-            norm.question = norm.query;
-            delete norm.query;
-          }
+        } else if (name === 'olympus_answer' || name === 'source_answer') {
+          const rawAliased = {
+            ...args,
+            ...(typeof args.question !== 'string' && typeof args.query === 'string'
+              ? { question: args.query }
+              : {}),
+          };
+          const norm = normalizeFilterHostArgs(rawAliased, ANSWER_ALLOWED_KEYS);
           outcome = await options.client.answer(norm as unknown as AnswerInput, turn);
+        } else if (name === 'source_index_status') {
+          outcome = await options.client.manage({ action: 'status' }, turn);
         } else if (name === 'olympus_manage') {
           const { call_id, ...op } = stripNullish(args) as Record<string, unknown>;
           outcome = await options.client.manage(

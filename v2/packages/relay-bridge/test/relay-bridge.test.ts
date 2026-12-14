@@ -551,6 +551,37 @@ describe('@olympus/relay-bridge (M5)', () => {
         };
         expect(searchJson.result.isError).toBeUndefined();
         expect(JSON.parse(searchJson.result.content[0]!.text).kind).toBe('items');
+
+        // Cached v1 ChatGPT olympus_search({ question, limit, detail }) aliases cleanly to v2 search
+        const legacySearch = await bridge.handleRequest({
+          method: 'POST',
+          path: '/mcp',
+          headers: [
+            ['content-type', 'application/json'],
+            ['authorization', `Bearer ${tok.access_token}`],
+          ],
+          body: Buffer.from(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 44,
+              method: 'tools/call',
+              params: {
+                name: 'olympus_search',
+                arguments: {
+                  question: 'recent bookmarks',
+                  limit: 10,
+                  detail: 'brief',
+                },
+              },
+            }),
+          ),
+        });
+        expect(legacySearch.status).toBe(200);
+        const legacyJson = JSON.parse(Buffer.from(legacySearch.body).toString('utf8')) as {
+          result: { isError?: boolean; content: Array<{ text: string }> };
+        };
+        expect(legacyJson.result.isError).toBeUndefined();
+        expect(Array.isArray(JSON.parse(legacyJson.result.content[0]!.text).hits)).toBe(true);
       } finally {
         await consent.close();
       }
