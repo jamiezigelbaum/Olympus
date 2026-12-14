@@ -32,8 +32,8 @@ jobs:
 
       - name: Install system extraction, sandbox & TTS tools (bubblewrap, espeak-ng, poppler-utils, ffmpeg)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap espeak-ng poppler-utils ffmpeg
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=15
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Acquire::Retries=3 -o Acquire::http::Timeout=15 bubblewrap espeak-ng poppler-utils ffmpeg
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
       - name: Install v2 workspace dependencies
