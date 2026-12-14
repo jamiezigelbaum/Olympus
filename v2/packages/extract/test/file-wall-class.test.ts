@@ -142,7 +142,12 @@ test('wall 1 starts the reader with a fixed environment', async () => {
         {},
       );
       expect(report.envNames.includes(environmentMarker)).toBe(false);
-      expect(report.envNames).toEqual(['HOME', 'LC_ALL', 'TMPDIR']);
+      // Linux bwrap --chdir always exports PWD=<scratchDir>; no host env vars cross the wall.
+      expect(report.envNames).toEqual(
+        process.platform === 'linux'
+          ? ['HOME', 'LC_ALL', 'PWD', 'TMPDIR']
+          : ['HOME', 'LC_ALL', 'TMPDIR'],
+      );
       expect(report.homeInScratch).toBe(true);
       expect(report.tempInScratch).toBe(true);
     });

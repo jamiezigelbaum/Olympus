@@ -500,7 +500,13 @@ export function createExtractRunner(options: ExtractRunnerOptions): ExtractRunne
         if (childRes.aborted) return { status: 'failed', error: 'aborted', retryable: true };
         if (childRes.stalled) return { status: 'failed', error: 'child_stalled', retryable: true };
         if (childRes.ok && box.result !== null) return box.result;
-        return { status: 'failed', error: 'child_failed', retryable: childRes.signal !== null };
+        // On Linux, bwrap forwards child fatal signals as POSIX exit code 128 + signal.
+        const killedBySignal =
+          childRes.signal !== null ||
+          (childRes.exitCode !== null &&
+            childRes.exitCode > 128 && // number-ok: POSIX 128 + signal exit base
+            childRes.exitCode < 256); // number-ok: POSIX 8-bit exit code ceiling
+        return { status: 'failed', error: 'child_failed', retryable: killedBySignal };
       });
     },
   };
