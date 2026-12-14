@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, v2-m1]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -17,7 +17,7 @@ concurrency:
 jobs:
   static:
     name: static checks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,8 +30,10 @@ jobs:
         with:
           bun-version-file: .bun-version
 
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+      - name: Install root and v2 dependencies
+        run: |
+          bun install --frozen-lockfile
+          (cd v2 && bun install --frozen-lockfile)
 
       - name: Check human-only commit authorship
         env:
@@ -60,23 +62,56 @@ jobs:
           fi
           bun scripts/credential-pattern-check.ts --base "$BASE" --head "$HEAD_SHA"
 
-      - name: Typecheck
-        run: |
-          bun x tsc --noEmit
-          bun run typecheck:connect-relay
-          bun run typecheck:exchange
+      - name: Typecheck root, connect-relay, and exchange
+        run: bun run typecheck
 
-      - name: Run v2 boundary check (once present)
+      - name: Build and verify OpenClaw plugin bundle, manifest, and skill parity
+        run: bun run build:plugin
+
+      - name: Run v2 boundary check
+        run: bun run boundaries:check
+
+  v2:
+    name: v2 format, typecheck, boundaries, and Bun tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: v2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: v2/.bun-version
+
+      - name: Install system extraction, sandbox & TTS tools (bubblewrap, espeak-ng, poppler-utils, ffmpeg)
         run: |
-          if [ -f v2/scripts/check-boundaries.ts ]; then
-            bun v2/scripts/check-boundaries.ts
-          else
-            echo "v2/scripts/check-boundaries.ts not yet created; skipping."
-          fi
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=15
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Acquire::Retries=3 -o Acquire::http::Timeout=15 bubblewrap espeak-ng poppler-utils ffmpeg
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Install v2 workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Formatter check (Biome, width 100)
+        run: bun run format:check
+
+      - name: Type-check every v2 package
+        run: bun run typecheck
+
+      - name: Check boundaries
+        run: bun run check:boundaries
+
+      - name: Run full v2 test suite under Bun
+        run: bun run test:bun
 
   relay:
     name: relay tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -93,7 +128,7 @@ jobs:
 
   exchange:
     name: exchange tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -110,7 +145,7 @@ jobs:
 
   bridge:
     name: Go bridge tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

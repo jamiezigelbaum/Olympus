@@ -3,7 +3,6 @@ name: v2
 on:
   push:
     branches:
-      - v2-m1
       - 'lane/**'
 
 permissions:

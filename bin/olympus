@@ -1,0 +1,50 @@
+#!/bin/sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+
+resolve_bun() {
+  if [ -n "${OLYMPUS_BUN:-}" ] && [ -x "${OLYMPUS_BUN}" ]; then
+    printf '%s\n' "$OLYMPUS_BUN"
+    return 0
+  fi
+  if [ -x "$HOME/.local/share/olympus-v2-bun/1.4.5/bin/bun" ]; then
+    printf '%s\n' "$HOME/.local/share/olympus-v2-bun/1.4.5/bin/bun"
+    return 0
+  fi
+  if command -v bun >/dev/null 2>&1; then
+    command -v bun
+    return 0
+  fi
+  printf '%s\n' 'olympus 2.0 requires Bun 1.4.5+ to run.' >&2
+  printf '%s\n' 'Install Bun from https://bun.sh/docs/installation, then rerun the command.' >&2
+  exit 127
+}
+
+BUN_BIN=$(resolve_bun)
+
+case "${1:-}" in
+  --version|-V|version)
+    exec "$BUN_BIN" -e "import p from '$ROOT_DIR/package.json'; console.log('olympus ' + p.version);"
+    ;;
+  engine)
+    shift
+    exec "$BUN_BIN" "$ROOT_DIR/v2/packages/olympus/src/engine/main.ts" "$@"
+    ;;
+  mcp)
+    shift
+    exec "$BUN_BIN" "$ROOT_DIR/v2/packages/olympus/src/surfaces/mcp/server.ts" "$@"
+    ;;
+  relay)
+    shift
+    exec "$BUN_BIN" "$ROOT_DIR/v2/packages/relay-bridge/src/main.ts" "$@"
+    ;;
+  migrate-v1)
+    shift
+    exec "$BUN_BIN" "$ROOT_DIR/v2/tools/migrate-v1/src/main.ts" "$@"
+    ;;
+  *)
+    exec "$BUN_BIN" "$ROOT_DIR/v2/scripts/olympus-cli.ts" "$@"
+    ;;
+esac

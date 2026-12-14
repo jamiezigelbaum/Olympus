@@ -13,105 +13,105 @@
     },
     "connectors/apple-messages": {
       "name": "@olympus/connector-apple-messages",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
       },
     },
     "connectors/archive-imports": {
       "name": "@olympus/connector-archive-imports",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
       },
     },
     "connectors/dropbox": {
       "name": "@olympus/connector-dropbox",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
       },
     },
     "connectors/evernote": {
       "name": "@olympus/connector-evernote",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
       },
     },
     "connectors/gdrive": {
       "name": "@olympus/connector-gdrive",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
       },
     },
     "connectors/gmail": {
       "name": "@olympus/connector-gmail",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
       },
     },
     "connectors/local-files": {
       "name": "@olympus/connector-local-files",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
       },
     },
     "connectors/readwise": {
       "name": "@olympus/connector-readwise",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
       },
     },
     "connectors/telegram": {
       "name": "@olympus/connector-telegram",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
       },
     },
     "connectors/whatsapp": {
       "name": "@olympus/connector-whatsapp",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
       },
     },
     "connectors/x": {
       "name": "@olympus/connector-x",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
       },
     },
     "packages/dashboard": {
       "name": "@olympus/dashboard",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
       },
     },
     "packages/extract": {
       "name": "@olympus/extract",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
       },
     },
     "packages/lifecycle": {
       "name": "@olympus/lifecycle",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
       },
     },
     "packages/memory-core": {
       "name": "@olympus/memory-core",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "better-sqlite3": "^12.4.1",
         "entities": "7.0.1",
@@ -123,7 +123,7 @@
     },
     "packages/models": {
       "name": "@olympus/models",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
         "js-yaml": "^4.1.0",
@@ -132,7 +132,7 @@
     },
     "packages/olympus": {
       "name": "@olympus/olympus",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@cfworker/json-schema": "4.1.8",
         "@modelcontextprotocol/sdk": "^1.32.2",
@@ -166,7 +166,7 @@
     },
     "packages/relay-bridge": {
       "name": "@olympus/relay-bridge",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
         "@olympus/olympus": "workspace:*",
@@ -174,7 +174,7 @@
     },
     "proving-ground": {
       "name": "@olympus/proving-ground",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
         "@olympus/olympus": "workspace:*",
@@ -183,7 +183,7 @@
     },
     "tools/migrate-v1": {
       "name": "@olympus/migrate-v1",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@olympus/lifecycle": "workspace:*",
         "@olympus/memory-core": "workspace:*",

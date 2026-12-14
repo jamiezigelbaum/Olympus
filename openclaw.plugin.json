@@ -1,0 +1,115 @@
+{
+  "id": "olympus",
+  "name": "Olympus",
+  "version": "2.0.0",
+  "description": "Private local second brain and OpenClaw surface client for the local Olympus 2.0 engine.",
+  "contracts": {
+    "tools": [
+      "olympus_list",
+      "olympus_read",
+      "olympus_search",
+      "olympus_answer",
+      "olympus_manage",
+      "olympus_export"
+    ]
+  },
+  "configContracts": {
+    "secretInputs": {
+      "paths": [
+        {
+          "path": "bearerToken",
+          "expected": "string"
+        },
+        {
+          "path": "secureBearerToken",
+          "expected": "string"
+        }
+      ]
+    }
+  },
+  "skills": [
+    "./skills/olympus"
+  ],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "baseUrl": {
+        "type": "string",
+        "description": "Loopback HTTP URL of the local Olympus engine."
+      },
+      "port": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 65535,
+        "description": "Loopback port of the local Olympus engine."
+      },
+      "bearerToken": {
+        "description": "Registered bearer token for this OpenClaw surface: either a literal string or a SecretRef resolved by OpenClaw.",
+        "anyOf": [
+          {
+            "type": "string",
+            "minLength": 1
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "source": {
+                "type": "string",
+                "enum": ["env", "file", "exec"]
+              },
+              "provider": {
+                "type": "string",
+                "minLength": 1
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": ["source", "provider", "id"]
+          }
+        ]
+      },
+      "secureBearerToken": {
+        "description": "Optional registered secure-agent bearer token used only when the calling OpenClaw agent's configured model slots are verified local or enclave-attested.",
+        "anyOf": [
+          {
+            "type": "string",
+            "minLength": 1
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "source": {
+                "type": "string",
+                "enum": ["env", "file", "exec"]
+              },
+              "provider": {
+                "type": "string",
+                "minLength": 1
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": ["source", "provider", "id"]
+          }
+        ]
+      }
+    }
+  },
+  "uiHints": {
+    "bearerToken": {
+      "label": "Olympus Engine Bearer Token",
+      "sensitive": true
+    },
+    "secureBearerToken": {
+      "label": "Olympus Secure-Agent Bearer Token",
+      "sensitive": true
+    }
+  }
+}

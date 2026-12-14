@@ -354,7 +354,7 @@ export function createRemoteMcpHandler(options: RemoteMcpHandlerOptions) {
             capabilities: { tools: {} },
             serverInfo: {
               name: 'olympus',
-              version: options.serverVersion ?? '2.0.0-alpha.0',
+              version: options.serverVersion ?? '2.0.0',
             },
           },
         },
