@@ -167,6 +167,46 @@ export async function executeSearch(
     };
   });
 
+  const facetSortValue = (v: number | `${number}+`): number =>
+    typeof v === 'number' ? v : Number.parseInt(v, 10) + 1;
+  const mergeFacetFloor = (
+    base: readonly { readonly key: string; readonly label: string; readonly count: number | `${number}+` }[],
+    counts: ReadonlyMap<string, number>,
+  ) => {
+    if (counts.size === 0) return base;
+    const byKey = new Map<string, { key: string; label: string; count: number | `${number}+` }>();
+    for (const row of base) byKey.set(row.key, { ...row });
+    for (const [key, count] of counts) {
+      const existing = byKey.get(key);
+      if (existing) {
+        if (typeof existing.count === 'number') existing.count = Math.max(existing.count, count);
+      } else {
+        byKey.set(key, { key, label: key, count });
+      }
+    }
+    return [...byKey.values()].sort(
+      (a, b) => facetSortValue(b.count) - facetSortValue(a.count) || a.key.localeCompare(b.key),
+    );
+  };
+  const candBySource = new Map<string, number>();
+  const candByYear = new Map<string, number>();
+  for (const c of ordered) {
+    const it = itemsById.get(c.item_id);
+    if (!it) continue;
+    candBySource.set(it.source, (candBySource.get(it.source) ?? 0) + 1);
+    const ts = itemTimestampMs(it);
+    if (ts > 0) {
+      const yr = String(new Date(ts).getUTCFullYear());
+      candByYear.set(yr, (candByYear.get(yr) ?? 0) + 1);
+    }
+  }
+  const mergedFacets: SearchFacets = {
+    by_source: mergeFacetFloor(countRes.facets.by_source, candBySource),
+    by_year: mergeFacetFloor(countRes.facets.by_year, candByYear),
+    by_person: countRes.facets.by_person,
+    by_folder: countRes.facets.by_folder,
+  };
+
   const nextOffset = offset + page.length;
   const nextCursor =
     nextOffset < ordered.length
@@ -180,7 +220,7 @@ export async function executeSearch(
     {
       hits,
       total_matching: totalMatching,
-      facets: countRes.facets,
+      facets: mergedFacets,
       ...(nextCursor ? { next_cursor: nextCursor } : {}),
       pool_capped,
       ...(degraded.length > 0 ? { degraded } : {}),
