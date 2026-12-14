@@ -30,8 +30,11 @@ jobs:
         with:
           bun-version-file: v2/.bun-version
 
-      - name: Install system extraction & TTS tools (espeak-ng, poppler-utils, ffmpeg)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends espeak-ng poppler-utils ffmpeg
+      - name: Install system extraction, sandbox & TTS tools (bubblewrap, espeak-ng, poppler-utils, ffmpeg)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap espeak-ng poppler-utils ffmpeg
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
       - name: Install v2 workspace dependencies
         run: bun install --frozen-lockfile
