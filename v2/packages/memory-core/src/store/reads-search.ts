@@ -245,7 +245,11 @@ function selectRareFtsOrExpr(db: SqliteDatabase, raw: string, limits: Limits): s
   }
   if (dfs.length === 0) return null;
   dfs.sort((a, b) => (a.cnt !== b.cnt ? a.cnt - b.cnt : b.token.length - a.token.length));
-  const rare = dfs.filter((d) => d.cnt < cap).slice(0, 3);
+  const rarest = dfs[0]!;
+  // Keep only terms within 4x of the rarest term's frequency (with a 200-doc floor) so a specific
+  // project/entity word isn't drowned out by generic words like "decisions" or "developments".
+  const maxAllowedDf = Math.max(200, rarest.cnt * 4); // number-ok: DF-ratio cutoff for rare fallback terms
+  const rare = dfs.filter((d) => d.cnt < cap && d.cnt <= maxAllowedDf).slice(0, 3);
   const chosen = rare.length > 0 ? rare : dfs.slice(0, 2);
   return buildFtsQuery(chosen.map((d) => d.token).join(' '), 'or');
 }

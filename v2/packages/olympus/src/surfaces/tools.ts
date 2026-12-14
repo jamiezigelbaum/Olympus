@@ -482,7 +482,9 @@ export function createToolTable(options: ToolTableOptions): readonly OlympusTool
           ),
           filter,
           conversation_id: str(),
-          deep_read: bool('Read long docs, threads, or folders in sections.'),
+          deep_read: bool(
+            'Read a single long doc, thread, or small scoped folder in sections (leave false on broad cross-source queries).',
+          ),
           call_id: CALL_ID,
         },
         ['question'],

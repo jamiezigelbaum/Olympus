@@ -131,9 +131,14 @@ export async function retrieveCandidates(
       });
       ftsHits.push(...f.hits);
       const titleTerms = [...terms].sort((a, b) => b.length - a.length).slice(0, 3);
+      const fallbackTitleLim = Math.min(ftsLim, deps.limits.LIST_DEFAULT_LIMIT);
       for (const term of titleTerms) {
         if (signal?.aborted) break;
-        const t = await deps.store.searchTitles(scope, { query: term, filter, limit: ftsLim });
+        const t = await deps.store.searchTitles(scope, {
+          query: term,
+          filter,
+          limit: fallbackTitleLim,
+        });
         titleHits.push(...t.hits);
       }
     }

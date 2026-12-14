@@ -247,6 +247,12 @@ export async function executeAnswer(
     }
     if (input.deep_read) {
       const maxSections = deps.limits.DEEP_READ_MAX_SECTIONS;
+      const isMultiItemBroad =
+        readableCount > 1 && !(selection.kind === 'filter' && selection.conversationId !== undefined);
+      const perItemSectionCap = isMultiItemBroad
+        ? Math.max(2, Math.floor(maxSections / Math.min(readableCount, 8))) // number-ok: fair per-item share across broad multi-item deep_read
+        : maxSections;
+      let itemSections = 0;
       const itemChars = item.body_text?.length ?? item.body_chars ?? 0;
       if (deepSections >= maxSections) {
         if (itemChars > 0) {
@@ -258,8 +264,12 @@ export async function executeAnswer(
       const seenChunks = new Set<string>();
       let fromChar = 0;
       let anyChunk = false;
-      while (deepSections < maxSections) {
-        const ask = Math.min(maxSections - deepSections, deps.limits.LIST_MAX_LIMIT);
+      while (deepSections < maxSections && itemSections < perItemSectionCap) {
+        const ask = Math.min(
+          maxSections - deepSections,
+          perItemSectionCap - itemSections,
+          deps.limits.LIST_MAX_LIMIT,
+        );
         const batch = await deps.store.getChunksForItem(scope, item.id, {
           from_char: fromChar,
           limit: ask,
@@ -271,18 +281,23 @@ export async function executeAnswer(
         let pushedAll = true;
         for (const ch of fresh) {
           seenChunks.add(ch.id);
-          if (deepSections >= maxSections || (ch.text.length > remaining && evidence.length > 0)) {
+          if (
+            deepSections >= maxSections ||
+            itemSections >= perItemSectionCap ||
+            (ch.text.length > remaining && evidence.length > 0)
+          ) {
             deepTruncated = true;
             pushedAll = false;
             break;
           }
           pushChunk(item, ch.start_char, ch.text);
           deepSections += 1;
+          itemSections += 1;
           if (ch.end_char > lastEnd) lastEnd = ch.end_char;
         }
         if (!pushedAll) break;
         if (batch.length < ask) break;
-        if (deepSections >= maxSections) {
+        if (deepSections >= maxSections || itemSections >= perItemSectionCap) {
           if (lastEnd < itemChars) deepTruncated = true;
           break;
         }
@@ -300,7 +315,8 @@ export async function executeAnswer(
           deepSections += 1;
         }
       }
-      if (deepTruncated) break;
+      if (deepTruncated && !isMultiItemBroad) break;
+      if (deepSections >= maxSections || remaining <= deps.limits.CHUNK_TARGET_CHARS) break;
     } else if (c.chunk_text ?? item.body_text) {
       const raw = (c.chunk_text ?? item.body_text)!;
       const capped = fairItemCap !== null && raw.length > fairItemCap ? raw.slice(0, fairItemCap) : raw;
