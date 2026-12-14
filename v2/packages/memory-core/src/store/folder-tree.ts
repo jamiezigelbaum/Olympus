@@ -25,6 +25,24 @@ const TREE_PAGE_SIZE = 5_000; // number-ok: keyset scan page size
 const DEFAULT_LEVEL_LIMIT = 200; // number-ok: default direct children per picker page
 const MAX_LEVEL_LIMIT = 500; // number-ok: hard cap on direct children returned per picker page
 const MAX_EXCEPTIONS = 200; // number-ok: hard cap on root exceptions jump list
+const CACHE_TTL_MS = 30_000; // number-ok: 30s cache for per-account folder hierarchy between drill-in clicks
+const CACHE_MAX_ACCOUNTS = 16; // number-ok: bounded number of cached account trees per store
+
+interface CachedAccountTree {
+  readonly builtAt: number;
+  readonly hierarchical: boolean;
+  readonly byId: ReadonlyMap<string, TreeInternalNode>;
+  readonly roots: readonly TreeInternalNode[];
+}
+
+const treeCacheByDb = new WeakMap<SqliteDatabase, Map<string, CachedAccountTree>>();
+
+export function invalidateFolderTreeCache(db: SqliteDatabase, accountId?: string): void {
+  const map = treeCacheByDb.get(db);
+  if (!map) return;
+  if (accountId) map.delete(accountId);
+  else map.clear();
+}
 
 interface RawFolderRow {
   readonly id: string;
@@ -84,19 +102,15 @@ function sortByLeafName(a: TreeInternalNode, b: TreeInternalNode): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
-export function readFolderTreeLevel(
-  db: SqliteDatabase,
-  _limits: Limits,
-  scope: ReadScope,
-  input: FolderTreeLevelInput,
-): FolderTreeLevel {
-  assertMintedReadScope(scope);
-  const accountId = input.account_id.trim();
-  const targetParentId = input.parent_folder_id?.trim() || null;
-  const limit = Math.max(
-    1,
-    Math.min(Math.trunc(input.limit ?? DEFAULT_LEVEL_LIMIT), MAX_LEVEL_LIMIT),
-  );
+function loadAccountTree(db: SqliteDatabase, accountId: string): CachedAccountTree {
+  const now = Date.now();
+  let dbCache = treeCacheByDb.get(db);
+  if (dbCache) {
+    const hit = dbCache.get(accountId);
+    if (hit && now - hit.builtAt < CACHE_TTL_MS) {
+      return hit;
+    }
+  }
 
   // 1. Load all folders for this account (bounded keyset walk).
   const rawRows: RawFolderRow[] = [];
@@ -193,14 +207,13 @@ export function readFolderTreeLevel(
     }
   }
 
-  // 4. Load live non-Secret direct item counts per folder for this account.
+  // 4. Load live non-Secret direct item counts per folder for this account (2-way join).
   const countRows = db
     .prepare(
       `SELECT ifd.folder_id, COUNT(*) AS n
-         FROM item_folders ifd
-         JOIN folders f ON f.id = ifd.folder_id
-         JOIN items i ON i.id = ifd.item_id
-        WHERE f.account_id = ? AND i.status = 'live' AND i.tier != ?
+         FROM items i
+         JOIN item_folders ifd ON ifd.item_id = i.id
+        WHERE i.account_id = ? AND i.status = 'live' AND i.tier != ?
         GROUP BY ifd.folder_id
         LIMIT ?`,
       'folder_tree_item_counts',
@@ -248,6 +261,34 @@ export function readFolderTreeLevel(
   };
 
   for (const r of roots) walk(r, null, null);
+
+  const entry: CachedAccountTree = { builtAt: now, hierarchical, byId, roots };
+  if (!dbCache) {
+    dbCache = new Map();
+    treeCacheByDb.set(db, dbCache);
+  }
+  if (dbCache.size >= CACHE_MAX_ACCOUNTS && !dbCache.has(accountId)) {
+    const oldest = dbCache.keys().next().value;
+    if (oldest !== undefined) dbCache.delete(oldest);
+  }
+  dbCache.set(accountId, entry);
+  return entry;
+}
+
+export function readFolderTreeLevel(
+  db: SqliteDatabase,
+  _limits: Limits,
+  scope: ReadScope,
+  input: FolderTreeLevelInput,
+): FolderTreeLevel {
+  assertMintedReadScope(scope);
+  const accountId = input.account_id.trim();
+  const targetParentId = input.parent_folder_id?.trim() || null;
+  const limit = Math.max(
+    1,
+    Math.min(Math.trunc(input.limit ?? DEFAULT_LEVEL_LIMIT), MAX_LEVEL_LIMIT),
+  );
+  const { hierarchical, byId, roots } = loadAccountTree(db, accountId);
 
   const toPublicNode = (node: TreeInternalNode): FolderTreeNode => {
     // Collapse redundant explicit sync_mode that simply echoes the inherited mode from v1 migration.

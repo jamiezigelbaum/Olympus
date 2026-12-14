@@ -1,6 +1,7 @@
 // Non-item entity CRUD, derived queue queries (Plan 3.2, R9, P21, Fix 3), changes, and spending.
 
 import { randomUUID } from 'node:crypto';
+import { invalidateFolderTreeCache } from './folder-tree.ts';
 import type {
   AccountHealthPatch,
   IdentityKey,
@@ -294,6 +295,7 @@ export function createStoreEntities(
           if (prev && prev.parent_folder_id !== folder.parent_folder_id) {
             recomputeFolderSubtree(db, limits, folder.id, Date.now());
           }
+          invalidateFolderTreeCache(db, folder.account_id);
           return folder;
         })(),
       );
@@ -434,6 +436,7 @@ export function createStoreEntities(
             ).run(prev.account_id, id, normPath, ...clearModes);
           }
         }
+        invalidateFolderTreeCache(db, prev.account_id);
         return written(updated);
       })();
     },

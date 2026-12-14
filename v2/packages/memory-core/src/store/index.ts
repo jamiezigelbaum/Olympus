@@ -7,7 +7,7 @@ import type { Store, StoreDeps } from '../contracts/store.ts';
 import { assertItemSchemaPolicy } from './chunks.ts';
 import { openDatabase } from './driver.ts';
 import { createStoreEntities } from './entities.ts';
-import { readFolderTreeLevel } from './folder-tree.ts';
+import { invalidateFolderTreeCache, readFolderTreeLevel } from './folder-tree.ts';
 import { pruneFilteredItemsTx, readIngestionAudit, reconcileIngestionTx } from './ingestion.ts';
 import { createJournalSettler, placeOriginalLocked } from './journal.ts';
 import { deleteSourceDataTx, snapshotStoreTo } from './lifecycle.ts';
@@ -142,9 +142,11 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
       await waitIfBatchActive();
       snapshotStoreTo(db, destPath);
     },
-    deleteSourceData: guardWrite(async (source, options) =>
-      deleteSourceDataTx(db, source, options, journal.settle, readonly),
-    ),
+    deleteSourceData: guardWrite(async (source, options) => {
+      const result = deleteSourceDataTx(db, source, options, journal.settle, readonly);
+      invalidateFolderTreeCache(db);
+      return result;
+    }),
     getIngestionAudit: async (scope) => readIngestionAudit(db, limits, scope),
     getFolderTreeLevel: async (scope, input) => readFolderTreeLevel(db, limits, scope, input),
     reconcileIngestion: guardWrite(async (input) => {
@@ -154,7 +156,10 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
     }),
     pruneFilteredItems: guardWrite(async (input) => {
       const result = pruneFilteredItemsTx(db, limits, input, journal.settle, readonly);
-      if (!result.dry_run && result.deleted_items > 0) after();
+      if (!result.dry_run && result.deleted_items > 0) {
+        invalidateFolderTreeCache(db, input?.account_id);
+        after();
+      }
       return result;
     }),
     withWriteBatch: async <T>(fn: (tx: Store) => Promise<T>): Promise<T> => {
@@ -180,27 +185,34 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
     ),
     applyFolderMembers: guardWrite(async (input) => {
       const result = applyFolderMembersTx(db, limits, input);
+      invalidateFolderTreeCache(db);
       after();
       return result;
     }),
     applyOwnerRuleChange: guardWrite(async (change, opts) => {
       const result = applyOwnerRuleChangeTx(db, limits, change, opts);
-      if (result.status === 'applied') after();
+      if (result.status === 'applied') {
+        invalidateFolderTreeCache(db);
+        after();
+      }
       return result;
     }),
     checkOwnerRuleChange: async (change) => evaluateOwnerRuleChange(db, limits, change),
     upsertOwnerRule: guardWrite(async (input) => {
       const result = applyUpsertOwnerRule(db, limits, input);
+      invalidateFolderTreeCache(db);
       after();
       return result;
     }),
     deleteOwnerRule: guardWrite(async (ruleId, change) => {
       const result = applyDeleteOwnerRule(db, limits, ruleId, change);
+      invalidateFolderTreeCache(db);
       after();
       return result;
     }),
     undoOwnerRuleChange: guardWrite(async (changeId, nowMs) => {
       const result = applyUndoOwnerRuleChange(db, limits, changeId, nowMs);
+      invalidateFolderTreeCache(db);
       after();
       return result;
     }),
