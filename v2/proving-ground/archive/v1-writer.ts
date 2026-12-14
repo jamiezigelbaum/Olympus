@@ -733,8 +733,18 @@ export function writeV1NamedFile(
 
 /** Readback for fixture tests. SQL and the SQLite driver stay in this module. */
 export function readV1FixtureRows(path: string, table: FixtureTables[FixtureSchema]): FixtureRow[] {
-  const uri = existsSync(`${path}-wal`) ? path : `${pathToFileURL(path).href}?immutable=1`;
-  const db = new Database(uri, { readonly: true });
+  let db: Database;
+  if (existsSync(`${path}-wal`)) {
+    db = new Database(path, { readonly: true });
+  } else {
+    try {
+      db = new Database(`${pathToFileURL(path).href}?immutable=1`, { readonly: true });
+    } catch (err) {
+      if ((err as { code?: string })?.code !== 'SQLITE_CANTOPEN') throw err;
+      // Linux bun:sqlite builds without SQLITE_OPEN_URI; open rollback-mode fixture directly.
+      db = new Database(path, { readonly: true });
+    }
+  }
   try {
     return db.query<FixtureRow, []>(`SELECT * FROM ${identifier(table)}`).all();
   } finally {
