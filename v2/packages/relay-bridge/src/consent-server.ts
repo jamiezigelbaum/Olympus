@@ -112,14 +112,19 @@ function escapeHtml(value: string): string {
   );
 }
 
-function renderHtml(status: number, body: string, res: ServerResponse): void {
+function renderHtml(
+  status: number,
+  body: string,
+  res: ServerResponse,
+  redirectOrigin?: string,
+): void {
+  const formAction = redirectOrigin ? `'self' ${redirectOrigin}` : "'self'";
   res.writeHead(status, {
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',
     'referrer-policy': 'no-referrer',
     'x-frame-options': 'DENY',
-    'content-security-policy':
-      "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action ${formAction}`,
   });
   res.end(body);
 }
@@ -271,6 +276,7 @@ export async function startRelayConsentServer(
 </form>`,
           ),
           res,
+          new URL(redirectUri).origin,
         );
         return;
       }

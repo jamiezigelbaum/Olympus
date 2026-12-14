@@ -440,6 +440,9 @@ describe('@olympus/relay-bridge (M5)', () => {
           })}`,
         );
         expect(page.status).toBe(200);
+        expect(page.headers.get('content-security-policy')).toContain(
+          "form-action 'self' https://chatgpt.com",
+        );
         const html = await page.text();
         expect(html).toContain('Connect ChatGPT to Olympus?');
         const csrfMatch = /name="csrf" value="([^"]+)"/.exec(html);
@@ -471,6 +474,9 @@ describe('@olympus/relay-bridge (M5)', () => {
           })}`,
         );
         expect(codexPage.status).toBe(200);
+        expect(codexPage.headers.get('content-security-policy')).toContain(
+          "form-action 'self' http://127.0.0.1:54321",
+        );
         expect(await codexPage.text()).toContain('Connect ChatGPT (desktop) to Olympus?');
 
         // Exchange code via /connect/token and call MCP ping + resources/list + DELETE
