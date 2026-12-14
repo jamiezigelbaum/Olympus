@@ -600,8 +600,27 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
             const fresh = !sourcesRefreshDirty && now - sourcesCache.at < SOURCES_CACHE_TTL_MS;
             if (fresh) return sourcesCache.entries;
             if (sourcesCache.durationMs >= SOURCES_SLOW_SQL_MS) {
+              // Merge fast live account rows (0ms) with cached per-account counts so newly
+              // connected, renamed, or disconnected sources appear immediately without blocking.
+              const liveAccounts = await postDeps.store.listAccounts();
+              const cachedById = new Map(sourcesCache.entries.map((e) => [e.account_id, e]));
+              const merged: StatusSourceEntry[] = liveAccounts.map((acct) => {
+                const prev = cachedById.get(acct.id);
+                return {
+                  account_id: acct.id,
+                  source: acct.source,
+                  part: acct.part,
+                  display_name: acct.display_name,
+                  status: acct.status,
+                  last_success_at: acct.last_success_at,
+                  item_count: prev?.item_count ?? 0,
+                  pending_extract: prev?.pending_extract ?? 0,
+                  pending_judge: prev?.pending_judge ?? 0,
+                  parked_failures: prev?.parked_failures ?? 0,
+                };
+              });
               scheduleSourcesRefresh();
-              return sourcesCache.entries;
+              return merged;
             }
           }
           return computeSources(false);

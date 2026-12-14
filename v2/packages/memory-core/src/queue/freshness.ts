@@ -371,6 +371,9 @@ export function runAccountSync(
     } catch (err) {
       const code: SourceFreshnessErrorCode =
         err instanceof InvalidBatchError ? 'item_bad' : 'transient';
+      if (err instanceof InvalidBatchError) {
+        console.error('[olympus-queue] sync invalid batch on', account.source, err.message);
+      }
       const fail = await recordSyncFailure(deps, account, code, 0);
       updated = fail.updated;
       return fail.entry;

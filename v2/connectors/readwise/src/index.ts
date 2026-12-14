@@ -176,25 +176,27 @@ export function createReadwiseConnector(options: ReadwiseConnectorOptions = {}):
             .map((t) => t.name?.trim())
             .filter((t): t is string => Boolean(t));
           if (tagNames.length > 0) lines.push(`Tags: ${tagNames.join(', ')}`);
+          const authorName = book.author?.trim() || null;
+          const canonicalUrl = book.source_url?.trim() || book.readwise_url?.trim() || undefined;
           items.push({
             part: PART,
             external_id: extId,
             media_kind: 'bookmark',
-            title: book.author ? `${bookTitle} — ${book.author}` : bookTitle,
+            title: authorName ? `${bookTitle} — ${authorName}` : bookTitle,
             body_text: lines.filter(Boolean).join('\n\n'),
             authored_at: parseIsoMs(hl.highlighted_at, ts),
             saved_at: ts,
-            canonical_url: book.source_url ?? book.readwise_url ?? undefined,
+            ...(canonicalUrl ? { canonical_url: canonicalUrl } : {}),
             folder_external_ids: [folderId],
-            ...(book.author
+            ...(authorName
               ? {
                   sender: {
                     is_from_me: false,
                     identities: [
                       {
                         kind: 'handle',
-                        value_norm: book.author.trim().toLowerCase(),
-                        display_name: book.author.trim(),
+                        value_norm: authorName.toLowerCase(),
+                        display_name: authorName,
                         name_source: 'profile',
                       },
                     ],
@@ -218,7 +220,30 @@ export function createReadwiseConnector(options: ReadwiseConnectorOptions = {}):
             page_cursor: pageCursor,
             max_updated_ms: maxUpdatedMs,
           };
-      await ctx.emit({ items, ...(folders.length ? { folders } : {}), cursor: nextCursor, done });
+      const maxBatch = Math.max(1, ctx.limits.PUSH_BATCH_MAX_ITEMS);
+      const folderBatches: Core.NormalizedFolder[][] = [];
+      for (let i = 0; i < folders.length; i += maxBatch) {
+        folderBatches.push(folders.slice(i, i + maxBatch));
+      }
+      if (items.length === 0) {
+        await ctx.emit({
+          items: [],
+          ...(folderBatches[0]?.length ? { folders: folderBatches[0] } : {}),
+          cursor: nextCursor,
+          done,
+        });
+      } else {
+        for (let i = 0, b = 0; i < items.length; i += maxBatch, b += 1) {
+          const slice = items.slice(i, i + maxBatch);
+          const isLastSlice = i + maxBatch >= items.length;
+          const batchFolders = b === 0 ? folderBatches[0] : undefined;
+          await ctx.emit({
+            items: slice,
+            ...(batchFolders?.length ? { folders: batchFolders } : {}),
+            ...(isLastSlice ? { cursor: nextCursor, done } : {}),
+          });
+        }
+      }
       total += items.length;
       if (done) break;
     }
