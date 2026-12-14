@@ -5,7 +5,12 @@ import { access } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import type { LimitName, ResolvedLimits, SurfaceTokenRecord } from '@olympus/memory-core';
-import { ENGINE_DEFAULT_HOST, ENV_DATA_DIR, ENV_PORT } from '../install-defaults.ts';
+import {
+  ENGINE_DEFAULT_HOST,
+  ENV_DASHBOARD_BASE_URL,
+  ENV_DATA_DIR,
+  ENV_PORT,
+} from '../install-defaults.ts';
 import type { DoctorCheck, PasskeySummary } from './api-types.ts';
 import type { BackgroundStartPart } from './deps.ts';
 
@@ -14,6 +19,7 @@ export interface ServiceFileOptions {
   readonly args?: readonly string[];
   readonly dataDir: string;
   readonly port: number;
+  readonly dashboardBaseUrl?: string;
   readonly logDir?: string;
 }
 
@@ -32,6 +38,9 @@ export function renderSystemdUserUnit(opts: ServiceFileOptions): string {
     `ExecStart=${cmd}`,
     `Environment="${ENV_DATA_DIR}=${opts.dataDir}"`,
     `Environment="${ENV_PORT}=${opts.port}"`,
+    ...(opts.dashboardBaseUrl
+      ? [`Environment="${ENV_DASHBOARD_BASE_URL}=${opts.dashboardBaseUrl}"`]
+      : []),
     'Restart=always',
     'UMask=0077',
     'NoNewPrivileges=yes',
@@ -100,6 +109,9 @@ export function renderSystemdSystemUnit(opts: SystemdSystemUnitOptions): string 
     `ExecStart=${cmd}`,
     `Environment="${ENV_DATA_DIR}=${opts.dataDir}"`,
     `Environment="${ENV_PORT}=${opts.port}"`,
+    ...(opts.dashboardBaseUrl
+      ? [`Environment="${ENV_DASHBOARD_BASE_URL}=${opts.dashboardBaseUrl}"`]
+      : []),
     ...(opts.modelServerUrl
       ? [`Environment="OLYMPUS_MODEL_SERVER_URL=${opts.modelServerUrl}"`]
       : []),
@@ -174,6 +186,11 @@ export function renderLaunchdAgentPlist(opts: ServiceFileOptions): string {
     '  <key>EnvironmentVariables</key><dict>',
     `    <key>${ENV_DATA_DIR}</key><string>${escXml(opts.dataDir)}</string>`,
     `    <key>${ENV_PORT}</key><string>${opts.port}</string>`,
+    ...(opts.dashboardBaseUrl
+      ? [
+          `    <key>${ENV_DASHBOARD_BASE_URL}</key><string>${escXml(opts.dashboardBaseUrl)}</string>`,
+        ]
+      : []),
     '  </dict>',
     '  <key>RunAtLoad</key><true/>',
     '  <key>KeepAlive</key><true/>',

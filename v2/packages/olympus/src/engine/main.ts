@@ -63,7 +63,7 @@ import {
   type StatusParts,
 } from '../contracts.ts';
 import { createGateModule } from '../gate/index.ts';
-import { resolveInstall } from '../install-defaults.ts';
+import { ENV_DASHBOARD_BASE_URL, resolveInstall } from '../install-defaults.ts';
 import { createPeopleExecutor, createSortStage, inspectItemPrivacy } from '../privacy/index.ts';
 import { createSourceOperations } from '../sources/index.ts';
 import {
@@ -710,15 +710,22 @@ if (import.meta.main) {
   const searchPath = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
   const rawDiag = (process.env.OLYMPUS_DIAGNOSTIC_LOG ?? '').trim().toLowerCase();
   const diagnosticLog = rawDiag === '1' || rawDiag === 'true';
+  const rawDashBase = process.env[ENV_DASHBOARD_BASE_URL]?.trim();
+  const dashboardBaseUrl = rawDashBase ? rawDashBase.replace(/\/+$/, '') : undefined;
   const engine = await startComposedEngine({
     dataDir: resolved.dataDir,
     host: resolved.host,
     port: resolved.port,
+    ...(dashboardBaseUrl ? { dashboardBaseUrl } : {}),
     homeDir: home,
     searchPath,
     diagnosticLog,
     installSignalHandlers: true,
     onSignalStop: () => process.exit(0),
   });
-  console.log(`[olympus-engine] listening on ${engine.url} (dataDir=${engine.dataDir})`);
+  console.log(
+    `[olympus-engine] listening on ${engine.url} (dataDir=${engine.dataDir}${
+      dashboardBaseUrl ? ` dashboard=${dashboardBaseUrl}` : ''
+    })`,
+  );
 }

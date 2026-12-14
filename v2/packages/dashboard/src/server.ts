@@ -98,6 +98,16 @@ function jsonProxyResponse<T>(res: ApiResult<T>): DashboardResponseSpec {
   };
 }
 
+function requestHostname(req: DashboardRequestContext): string | undefined {
+  const raw = req.headers.host?.trim();
+  if (!raw) return undefined;
+  try {
+    return new URL(`http://${raw}`).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
 function authFrom(req: DashboardRequestContext): RequestAuthForward {
   return {
     sessionCookie: req.cookies[SESSION_COOKIE_NAME] ?? null,
@@ -176,7 +186,11 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           renderLayout({
             title: res.data.claimed ? 'Unlock' : 'Setup',
             unlocked: false,
-            bodyHtml: renderUnlockScreen({ unlock: res.data, nextPath }),
+            bodyHtml: renderUnlockScreen({
+              unlock: res.data,
+              nextPath,
+              currentHost: requestHostname(req),
+            }),
           }),
           200,
           res.setCookie && res.setCookie.length > 0 ? { 'Set-Cookie': res.setCookie } : undefined,
@@ -408,7 +422,12 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           title: st.data.claimed ? (freshTouchMode ? 'Confirm touch' : 'Unlock') : 'Setup',
           unlocked: st.data.unlocked,
           freshTouch: st.data.fresh_touch,
-          bodyHtml: renderUnlockScreen({ unlock: st.data, nextPath, freshTouchMode }),
+          bodyHtml: renderUnlockScreen({
+            unlock: st.data,
+            nextPath,
+            freshTouchMode,
+            currentHost: requestHostname(req),
+          }),
         }),
         200,
         st.setCookie && st.setCookie.length > 0 ? { 'Set-Cookie': st.setCookie } : undefined,
@@ -437,6 +456,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
                 unlock: st.data,
                 nextPath: target,
                 linkNotice: 'Link verified. Unlock this browser to open the requested page.',
+                currentHost: requestHostname(req),
               }),
             }),
           );

@@ -38,7 +38,10 @@ function makeMemoryCredentials(): CredentialStore {
   };
 }
 
-function makeCoordinator(credentialStore: CredentialStore) {
+function makeCoordinator(
+  credentialStore: CredentialStore,
+  dashboardBaseUrl = 'http://127.0.0.1:18760',
+) {
   const descriptors = new Map([
     [DROPBOX_SOURCE_DESCRIPTOR.sourceId, DROPBOX_SOURCE_DESCRIPTOR],
     [GMAIL_SOURCE_DESCRIPTOR.sourceId, GMAIL_SOURCE_DESCRIPTOR],
@@ -54,7 +57,7 @@ function makeCoordinator(credentialStore: CredentialStore) {
     limits: DEFAULT_LIMITS,
     host: '127.0.0.1',
     port: 18_760, // number-ok: default engine loopback port
-    dashboardBaseUrl: 'http://127.0.0.1:18760',
+    dashboardBaseUrl,
     signInOpenPath: '/v1/sign-in/open',
     signInCallbackPath: '/v1/sign-in/callback',
     nowMs: () => 1_700_000_000_000,
@@ -207,5 +210,53 @@ describe('Publisher OAuth defaults (relay + Google Desktop)', () => {
     });
     expect(res.status).toBe(200);
     expect(seen).toEqual([{ state: 'relay-state-123', code: 'auth-code-456', cookie: 'cookie-val' }]);
+  });
+
+  test('Remote HTTPS dashboardBaseUrl (Tailscale Serve) sets Dropbox relay origin to HTTPS while keeping Google Desktop on loopback', async () => {
+    const tailscaleUrl = 'https://sparta.tail5e5fdd.ts.net';
+    const creds = makeMemoryCredentials();
+    const { coordinator, lifecycle } = makeCoordinator(creds, tailscaleUrl);
+
+    const dbxRec = lifecycle.beginRecord(DROPBOX_SOURCE_DESCRIPTOR.sourceId, undefined);
+    const dbxStep = await coordinator.begin(
+      dbxRec,
+      DROPBOX_SOURCE_DESCRIPTOR,
+      DROPBOX_SOURCE_DESCRIPTOR.auth as Extract<
+        typeof DROPBOX_SOURCE_DESCRIPTOR.auth,
+        { kind: 'oauth2' }
+      >,
+    );
+    expect(dbxStep?.kind).toBe('open_address');
+    expect((dbxStep as { address: string }).address.startsWith(`${tailscaleUrl}/v1/sign-in/open`)).toBe(
+      true,
+    );
+    const dbxOpen = await coordinator.openSignIn({
+      token: new URL((dbxStep as { address: string }).address).searchParams.get('token') ?? '',
+    });
+    expect(dbxOpen.kind).toBe('redirect');
+    if (dbxOpen.kind === 'redirect') {
+      const state = new URL(dbxOpen.location).searchParams.get('state') ?? '';
+      const payload = JSON.parse(Buffer.from(state.split('.')[0]!, 'base64url').toString('utf8')) as {
+        origin: string;
+      };
+      expect(payload.origin).toBe(tailscaleUrl);
+    }
+
+    const gmRec = lifecycle.beginRecord(GMAIL_SOURCE_DESCRIPTOR.sourceId, undefined);
+    const gmStep = await coordinator.begin(
+      gmRec,
+      GMAIL_SOURCE_DESCRIPTOR,
+      GMAIL_SOURCE_DESCRIPTOR.auth as Extract<typeof GMAIL_SOURCE_DESCRIPTOR.auth, { kind: 'oauth2' }>,
+    );
+    expect(gmStep?.kind).toBe('open_address');
+    const gmOpen = await coordinator.openSignIn({
+      token: new URL((gmStep as { address: string }).address).searchParams.get('token') ?? '',
+    });
+    expect(gmOpen.kind).toBe('redirect');
+    if (gmOpen.kind === 'redirect') {
+      expect(new URL(gmOpen.location).searchParams.get('redirect_uri')).toBe(
+        'http://127.0.0.1:18760/v1/sign-in/callback',
+      );
+    }
   });
 });

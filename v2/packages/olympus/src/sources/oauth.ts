@@ -125,8 +125,23 @@ export function createOAuthCoordinator(
         throw new EngineApiError('bad_request', 'Source sign-in host is not declared.');
       }
 
+      const loopbackCallbackUrl = (): string => {
+        const route = deps.signInCallbackPath.startsWith('/')
+          ? deps.signInCallbackPath
+          : `/${deps.signInCallbackPath}`;
+        if (deps.host && deps.port !== undefined) {
+          return `http://${deps.host}:${deps.port}${route}`;
+        }
+        return engineUrl(deps.signInCallbackPath).toString();
+      };
       const relayUrl = usingPublisher ? (auth.callbackRelayUrl?.trim() ?? '') : '';
-      const redirectUri = relayUrl || engineUrl(deps.signInCallbackPath).toString();
+      // Publisher Desktop clients (no callbackRelayUrl) require a loopback redirect_uri even when
+      // dashboardBaseUrl is a remote HTTPS origin (e.g. Tailscale Serve).
+      const redirectUri = relayUrl
+        ? relayUrl
+        : usingPublisher
+          ? loopbackCallbackUrl()
+          : engineUrl(deps.signInCallbackPath).toString();
       let relayState: string | undefined;
       if (relayUrl) {
         const nonce = randomBytes(TOKEN_BYTES).toString('base64url');

@@ -17,6 +17,7 @@ export function renderUnlockScreen(input: {
   readonly nextPath: string;
   readonly freshTouchMode?: boolean;
   readonly linkNotice?: string;
+  readonly currentHost?: string;
 }): string {
   const safeNext = sanitizeNextPath(input.nextPath);
   const notice = input.linkNotice
@@ -58,6 +59,12 @@ export function renderUnlockScreen(input: {
   const isFresh = Boolean(input.freshTouchMode && input.unlock.unlocked);
   const hasPasskey = input.unlock.methods.includes('passkey');
   const hasPhrase = input.unlock.methods.includes('phrase');
+  const host = input.currentHost?.trim().toLowerCase();
+  const hasPasskeyForHost =
+    !host ||
+    input.unlock.passkeys.length === 0 ||
+    input.unlock.passkeys.some((p) => p.rp_id.toLowerCase() === host);
+  const otherRpIds = [...new Set(input.unlock.passkeys.map((p) => p.rp_id))];
   const heading = isFresh ? 'Confirm with a fresh touch' : 'Unlock Olympus';
   const intro = isFresh
     ? 'This action needs a recent confirmation from you before Olympus proceeds.'
@@ -66,13 +73,20 @@ export function renderUnlockScreen(input: {
   const phrasePurpose = isFresh ? 'fresh_touch' : 'authenticate';
 
   const passkeyCard = hasPasskey
-    ? `<div class="panel" data-unlock-next="${escapeHtml(safeNext)}">
+    ? hasPasskeyForHost
+      ? `<div class="panel" data-unlock-next="${escapeHtml(safeNext)}">
         <div class="rowform">
           <button class="btn primary" type="button" data-passkey-action="${passkeyPurpose}">
             ${isFresh ? 'Confirm with passkey' : 'Unlock with passkey'}
           </button>
           <span class="actmsg" data-passkey-msg role="status"></span>
         </div>
+      </div>`
+      : `<div class="panel warn">
+        <p style="margin:0">
+          Your passkey is registered for <code>${escapeHtml(otherRpIds.join(', '))}</code>, not
+          <code>${escapeHtml(host ?? '')}</code>. Passkeys are bound to their domain — unlock with your phrase to add a passkey here, or open Olympus on <code>${escapeHtml(otherRpIds[0] ?? 'localhost')}</code> first.
+        </p>
       </div>`
     : '';
 

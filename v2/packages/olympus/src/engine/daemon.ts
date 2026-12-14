@@ -181,6 +181,9 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       }
     });
     const allowedOrigins = [...(config.allowedOrigins ?? [])];
+    if (!allowedOrigins.includes(parsedDashboardUrl.origin)) {
+      allowedOrigins.push(parsedDashboardUrl.origin);
+    }
     const unlock = await createUnlockManager({
       dataDir,
       limits: resolvedLimits.values,
@@ -423,7 +426,12 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       ]);
       for (const candidate of allowedOrigins) {
         try {
-          allowed.add(new URL(candidate).host.toLowerCase());
+          const parsed = new URL(candidate);
+          allowed.add(parsed.host.toLowerCase());
+          if (!parsed.port) {
+            const defPort = parsed.protocol === 'https:' ? '443' : '80';
+            allowed.add(`${parsed.hostname.toLowerCase()}:${defPort}`);
+          }
         } catch {
           // Ignore malformed configured origin entries.
         }
@@ -456,6 +464,8 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
     });
     const localOrigin = `http://localhost:${server.port}`;
     if (!allowedOrigins.includes(localOrigin)) allowedOrigins.push(localOrigin);
+    const loopbackOrigin = `http://127.0.0.1:${server.port}`;
+    if (!allowedOrigins.includes(loopbackOrigin)) allowedOrigins.push(loopbackOrigin);
     readyForReads = true;
 
     // Background work starts ONLY after HTTP reads are live (P16).
