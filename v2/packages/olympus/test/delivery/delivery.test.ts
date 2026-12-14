@@ -254,7 +254,7 @@ describe('delivery audit log and withheld search notice', () => {
     });
   });
 
-  test('attaches live Secure, needs your approval notice for content_withheld hits without post-retrieval stripping', () => {
+  test('attaches live Confidential, needs your approval notice for content_withheld hits without post-retrieval stripping', () => {
     const normalized = normalizeSearchDelivery({
       hits: [
         {
@@ -288,6 +288,6 @@ describe('delivery audit log and withheld search notice', () => {
     });
     expect(JSON.stringify(normalized.hits[0])).toContain(WITHHELD_SECURE_NOTICE);
     expect(formatWithheldSearchNotice(normalized.hits[0]!)).toBe(WITHHELD_SECURE_NOTICE);
-    expect(WITHHELD_SECURE_NOTICE).toBe('Secure, needs your approval');
+    expect(WITHHELD_SECURE_NOTICE).toBe('Confidential, needs your approval');
   });
 });

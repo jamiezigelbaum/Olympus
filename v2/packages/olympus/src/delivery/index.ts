@@ -4,9 +4,9 @@ import type { ReadItemPayload, SearchHit, SearchResult } from '@olympus/memory-c
 import { ENGINE_DEFAULT_HOST, ENGINE_DEFAULT_PORT } from '../install-defaults.ts';
 
 export const DEFAULT_DASHBOARD_BASE_URL = `http://${ENGINE_DEFAULT_HOST}:${ENGINE_DEFAULT_PORT}`;
-export const SECURE_SENT_MARKER = 'Secure, sent at your request';
+export const SECURE_SENT_MARKER = 'Confidential, sent at your request';
 export const VERBATIM_INSTRUCTION = 'Show this exact text unchanged.';
-export const WITHHELD_SECURE_NOTICE = 'Secure, needs your approval';
+export const WITHHELD_SECURE_NOTICE = 'Confidential, needs your approval';
 export const FOURTH_ITEM_REFUSAL =
   'Per-turn raw Secure item limit reached. Use answer to synthesize across many Secure items.';
 export const ANSWER_TURN_CAP_HINT =

@@ -607,7 +607,7 @@ describe('Olympus 2.0 real end-to-end composed engine (L15)', () => {
     );
     expect(secureAnsRes.exitCode).toBe(0);
     expect(secureAnsRes.stdout).not.toContain('lumbar spine');
-    expect(secureAnsRes.stdout).toContain('Secure, needs your approval');
+    expect(secureAnsRes.stdout).toContain('Confidential, needs your approval');
   }, 15_000);
 
   test('3. MCP server works end-to-end with session_kind "local_mcp" and enforces Secure walls', async () => {

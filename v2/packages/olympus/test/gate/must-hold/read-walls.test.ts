@@ -137,7 +137,7 @@ test('must-hold: search shows the approval notice for withheld hits', async () =
     };
     const visible = done(await gate.search(secureCaller, { query: canary }));
     expect(visible.hits.find(({ item_id }) => item_id === item.item_id)?.snippet).toContain(canary);
-    expect(JSON.stringify(result)).toContain('Secure, needs your approval');
+    expect(JSON.stringify(result)).toContain('Confidential, needs your approval');
   });
 });
 

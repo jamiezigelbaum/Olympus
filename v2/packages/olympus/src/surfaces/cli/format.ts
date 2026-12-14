@@ -13,7 +13,7 @@ import type { ManageResult, StatusResponse } from '../../engine/api-types.ts';
 import type { CliSetupError, CliSetupResult } from './setup.ts';
 
 export const CLI_SECURE_NOTICE =
-  'Secure, needs your approval. Approval from the command line arrives with the dashboard.';
+  'Confidential, needs your approval. Approval from the command line arrives with the dashboard.';
 
 const SECURE_TEXT_KEYS = new Set([
   'answer',

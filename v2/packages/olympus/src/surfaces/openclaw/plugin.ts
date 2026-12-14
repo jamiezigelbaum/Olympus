@@ -225,7 +225,7 @@ function formatSearchResult(result: SearchResult): OpenClawToolResult {
     ...result,
     hits: result.hits.map((hit) =>
       asRecord(hit).content_withheld === true
-        ? { ...hit, display_note: 'Secure, needs your approval' }
+        ? { ...hit, display_note: 'Confidential, needs your approval' }
         : hit,
     ),
   };

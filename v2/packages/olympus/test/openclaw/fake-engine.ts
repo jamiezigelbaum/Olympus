@@ -542,7 +542,7 @@ export async function startFakeEngine(options: FakeEngineOptions = {}): Promise<
             : { ...row, text: `Synthetic verbatim text for ${itemId}.` },
         ],
         ...(reqBody.input.filter ? { messages: [], next_cursor: 'cursor-page-2' } : {}),
-        secure_marker: 'Secure, sent at your request',
+        secure_marker: 'Confidential, sent at your request',
         omitted_secure_count: 0,
       };
       if (handoff) {

@@ -469,6 +469,9 @@ export function createToolTable(options: ToolTableOptions): readonly OlympusTool
       'Synthesize a cited answer across many items, a whole chat/thread, or a long document with ' +
         'a secure model, reporting coverage gaps. Pass the prompt in "question" (not "query"), ' +
         'and put source/folder/person/date constraints inside filter: { ... }. ' +
+        'For recent-activity, inbox, or "waiting on me" reviews, always pass filter.after ' +
+        '(e.g. last 7-14 days) or list/read recent items first — without a date constraint, ' +
+        'olympus_answer searches all history by keyword relevance. ' +
         'Not for browsing/counts (olympus_list), exact text (olympus_read), or lookup (olympus_search).',
       obj<AnswerInput>(
         {
