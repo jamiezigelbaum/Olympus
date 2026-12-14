@@ -767,10 +767,11 @@ export function reconcileIngestionTx(
   return result;
 }
 
-const PRUNE_MAX_ITEMS_DEFAULT = 50_000; // number-ok: bounded default per prune pass
+const PRUNE_MAX_ITEMS_DEFAULT = 5_000; // number-ok: bounded default per prune pass to keep engine responsive
 const PRUNE_MAX_ITEMS_CAP = 50_000; // number-ok: hard cap per prune transaction to bound SQLite lock time
 const PRUNE_PAGE_SIZE = 2_000; // number-ok: keyset scan page size for pruneFilteredItems
 const PRUNE_DELETE_CHUNK = 500; // number-ok: bound parameter chunk size for DELETE IN (...)
+const PRUNE_FOLDER_CHUNK = 200; // number-ok: folder_id IN (...) chunk size for indexed item_folders lookups
 
 const SKIPPED_FOLDERS_CTE = `
 WITH RECURSIVE skipped_folders(id) AS (
@@ -801,6 +802,23 @@ export function pruneFilteredItemsTx(
     Math.min(Math.trunc(input?.max_items ?? PRUNE_MAX_ITEMS_DEFAULT), PRUNE_MAX_ITEMS_CAP),
   );
 
+  // Resolve target folder subtree once if folder_id filter is specified.
+  let targetFolderSet: Set<string> | null = null;
+  if (folderId) {
+    const subRows = db
+      .prepare(
+        `WITH RECURSIVE sub(id) AS (
+           SELECT ?
+           UNION ALL
+           SELECT c.id FROM folders c JOIN sub s ON c.parent_folder_id = s.id
+         )
+         SELECT id FROM sub`,
+        'prune_target_subtree',
+      )
+      .all<{ id: string }>(200_000, folderId); // number-ok: bounded folder subtree cap
+    targetFolderSet = new Set(subRows.map((r) => r.id));
+  }
+
   const scopeClauses: string[] = ["i.status = 'live'", 'i.tier != ?'];
   const scopeParams: SqlParam[] = [LEVEL_SECRET];
   if (source) {
@@ -811,19 +829,6 @@ export function pruneFilteredItemsTx(
     scopeClauses.push('i.account_id = ?');
     scopeParams.push(accountId);
   }
-  if (folderId) {
-    scopeClauses.push(
-      `EXISTS (
-        WITH RECURSIVE sub(id) AS (
-          SELECT ?
-          UNION ALL
-          SELECT c.id FROM folders c JOIN sub s ON c.parent_folder_id = s.id
-        )
-        SELECT 1 FROM item_folders ifd JOIN sub s ON s.id = ifd.folder_id WHERE ifd.item_id = i.id
-      )`,
-    );
-    scopeParams.push(folderId);
-  }
   const scopeSql = scopeClauses.join(' AND ');
 
   const matchedIds = new Set<string>();
@@ -831,104 +836,149 @@ export function pruneFilteredItemsTx(
   let matchedJunkItems = 0;
   let hasMore = false;
 
-  if (includeSkippedFolders) {
-    const stmt = db.prepare(
-      `${SKIPPED_FOLDERS_CTE}
-       SELECT i.id
-         FROM items i
-        WHERE ${scopeSql}
-          AND i.id > ?
-          AND EXISTS (
-            SELECT 1 FROM item_folders ifd
-              JOIN skipped_folders sf ON sf.id = ifd.folder_id
-             WHERE ifd.item_id = i.id
-          )
-        ORDER BY i.id ASC
-        LIMIT ?`,
-      'prune_scan_skipped_folders',
-    );
-    walkKeysetPages<{ id: string }, string>(
-      stmt,
-      PRUNE_PAGE_SIZE,
-      '',
-      (last) => last.id,
-      (cursor, limit) => [...scopeParams, cursor, limit],
-      (rows) => {
-        for (const row of rows) {
-          if (matchedIds.size >= maxItems) {
-            hasMore = true;
-            return false;
-          }
-          if (!matchedIds.has(row.id)) {
-            matchedIds.add(row.id);
-            matchedSkippedFolderItems += 1;
-          }
+  const collectFolderItems = (
+    folderIds: readonly string[],
+    kind: 'skipped_folder' | 'junk',
+  ): void => {
+    const filtered = targetFolderSet
+      ? folderIds.filter((id) => targetFolderSet!.has(id))
+      : folderIds;
+    for (let i = 0; i < filtered.length && !hasMore; i += PRUNE_FOLDER_CHUNK) {
+      const chunk = filtered.slice(i, i + PRUNE_FOLDER_CHUNK);
+      const remaining = maxItems - matchedIds.size;
+      if (remaining <= 0) {
+        hasMore = true;
+        break;
+      }
+      const rows = db
+        .prepare(
+          `SELECT DISTINCT ifd.item_id AS id
+             FROM item_folders ifd
+             JOIN items i ON i.id = ifd.item_id
+            WHERE ifd.folder_id IN (${placeholders(chunk.length)})
+              AND ${scopeSql}
+              ${kind === 'junk' ? "AND i.media_kind != 'email' AND i.conversation_id IS NULL" : ''}
+            LIMIT ?`,
+          kind === 'skipped_folder' ? 'prune_skipped_folder_items' : 'prune_junk_folder_items',
+        )
+        .all<{ id: string }>(remaining + 1, ...chunk, ...scopeParams, remaining + 1);
+      for (const row of rows) {
+        if (matchedIds.has(row.id)) continue;
+        if (matchedIds.size >= maxItems) {
+          hasMore = true;
+          break;
         }
-      },
-    );
+        matchedIds.add(row.id);
+        if (kind === 'skipped_folder') matchedSkippedFolderItems += 1;
+        else matchedJunkItems += 1;
+      }
+    }
+  };
+
+  if (includeSkippedFolders) {
+    const sfRows = db
+      .prepare(
+        `${SKIPPED_FOLDERS_CTE} SELECT id FROM skipped_folders`,
+        'prune_list_skipped_folders',
+      )
+      .all<{ id: string }>(200_000); // number-ok: bounded skipped folders scan
+    if (sfRows.length > 0) {
+      collectFolderItems(
+        sfRows.map((r) => r.id),
+        'skipped_folder',
+      );
+    }
   }
 
   if (includeJunk && !hasMore) {
-    const stmt = db.prepare(
-      `SELECT i.id, i.media_kind, i.conversation_id, i.parent_item_id, i.title, i.metadata_json, i.original,
-              (SELECT f.path FROM item_folders ifd
-                 JOIN folders f ON f.id = ifd.folder_id
-                WHERE ifd.item_id = i.id AND f.path IS NOT NULL
-                LIMIT 1) AS folder_path
-         FROM items i
-        WHERE ${scopeSql}
-          AND i.id > ?
-          AND i.media_kind != 'email'
-        ORDER BY i.id ASC
-        LIMIT ?`,
-      'prune_scan_junk_files',
+    // 1. Fast path: find all junk directories (node_modules, .git, *.lrdata, etc.) in folders table,
+    // then collect their items via idx_item_folders_folder without touching unrelated rows.
+    const junkFolderIds: string[] = [];
+    const folderStmt = db.prepare(
+      'SELECT id, path, name FROM folders WHERE id > ? ORDER BY id ASC LIMIT ?',
+      'prune_scan_junk_folders',
     );
-    walkKeysetPages<
-      {
-        id: string;
-        media_kind: string;
-        conversation_id: string | null;
-        parent_item_id: string | null;
-        title: string | null;
-        metadata_json: string | null;
-        original: string | null;
-        folder_path: string | null;
-      },
-      string
-    >(
-      stmt,
+    walkKeysetPages<{ id: string; path: string | null; name: string }, string>(
+      folderStmt,
       PRUNE_PAGE_SIZE,
       '',
       (last) => last.id,
-      (cursor, limit) => [...scopeParams, cursor, limit],
+      (cursor, limit) => [cursor, limit],
       (rows) => {
-        for (const row of rows) {
-          if (matchedIds.has(row.id)) continue;
-          let isJunk = false;
-          if (row.parent_item_id !== null) {
-            const orig = parseItemOriginal(row.original);
-            const reason = classifyJunkFilename(orig?.filename ?? row.title);
-            isJunk = reason === 'os_junk' || reason === 'lock_file';
-          } else if (row.conversation_id === null) {
-            const meta = parseJsonObject(row.metadata_json ?? undefined);
-            const metaPath = typeof meta.path === 'string' ? meta.path : null;
-            const orig = parseItemOriginal(row.original);
-            const base = row.title ?? orig?.filename ?? null;
-            const candidate =
-              metaPath ??
-              (row.folder_path && base ? `${row.folder_path}/${base}` : (row.folder_path ?? base));
-            isJunk = classifyJunkFilePath(candidate) !== null;
+        for (const r of rows) {
+          if (classifyJunkFilePath(r.path ?? r.name, { isDirectory: true }) !== null) {
+            junkFolderIds.push(r.id);
           }
-          if (!isJunk) continue;
-          if (matchedIds.size >= maxItems) {
-            hasMore = true;
-            return false;
-          }
-          matchedIds.add(row.id);
-          matchedJunkItems += 1;
         }
       },
     );
+    if (junkFolderIds.length > 0) {
+      collectFolderItems(junkFolderIds, 'junk');
+    }
+
+    // 2. Junk filenames (.DS_Store, Thumbs.db, ._*, ~$*, *.lrprev, *.tmp, etc.) on non-email items.
+    if (!hasMore) {
+      const folderClause = targetFolderSet
+        ? `AND EXISTS (
+             SELECT 1 FROM item_folders ifd
+              WHERE ifd.item_id = i.id AND ifd.folder_id IN (${placeholders(Math.min(targetFolderSet.size, 500))})
+           )`
+        : '';
+      const folderParams: SqlParam[] = targetFolderSet ? [...targetFolderSet].slice(0, 500) : [];
+      const stmt = db.prepare(
+        `SELECT i.id, i.conversation_id, i.parent_item_id, i.title, i.metadata_json, i.original
+           FROM items i
+          WHERE ${scopeSql}
+            ${folderClause}
+            AND i.id > ?
+            AND i.media_kind != 'email'
+            AND (i.conversation_id IS NULL OR i.parent_item_id IS NOT NULL)
+          ORDER BY i.id ASC
+          LIMIT ?`,
+        'prune_scan_junk_files',
+      );
+      walkKeysetPages<
+        {
+          id: string;
+          conversation_id: string | null;
+          parent_item_id: string | null;
+          title: string | null;
+          metadata_json: string | null;
+          original: string | null;
+        },
+        string
+      >(
+        stmt,
+        PRUNE_PAGE_SIZE,
+        '',
+        (last) => last.id,
+        (cursor, limit) => [...scopeParams, ...folderParams, cursor, limit],
+        (rows) => {
+          for (const row of rows) {
+            if (matchedIds.has(row.id)) continue;
+            let isJunk = false;
+            if (row.parent_item_id !== null) {
+              const orig = parseItemOriginal(row.original);
+              const reason = classifyJunkFilename(orig?.filename ?? row.title);
+              isJunk = reason === 'os_junk' || reason === 'lock_file';
+            } else if (row.conversation_id === null) {
+              const meta = parseJsonObject(row.metadata_json ?? undefined);
+              const metaPath = typeof meta.path === 'string' ? meta.path : null;
+              const orig = parseItemOriginal(row.original);
+              const candidate = metaPath ?? row.title ?? orig?.filename ?? null;
+              isJunk = classifyJunkFilePath(candidate) !== null;
+            }
+            if (!isJunk) continue;
+            if (matchedIds.size >= maxItems) {
+              hasMore = true;
+              return false;
+            }
+            matchedIds.add(row.id);
+            matchedJunkItems += 1;
+          }
+        },
+      );
+    }
   }
 
   let deletedItems = 0;
