@@ -150,8 +150,8 @@ export function renderSourcesScreen(input: {
       const rule = accountRules.get(src.account_id);
       const pending = src.pending_extract + src.pending_judge;
       const friendlyLabel = formatAccountLabel(src);
-      const sourceTitle = formatSourceTitle(src.source);
       const connectorMeta = connectorById.get(src.source);
+      const sourceTitle = connectorMeta?.display_name ?? formatSourceTitle(src.source);
       const isNamedImport =
         connectorMeta?.auth_kind === 'none' &&
         src.last_success_at === null &&
@@ -260,6 +260,7 @@ export function renderSourcesScreen(input: {
 
 export function renderSourcePickerScreen(input: {
   readonly account: StatusSourceEntry;
+  readonly sourceDisplayName?: string;
   readonly conversations: ListResult;
   readonly folders: ListResult;
   readonly rules: readonly OwnerRule[];
@@ -357,9 +358,10 @@ export function renderSourcePickerScreen(input: {
     : '';
   const acctLabel = formatAccountLabel(input.account);
 
+  const sourceHeading = input.sourceDisplayName ?? formatSourceTitle(input.account.source);
   return `
     <p class="pnote"><a href="/sources">&larr; Back to Sources</a></p>
-    <h1 class="ptitle">${escapeHtml(formatSourceTitle(input.account.source))} <span class="sublabel">${escapeHtml(acctLabel)}</span></h1>
+    <h1 class="ptitle">${escapeHtml(sourceHeading)} <span class="sublabel">${escapeHtml(acctLabel)}</span></h1>
     <p class="pintro">Set privacy defaults for individual chats, threads, folders, or labels.</p>
     ${tabs}
     <div class="rowform" style="margin-bottom:12px">

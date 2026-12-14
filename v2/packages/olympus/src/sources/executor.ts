@@ -396,14 +396,18 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
       let identified: { readonly external_account_id: string; readonly display_name: string } | null =
         null;
       try {
-        identified = await deps.queue.withPendingConnector(
-          source,
-          partId,
-          accountId,
-          async (connector, ctx) => (connector.identify ? await connector.identify(ctx) : null),
-        );
-      } catch {
+        const runIdentify = async (connector: Connector, ctx: Parameters<NonNullable<Connector['identify']>>[0]) =>
+          connector.identify ? await connector.identify(ctx) : null;
+        identified = existing
+          ? await deps.queue.withConnector(accountId, runIdentify)
+          : await deps.queue.withPendingConnector(source, partId, accountId, runIdentify);
+      } catch (err) {
         await rollbackCred();
+        console.error(
+          '[olympus-engine] api_key identify failed for',
+          source,
+          err instanceof Error ? err.message : 'unknown error',
+        );
         throw new EngineApiError('unauthorized', 'API token was rejected by the source.');
       }
 

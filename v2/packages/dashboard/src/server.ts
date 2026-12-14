@@ -561,12 +561,16 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         foldRes.ok && foldRes.data?.status === 'done'
           ? foldRes.data
           : { kind: 'folders' as const, total_matching: 0, next_cursor: null };
+      const sourceDisplayName = st.data?.available_connectors?.find(
+        (c) => c.source_id === account.source,
+      )?.display_name;
       return renderAuthedPage(
-        `Picker — ${account.display_name || account.source}`,
+        `Picker — ${sourceDisplayName || account.display_name || account.source}`,
         'sources',
         gate.status,
         renderSourcePickerScreen({
           account,
+          ...(sourceDisplayName ? { sourceDisplayName } : {}),
           conversations: convs,
           folders,
           rules,

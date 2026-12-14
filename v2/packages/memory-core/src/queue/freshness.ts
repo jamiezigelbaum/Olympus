@@ -205,8 +205,8 @@ export async function runWithPendingConnector<T>(
     if (!connector || !descriptor || !part) {
       throw new Error(`No connector registered for source: ${source}`);
     }
-    if (descriptor.auth.kind !== 'custom_session') {
-      throw new Error(`Pending connector requires custom_session auth: ${source}`);
+    if (descriptor.auth.kind !== 'custom_session' && descriptor.auth.kind !== 'api_key') {
+      throw new Error(`Pending connector requires custom_session or api_key auth: ${source}`);
     }
     return deps.withAccountHold(pendingAccountId, async () => {
       if (signal.aborted) throw new Error('Queue is stopping or stopped');
