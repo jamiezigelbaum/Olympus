@@ -25,15 +25,33 @@ export const limits = {
   PRIVATE_MODEL_ANSWER_TURN_MAX_CHARS: 100, // number-ok: fixture engine response size
 };
 
+const nonEphemeralBase = 20000; // number-ok: below Linux 32768 and macOS 49152 ephemeral port ranges
+const nonEphemeralSpan = 11000; // number-ok: 20000..30999 stays outside OS ephemeral port allocation
+const pidSpreadPrime = 97; // number-ok: spread parallel test processes across the non-ephemeral range
+let nextNonEphemeralOffset = (process.pid * pidSpreadPrime) % nonEphemeralSpan;
+
+async function reserveNonEphemeralPort(): Promise<number> {
+  for (let attempt = 0; attempt < nonEphemeralSpan; attempt++) {
+    const port = nonEphemeralBase + (nextNonEphemeralOffset++ % nonEphemeralSpan);
+    try {
+      const lease = Bun.serve({ hostname: '127.0.0.1', port, fetch: () => new Response() });
+      const reserved = lease.port!;
+      await lease.stop(true);
+      return reserved;
+    } catch {
+      // Port already bound by another process; probe the next non-ephemeral port.
+    }
+  }
+  throw new Error('exhausted non-ephemeral test port range');
+}
+
 export async function modelListeners(file: string, upstreamUrl: string) {
-  const leases = (['private', 'secure'] as const).map((kind) => {
-    const lease = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() });
-    return { kind, lease, port: lease.port! };
-  });
-  const entries = leases.map(
-    ({ kind, port }) => [kind, { listen_port: port, upstream_url: upstreamUrl }] as const,
+  const entries = await Promise.all(
+    (['private', 'secure'] as const).map(async (kind) => {
+      const port = await reserveNonEphemeralPort();
+      return [kind, { listen_port: port, upstream_url: upstreamUrl }] as const;
+    }),
   );
-  await Promise.all(leases.map(({ lease }) => lease.stop(true)));
   await writeJson(file, Object.fromEntries(entries));
   return Object.fromEntries(
     entries.map(([kind, { listen_port }]) => [kind, 'http://127.0.0.1:' + listen_port]),
@@ -145,7 +163,11 @@ export async function makeRunFixture(archive: string | ArchivePapers) {
   const listeners = await modelListeners(modelFile, upstream.url.origin);
   let legacy = false;
   const sendCleanModelRequest = async () => {
-    const response = await fetch(listeners.private, { method: 'POST', body: 'clean control' });
+    const response = await fetch(listeners.private, {
+      method: 'POST',
+      headers: { connection: 'close' },
+      body: 'clean control',
+    });
     assert.ok(response.ok);
     await response.text();
   };
