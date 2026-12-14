@@ -236,6 +236,12 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
               display_name: d.displayName,
               auth_kind: d.auth.kind,
               connected_count: connectedBySource.get(d.sourceId) ?? 0,
+              ...(d.auth.kind === 'api_key'
+                ? {
+                    auth_label: d.auth.label,
+                    ...(d.auth.help_url ? { auth_help_url: d.auth.help_url } : {}),
+                  }
+                : {}),
             }))
             .sort((a, b) => a.display_name.localeCompare(b.display_name))
         : undefined;

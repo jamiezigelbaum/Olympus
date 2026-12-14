@@ -432,6 +432,8 @@ export interface StatusAvailableConnector {
   readonly display_name: string;
   readonly auth_kind: string;
   readonly connected_count: number;
+  readonly auth_label?: string;
+  readonly auth_help_url?: string;
 }
 
 export interface StatusResponse {
@@ -540,12 +542,20 @@ export interface UnlockRevokeResponse {
 
 // --- /v1/sign-in/* (L0 Amendments 44, 46) ---
 
-export type SignInSecretRequest = {
-  readonly kind: 'oauth_app';
-  readonly source: string;
-  readonly client_id: string;
-  readonly client_secret?: string;
-};
+export type SignInSecretRequest =
+  | {
+      readonly kind: 'oauth_app';
+      readonly source: string;
+      readonly client_id: string;
+      readonly client_secret?: string;
+    }
+  | {
+      readonly kind: 'api_key';
+      readonly source: string;
+      readonly api_key: string;
+      readonly display_name?: string;
+      readonly account_id?: string;
+    };
 
 export interface SignInSecretResponse {
   readonly ok: true;

@@ -178,7 +178,9 @@ const UNLOCK_PHRASE_VALIDATOR = bodyValidator<UnlockVerifyPhraseRequest>(
 );
 const REDEEM_LINK_VALIDATOR = bodyValidator<RedeemOneTimeLinkRequest>({ token: str(1) }, ['token']);
 const UNLOCK_REVOKE_VALIDATOR = bodyValidator<UnlockRevokeRequest>({ all: bool });
-const SIGN_IN_SECRET_VALIDATOR = bodyValidator<SignInSecretRequest>(
+const SIGN_IN_OAUTH_APP_VALIDATOR = bodyValidator<
+  Extract<SignInSecretRequest, { readonly kind: 'oauth_app' }>
+>(
   {
     kind: strEnum(['oauth_app']),
     source: str(1),
@@ -187,6 +189,23 @@ const SIGN_IN_SECRET_VALIDATOR = bodyValidator<SignInSecretRequest>(
   },
   ['kind', 'source', 'client_id'],
 );
+const SIGN_IN_API_KEY_VALIDATOR = bodyValidator<
+  Extract<SignInSecretRequest, { readonly kind: 'api_key' }>
+>(
+  {
+    kind: strEnum(['api_key']),
+    source: str(1),
+    api_key: str(1),
+    display_name: str(1),
+    account_id: str(1),
+  },
+  ['kind', 'source', 'api_key'],
+);
+const SIGN_IN_SECRET_VALIDATOR = (raw: unknown): SignInSecretRequest => {
+  if (!isRecord(raw)) throw new EngineApiError('bad_request', 'body must be an object');
+  if (raw.kind === 'api_key') return SIGN_IN_API_KEY_VALIDATOR(raw);
+  return SIGN_IN_OAUTH_APP_VALIDATOR(raw);
+};
 
 export function decodePathParam(raw: string, name: string): string {
   try {

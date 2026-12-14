@@ -336,12 +336,20 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         return jsonProxyResponse(await client.manage(auth, body.operation));
       }
       if (req.path === '/dashboard/api/sign-in/secret') {
-        const body = (await req.readJsonBody(DEFAULT_MAX_PROXY_BODY_BYTES)) as {
-          kind: 'oauth_app';
-          source: string;
-          client_id: string;
-          client_secret?: string;
-        };
+        const body = (await req.readJsonBody(DEFAULT_MAX_PROXY_BODY_BYTES)) as
+          | {
+              kind: 'oauth_app';
+              source: string;
+              client_id: string;
+              client_secret?: string;
+            }
+          | {
+              kind: 'api_key';
+              source: string;
+              api_key: string;
+              display_name?: string;
+              account_id?: string;
+            };
         return jsonProxyResponse(await client.storeSignInSecret(auth, body));
       }
 

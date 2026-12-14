@@ -1,6 +1,7 @@
 // ManageExecutor for source setup operations: connect_source, disconnect_source, sync_now
 // (Lane L16, Amendments 11, 13, 21, 43, 44, 46, 51, 57). Source-agnostic: dispatches solely on auth.kind.
 
+import { randomUUID } from 'node:crypto';
 import type {
   Account,
   CallerContext,
@@ -20,7 +21,12 @@ import {
   type SignInDoor,
   type TapProof,
 } from '../contracts.ts';
-import type { ManageOperation, ManageSetupOp, SignInStep } from '../engine/api-types.ts';
+import type {
+  ManageOperation,
+  ManageSetupOp,
+  SignInSecretRequest,
+  SignInStep,
+} from '../engine/api-types.ts';
 import { createOAuthCoordinator } from './oauth.ts';
 import { createSessionCoordinator } from './session.ts';
 import { createSignInLifecycle, toTypedError } from './sign-in.ts';
@@ -358,6 +364,88 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
     },
   };
 
-  const { openSignIn, completeCallback, storeSecret } = oauth;
+  async function storeApiKeySecret(
+    request: Extract<SignInSecretRequest, { readonly kind: 'api_key' }>,
+  ): Promise<void> {
+    const source = typeof request.source === 'string' ? request.source.trim() : '';
+    const apiKey = typeof request.api_key === 'string' ? request.api_key.trim() : '';
+    if (!source || !apiKey) {
+      throw new EngineApiError('bad_request', 'Source and API key are required.');
+    }
+    const descriptor = getDescriptor(source);
+    if (!descriptor) throw new EngineApiError('not_found', 'Unknown source.');
+    if (descriptor.auth.kind !== 'api_key') {
+      throw new EngineApiError('bad_request', 'Source does not use API key authentication.');
+    }
+    const partId = descriptor.parts[0]?.partId ?? 'default';
+
+    await lifecycle.withSourceLock(source, async () => {
+      const existing = request.account_id
+        ? await requireAccount(request.account_id, source)
+        : undefined;
+      const accountId = existing?.id ?? `acct_${randomUUID()}`;
+      const credKey = `${accountId}.api_key`;
+      const prevCred = await deps.credentialStore.get(credKey);
+
+      const rollbackCred = async () => {
+        if (prevCred) await deps.credentialStore.set(credKey, prevCred.secret, prevCred.metadata);
+        else await deps.credentialStore.delete(credKey);
+      };
+
+      await deps.credentialStore.set(credKey, apiKey);
+      let identified: { readonly external_account_id: string; readonly display_name: string } | null =
+        null;
+      try {
+        identified = await deps.queue.withPendingConnector(
+          source,
+          partId,
+          accountId,
+          async (connector, ctx) => (connector.identify ? await connector.identify(ctx) : null),
+        );
+      } catch {
+        await rollbackCred();
+        throw new EngineApiError('unauthorized', 'API token was rejected by the source.');
+      }
+
+      const displayName =
+        request.display_name?.trim() ||
+        identified?.display_name ||
+        existing?.display_name ||
+        descriptor.displayName;
+      const externalId = identified?.external_account_id || existing?.external_account_id || accountId;
+
+      try {
+        await deps.store.upsertAccount({
+          id: accountId,
+          source,
+          part: existing?.part ?? partId,
+          external_account_id: externalId,
+          display_name: displayName,
+          status: 'active',
+          ...(existing ? { config_json: existing.config_json } : {}),
+        });
+        await deps.store.updateAccountHealth(accountId, {
+          status: 'active',
+          consecutive_failures: 0,
+          last_error: null,
+          next_attempt_at: null,
+        });
+      } catch (err) {
+        await rollbackCred();
+        throw err;
+      }
+
+      // Trigger initial sync in the background so items start arriving immediately.
+      void deps.queue.requestFreshness({ account_id: accountId, source }, { force: true }).catch(
+        () => undefined,
+      );
+    });
+  }
+
+  const { openSignIn, completeCallback } = oauth;
+  const storeSecret = async (request: SignInSecretRequest): Promise<void> => {
+    if (request.kind === 'api_key') return storeApiKeySecret(request);
+    return oauth.storeSecret(request);
+  };
   return { executor, signInDoor: { openSignIn, completeCallback, storeSecret } };
 }

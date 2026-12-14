@@ -72,20 +72,43 @@ function renderConnectorPicker(connectors: readonly StatusAvailableConnector[] |
   }
 
   const interactive = connectors.filter(
-    (c) => c.auth_kind === 'oauth2' || c.auth_kind === 'custom_session',
+    (c) => c.auth_kind === 'oauth2' || c.auth_kind === 'custom_session' || c.auth_kind === 'api_key',
   );
   const localOrImport = connectors.filter(
-    (c) => c.auth_kind !== 'oauth2' && c.auth_kind !== 'custom_session',
+    (c) => c.auth_kind !== 'oauth2' && c.auth_kind !== 'custom_session' && c.auth_kind !== 'api_key',
   );
 
+  const apiKeyDrawers: string[] = [];
   const cardsHtml = interactive
     .map((c) => {
+      const badge = c.connected_count > 0 ? 'Add another' : 'Connect';
+      if (c.auth_kind === 'api_key') {
+        const drawerId = `apikey-connect-${c.source_id}`;
+        const tokenLabel = c.auth_label || `${c.display_name} Access Token`;
+        const helpHtml = c.auth_help_url
+          ? `<a class="pnote" style="margin:0;color:var(--link)" href="${escapeHtml(c.auth_help_url)}" target="_blank" rel="noopener noreferrer">Get your token &rarr;</a>`
+          : '';
+        apiKeyDrawers.push(
+          `<div class="inline-drawer" id="${escapeHtml(drawerId)}" hidden style="margin-top:10px">
+            <form class="rowform" data-api-key-connect-form data-source-id="${escapeHtml(c.source_id)}">
+              <input type="password" name="api_key" required placeholder="Paste ${escapeHtml(tokenLabel)}" style="flex:1 1 240px" autocomplete="off">
+              <button class="btn primary sm" type="submit">Connect ${escapeHtml(c.display_name)}</button>
+              <button class="btn sm" type="button" data-close-drawer="${escapeHtml(drawerId)}">Cancel</button>
+              ${helpHtml}
+              <span class="actmsg" role="status"></span>
+            </form>
+          </div>`,
+        );
+        return `<button class="ccard" type="button" data-toggle-drawer="${escapeHtml(drawerId)}">
+          <span>${escapeHtml(c.display_name)}</span>
+          <span class="ccard-meta">${escapeHtml(badge)}</span>
+        </button>`;
+      }
       const payload = JSON.stringify({
         action: 'setup',
         op: 'connect_source',
         source: c.source_id,
       });
-      const badge = c.connected_count > 0 ? 'Add another' : 'Connect';
       return `<button class="ccard" type="button" data-manage-op='${escapeHtml(payload)}'>
         <span>${escapeHtml(c.display_name)}</span>
         <span class="ccard-meta">${escapeHtml(badge)}</span>
@@ -101,6 +124,7 @@ function renderConnectorPicker(connectors: readonly StatusAvailableConnector[] |
   return `
     <div class="panel" style="margin:0;padding:12px 14px">
       <div class="cgrid">${cardsHtml}</div>
+      ${apiKeyDrawers.join('')}
       <div class="actmsg" style="margin-top:8px" role="status"></div>
     </div>
     ${localNote}
@@ -117,13 +141,26 @@ export function renderSourcesScreen(input: {
     if (r.target_kind === 'account') accountRules.set(r.target_id, r);
   }
 
+  const connectorById = new Map(
+    (input.status.available_connectors ?? []).map((c) => [c.source_id, c]),
+  );
+
   const rows = input.status.sources
     .map((src) => {
       const rule = accountRules.get(src.account_id);
       const pending = src.pending_extract + src.pending_judge;
       const friendlyLabel = formatAccountLabel(src);
-      const titleText = formatSourceTitle(src.source);
-      const showSublabel = friendlyLabel.toLowerCase() !== titleText.toLowerCase();
+      const sourceTitle = formatSourceTitle(src.source);
+      const connectorMeta = connectorById.get(src.source);
+      const isNamedImport =
+        connectorMeta?.auth_kind === 'none' &&
+        src.last_success_at === null &&
+        !friendlyLabel.startsWith('Imported ') &&
+        friendlyLabel.toLowerCase() !== sourceTitle.toLowerCase();
+      const primaryTitle = isNamedImport ? friendlyLabel : sourceTitle;
+      const secondaryLabel = isNamedImport ? 'Archive import' : friendlyLabel;
+      const showSublabel = secondaryLabel.toLowerCase() !== primaryTitle.toLowerCase();
+      const titleText = primaryTitle;
       const metaParts: string[] = [];
       const problem = statusNote(src);
       if (problem) metaParts.push(problem);
@@ -168,8 +205,8 @@ export function renderSourcesScreen(input: {
         <div class="smain">
           <div class="stitle">
             <span class="dot ${statusDotClass(src)}" aria-hidden="true"></span>
-            <a class="rowlink" href="${pickerHref}">${escapeHtml(titleText)}</a>
-            ${showSublabel ? `<span class="sublabel">${escapeHtml(friendlyLabel)}</span>` : ''}
+            <a class="rowlink" href="${pickerHref}">${escapeHtml(primaryTitle)}</a>
+            ${showSublabel ? `<span class="sublabel">${escapeHtml(secondaryLabel)}</span>` : ''}
           </div>
           <div class="sline">${escapeHtml(metaParts.join(' · '))}</div>
         </div>

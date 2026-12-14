@@ -244,7 +244,20 @@ export class DashboardApiClient {
 
   storeSignInSecret(
     auth: RequestAuthForward,
-    input: { readonly kind: 'oauth_app'; readonly source: string; readonly client_id: string; readonly client_secret?: string },
+    input:
+      | {
+          readonly kind: 'oauth_app';
+          readonly source: string;
+          readonly client_id: string;
+          readonly client_secret?: string;
+        }
+      | {
+          readonly kind: 'api_key';
+          readonly source: string;
+          readonly api_key: string;
+          readonly display_name?: string;
+          readonly account_id?: string;
+        },
   ): Promise<ApiResult<{ readonly ok: true }>> {
     return this.#callJson<{ readonly ok: true }>('POST', '/v1/sign-in/secret', auth, input);
   }

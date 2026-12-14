@@ -568,6 +568,39 @@ export const DASHBOARD_APP_JS = `(function () {
   });
 
   document.addEventListener('submit', function (ev) {
+    var form = ev.target && ev.target.closest ? ev.target.closest('[data-api-key-connect-form]') : null;
+    if (!form) return;
+    ev.preventDefault();
+    var src = form.getAttribute('data-source-id') || '';
+    var keyInput = form.querySelector('input[name="api_key"]');
+    var apiKey = keyInput ? (keyInput.value || '').trim() : '';
+    var msgEl = form.querySelector('.actmsg');
+    if (!src || !apiKey) return;
+    var submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+    setMsg(msgEl, 'Verifying token…', '');
+    postJson('/dashboard/api/sign-in/secret', {
+      kind: 'api_key',
+      source: src,
+      api_key: apiKey,
+    }).then(function (res) {
+      if (submitBtn) submitBtn.disabled = false;
+      if (handleErrorRedirect(res)) return;
+      if (!res.ok) {
+        var errMsg =
+          res.status === 401
+            ? 'Token was rejected — check it and try again.'
+            : (res.data && res.data.error && res.data.error.message) || 'Connection failed';
+        setMsg(msgEl, errMsg, 'error');
+        return;
+      }
+      if (keyInput) keyInput.value = '';
+      setMsg(msgEl, 'Connected! Syncing…', 'ok');
+      window.setTimeout(function () { window.location.reload(); }, 600);
+    });
+  });
+
+  document.addEventListener('submit', function (ev) {
     var form = ev.target && ev.target.closest ? ev.target.closest('[data-oauth-secret-form]') : null;
     if (!form) return;
     ev.preventDefault();

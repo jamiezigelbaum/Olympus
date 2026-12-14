@@ -512,7 +512,18 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
             ),
           ),
         ],
-        signInDoor: sourceOps.signInDoor,
+        signInDoor: {
+          openSignIn: (input) => sourceOps.signInDoor.openSignIn(input),
+          async completeCallback(input) {
+            const res = await sourceOps.signInDoor.completeCallback(input);
+            if (res === 'done') invalidateSourcesCache();
+            return res;
+          },
+          async storeSecret(input) {
+            await sourceOps.signInDoor.storeSecret(input);
+            invalidateSourcesCache();
+          },
+        },
       };
     },
 
