@@ -7,6 +7,7 @@ import type { Store, StoreDeps } from '../contracts/store.ts';
 import { assertItemSchemaPolicy } from './chunks.ts';
 import { openDatabase } from './driver.ts';
 import { createStoreEntities } from './entities.ts';
+import { readIngestionAudit, reconcileIngestionTx } from './ingestion.ts';
 import { createJournalSettler, placeOriginalLocked } from './journal.ts';
 import { deleteSourceDataTx, snapshotStoreTo } from './lifecycle.ts';
 import { readSchemaVersion, runMigrations } from './migrate.ts';
@@ -57,6 +58,10 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
     },
     deleteSourceData: async () => {
       throw new Error('Cannot deleteSourceData inside withWriteBatch');
+    },
+    getIngestionAudit: async (scope) => readIngestionAudit(db, limits, scope),
+    reconcileIngestion: async () => {
+      throw new Error('Cannot reconcileIngestion inside withWriteBatch');
     },
     withWriteBatch: async <T>(fn: (tx: Store) => Promise<T>): Promise<T> => {
       if (readonly) throw new Error('Store is read-only');
@@ -134,6 +139,12 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
     deleteSourceData: guardWrite(async (source, options) =>
       deleteSourceDataTx(db, source, options, journal.settle, readonly),
     ),
+    getIngestionAudit: async (scope) => readIngestionAudit(db, limits, scope),
+    reconcileIngestion: guardWrite(async (input) => {
+      const result = reconcileIngestionTx(db, limits, input, readonly);
+      after();
+      return result;
+    }),
     withWriteBatch: async <T>(fn: (tx: Store) => Promise<T>): Promise<T> => {
       if (readonly) throw new Error('Store is read-only');
       const prev = batchTail;

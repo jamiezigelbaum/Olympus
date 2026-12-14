@@ -35,6 +35,7 @@ import type {
   ImportSettledItemInput,
   ImportedItemInspection,
   ImportedItemKey,
+  IngestionAuditReport,
   ItemLevelReason,
   ItemAttachmentInfo,
   JoinPeopleResult,
@@ -42,6 +43,8 @@ import type {
   OwnerRuleChange,
   OwnerRuleChangeCheck,
   PendingWorkItem,
+  ReconcileIngestionInput,
+  ReconcileIngestionResult,
   RecordExtractResultInput,
   RecordJudgeVerdictInput,
   RecordJudgeVerdictResult,
@@ -188,6 +191,8 @@ export interface Store {
     scope: ReadScope,
     itemIds: readonly string[],
   ): Promise<StoreCoverageStats>;
+  getIngestionAudit?(scope: ReadScope): Promise<IngestionAuditReport>;
+  reconcileIngestion?(input: ReconcileIngestionInput): Promise<ReconcileIngestionResult>;
 
   upsertAccount(input: UpsertAccountInput): Promise<Account>;
   getAccount(accountId: string): Promise<Account | null>;

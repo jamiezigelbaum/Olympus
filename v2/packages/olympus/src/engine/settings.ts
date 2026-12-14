@@ -8,6 +8,7 @@ import {
   type ApprovedLimitRaises,
   type CallerContext,
   type ConnectorRegistryView,
+  type Extractor,
   type LimitName,
   loadLimitsFromDataDir,
   mergeLimitsOverrides,
@@ -15,7 +16,10 @@ import {
   parseLimitsYaml,
   type Queue,
   type QueueStageCounts,
+  type ReadScope,
+  type ReconcileIngestionResult,
   type ResolvedLimits,
+  type Store,
 } from '@olympus/memory-core';
 import {
   EngineApiError,
@@ -27,6 +31,8 @@ import {
   type TapProof,
 } from '../contracts.ts';
 import type {
+  DoctorExtractorEntry,
+  DoctorIngestionReport,
   HealthResponse,
   ManageOperation,
   ManageSetupOp,
@@ -56,6 +62,9 @@ export interface SettingsExecutorDeps {
   readonly unlock: UnlockManager;
   readonly queue: Queue;
   readonly models: ModelRouter;
+  readonly store?: Store;
+  readonly elevatedScope?: ReadScope;
+  readonly extractors?: readonly Extractor[];
   readonly connectorRegistry?: ConnectorRegistryView;
   readonly getGate: () => Gate;
   readonly getStatusParts: () => StatusParts;
@@ -503,6 +512,10 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
       }
       if (operation.action === 'doctor') {
         if (tap === 'check') return { status: 'no_tap_needed' };
+        let reconciled: ReconcileIngestionResult | undefined;
+        if (operation.fix && deps.queue.reconcileIngestion) {
+          reconciled = await deps.queue.reconcileIngestion({ force: true });
+        }
         const qs = await deps.queue.status();
         let pendingRestartLimits: LimitName[] = [];
         let savedLimitsError: string | undefined;
@@ -517,6 +530,26 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
         } catch (err) {
           savedLimitsError = err instanceof Error ? err.message : String(err);
         }
+        let ingestion: DoctorIngestionReport | undefined;
+        if (operation.ingestion && deps.store?.getIngestionAudit && deps.elevatedScope) {
+          const audit = await deps.store.getIngestionAudit(deps.elevatedScope);
+          const extractorEntries: DoctorExtractorEntry[] = (deps.extractors ?? []).map((ext) => {
+            const doc = ext.doctor?.();
+            return {
+              name: ext.name,
+              capability_version: ext.capabilityVersion ?? '1',
+              supported_mime_count: ext.supportedMimeTypes.length,
+              ...(doc ? { doctor: doc } : {}),
+            };
+          });
+          ingestion = {
+            ...audit,
+            extractors: extractorEntries,
+            see_model_configured: deps.models.getActiveModel('see') !== null,
+            transcribe_model_configured: deps.models.getActiveModel('transcribe') !== null,
+            ...(reconciled ? { reconciled } : {}),
+          };
+        }
         const doc = await runEngineDoctor({
           readyForReads: deps.getHealth().ready_for_reads,
           port: deps.getPort(),
@@ -529,6 +562,7 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
           journalClearOwedSince: qs.journal_clear_owed_since,
           failedBackgroundParts: deps.getFailedBackgroundParts(),
           homeDir: deps.homeDir,
+          ingestion,
         });
         return { status: 'settled', outcome: { status: 'done', action: 'doctor', ...doc } };
       }

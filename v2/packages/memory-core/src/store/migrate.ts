@@ -15,6 +15,7 @@ const MIGRATION_FILES = [
   '0005_folder_subtree_and_authored_sort.sql',
   '0006_chunk_vec_bin_blocks.sql',
   '0007_coverage_stats_indexes.sql',
+  '0008_ingestion_reconcile.sql',
 ] as const;
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'migrations');
 const STRONG_KINDS_SQL = STRONG_IDENTITY_KINDS.map((k) => `'${k.replace(/'/g, "''")}'`).join(', ');

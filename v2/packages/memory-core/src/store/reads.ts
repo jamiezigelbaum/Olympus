@@ -137,7 +137,7 @@ function hydrate(
            JOIN folders p ON p.id = a.parent_folder_id
            WHERE a.sync_mode IS NULL AND a.depth < ?
          )
-         SELECT DISTINCT item_id FROM anc WHERE sync_mode = 'names_only'`,
+         SELECT DISTINCT item_id FROM anc WHERE sync_mode IN ('names_only', 'skip')`,
         'read_names_only',
       )
       .all<{ item_id: string }>(textlessIds.length, ...textlessIds, limits.LIST_MAX_LIMIT);

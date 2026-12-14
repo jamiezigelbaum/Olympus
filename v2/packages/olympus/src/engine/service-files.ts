@@ -11,7 +11,7 @@ import {
   ENV_DATA_DIR,
   ENV_PORT,
 } from '../install-defaults.ts';
-import type { DoctorCheck, PasskeySummary } from './api-types.ts';
+import type { DoctorCheck, DoctorIngestionReport, PasskeySummary } from './api-types.ts';
 import type { BackgroundStartPart } from './deps.ts';
 
 export interface ServiceFileOptions {
@@ -260,12 +260,91 @@ export interface DoctorContext {
   readonly journalClearOwedSince?: number | null;
   readonly failedBackgroundParts?: readonly BackgroundStartPart[];
   readonly homeDir?: string;
+  readonly ingestion?: DoctorIngestionReport;
+}
+
+function buildIngestionDoctorChecks(ing: DoctorIngestionReport): readonly DoctorCheck[] {
+  const checks: DoctorCheck[] = [];
+  checks.push({
+    name: 'ingestion.accounting',
+    status: ing.accounting_balanced ? 'ok' : 'fail',
+    message:
+      `${ing.total_live_items} live item(s): ready=${ing.by_status.ready}, ` +
+      `pending=${ing.by_status.pending}, skipped=${ing.by_status.skipped}, failed=${ing.by_status.failed}`,
+  });
+  checks.push({
+    name: 'ingestion.silent_skips',
+    status: ing.silent_skip_count === 0 ? 'ok' : 'fail',
+    message:
+      ing.silent_skip_count === 0
+        ? '0 silent skips (every skipped item has an explicit reason)'
+        : `${ing.silent_skip_count} skipped item(s) with null extract_error (run doctor --ingestion --fix)`,
+  });
+  checks.push({
+    name: 'ingestion.skipped_with_original',
+    status: ing.skipped_with_original_unexplained_count === 0 ? 'ok' : 'warn',
+    message:
+      ing.skipped_with_original_unexplained_count === 0
+        ? '0 unexplained skipped items with originals'
+        : `${ing.skipped_with_original_unexplained_count} non-names_only item(s) with original marked skipped without terminal skip reason`,
+  });
+  checks.push({
+    name: 'ingestion.parked_failures',
+    status: ing.parked_failure_count === 0 ? 'ok' : 'warn',
+    message:
+      ing.parked_failure_count === 0
+        ? '0 parked work failures'
+        : `${ing.parked_failure_count} parked failure(s) across ${ing.parked_failures.length} bucket(s)`,
+  });
+  checks.push({
+    name: 'ingestion.failed_items',
+    status: ing.recoverable_failed_count === 0 ? 'ok' : 'warn',
+    message:
+      `${ing.by_status.failed} failed item(s) (${ing.recoverable_failed_count} with original, ` +
+      `${Math.max(0, ing.by_status.failed - ing.recoverable_failed_count)} without original)`,
+  });
+  const queueDrift = ing.pending_not_in_work_owed + ing.work_owed_not_pending;
+  checks.push({
+    name: 'ingestion.queue_consistency',
+    status: queueDrift === 0 ? 'ok' : 'fail',
+    message:
+      queueDrift === 0
+        ? 'work_owed(extract) matches live pending items'
+        : `work_owed drift: ${ing.pending_not_in_work_owed} pending missing, ${ing.work_owed_not_pending} stale rows`,
+  });
+  const badSandboxes = ing.extractors
+    .filter((e) => e.doctor?.sandbox && !e.doctor.sandbox.ok)
+    .map((e) => `${e.name}: ${e.doctor!.sandbox!.ok ? '' : e.doctor!.sandbox!.reason}`);
+  checks.push({
+    name: 'ingestion.extractors',
+    status: badSandboxes.length === 0 ? 'ok' : 'fail',
+    message:
+      badSandboxes.length === 0
+        ? `${ing.extractors.length} extractor(s), version=${ing.reconcile_state.extractor_version || 'unset'}, ` +
+          `see=${ing.see_model_configured ? 'ok' : 'unconfigured'}, transcribe=${ing.transcribe_model_configured ? 'ok' : 'unconfigured'}`
+        : `Extractor sandbox failure: ${badSandboxes.join('; ')}`,
+  });
+  if (ing.reconciled) {
+    checks.push({
+      name: 'ingestion.reconciler',
+      status: 'ok',
+      message:
+        `Healed: requeued=${ing.reconciled.total_requeued} ` +
+        `(parked=${ing.reconciled.parked_unparked}, sandbox=${ing.reconciled.sandbox_failures_requeued}, ` +
+        `silent=${ing.reconciled.silent_skips_requeued}, mismapped=${ing.reconciled.mismapped_skips_requeued}, ` +
+        `upgrade=${ing.reconciled.version_upgrade_requeued}), ` +
+        `labeled_names_only=${ing.reconciled.silent_skips_labeled_names_only}, ` +
+        `labeled_typed=${ing.reconciled.silent_skips_labeled_typed}`,
+    });
+  }
+  return checks;
 }
 
 export async function runEngineDoctor(ctx: DoctorContext): Promise<{
   readonly checks: readonly DoctorCheck[];
   readonly passkeys: readonly PasskeySummary[];
   readonly summary: string;
+  readonly ingestion?: DoctorIngestionReport;
 }> {
   const active = ctx.tokens.filter((t) => t.revoked_at === null);
   const surfaces = [...new Set(active.map((t) => t.surface))].sort();
@@ -348,6 +427,10 @@ export async function runEngineDoctor(ctx: DoctorContext): Promise<{
     });
   }
 
+  if (ctx.ingestion) {
+    checks.push(...buildIngestionDoctorChecks(ctx.ingestion));
+  }
+
   const fails = checks.filter((c) => c.status === 'fail').length;
   const warns = checks.filter((c) => c.status === 'warn').length;
   const summary =
@@ -356,5 +439,10 @@ export async function runEngineDoctor(ctx: DoctorContext): Promise<{
       : warns > 0
         ? `Doctor passed with ${warns} warning(s).`
         : 'Doctor passed: all checks ok.';
-  return { checks, passkeys: ctx.passkeys, summary };
+  return {
+    checks,
+    passkeys: ctx.passkeys,
+    summary,
+    ...(ctx.ingestion ? { ingestion: ctx.ingestion } : {}),
+  };
 }

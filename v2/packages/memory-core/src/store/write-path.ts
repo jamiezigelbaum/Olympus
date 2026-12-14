@@ -315,7 +315,27 @@ function writeItemContent(
 
   const rawTitle = pick(u?.title, effectiveEx?.title ?? null);
   const rawMeta = u?.metadata_json ?? effectiveEx?.metadata_json ?? '{}';
-  const keepExtract = !isExt && !isImp && effectiveEx !== undefined;
+  const candBody = pick(cmd.input.body_text, effectiveEx?.body_text ?? null);
+  const gainedOriginal =
+    !isExt &&
+    !isImp &&
+    effectiveEx !== undefined &&
+    effectiveEx.extract_status !== 'ready' &&
+    effectiveEx.body_text === null &&
+    effectiveEx.original == null &&
+    u?.original != null &&
+    candBody === null &&
+    u.extract_status === 'pending';
+  const gainedBody =
+    !isExt &&
+    !isImp &&
+    effectiveEx !== undefined &&
+    effectiveEx.extract_status !== 'ready' &&
+    effectiveEx.body_text === null &&
+    candBody !== null &&
+    u?.extract_status === 'ready';
+  const keepExtract =
+    !isExt && !isImp && effectiveEx !== undefined && !gainedOriginal && !gainedBody;
   const extractStatus: ExtractStatus = isExt
     ? cmd.input.extract_status
     : keepExtract
@@ -337,13 +357,17 @@ function writeItemContent(
     : keepExtract
       ? effectiveEx.extract_model
       : (u?.extract_model ?? null);
-  const extractError = isExt
+  const rawExtractError = isExt
     ? pick(cmd.input.extract_error, ex!.extract_error)
     : keepExtract
       ? effectiveEx.extract_error
-      : (u?.extract_error ?? null);
+      : gainedOriginal || gainedBody
+        ? null
+        : (u?.extract_error ?? null);
+  // Prevent silent `<none>` skips on live non-Secret items: every skip carries an explicit reason.
+  const extractError =
+    extractStatus === 'skipped' && rawExtractError === null ? 'no_file' : rawExtractError;
 
-  const candBody = pick(cmd.input.body_text, effectiveEx?.body_text ?? null);
   const bodyHash = computeBodyHash(
     cmd.input.body_hash,
     cmd.input.body_text,

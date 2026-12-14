@@ -3,7 +3,7 @@
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { appleMessagesConnector } from '@olympus/connector-apple-messages';
 import { archiveImportsConnector } from '@olympus/connector-archive-imports';
 import { dropboxConnector } from '@olympus/connector-dropbox';
@@ -259,7 +259,10 @@ function createLifecycleExecutor(
           source = (await execDeps.store.getAccount(accountId))?.source ?? '';
         }
         if (!source) {
-          throw new EngineApiError('bad_request', 'delete_source requires source or valid account_id.');
+          throw new EngineApiError(
+            'bad_request',
+            'delete_source requires source or valid account_id.',
+          );
         }
         const res = await deleteSourceData({
           store: execDeps.store,
@@ -534,7 +537,9 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
       }),
 
     statusParts: (postDeps): StatusParts => {
-      const computeSources = (yieldBetweenAccounts: boolean): Promise<readonly StatusSourceEntry[]> => {
+      const computeSources = (
+        yieldBetweenAccounts: boolean,
+      ): Promise<readonly StatusSourceEntry[]> => {
         if (sourcesRefreshInFlight) return sourcesRefreshInFlight;
         const started = postDeps.nowMs();
         const run = (async (): Promise<readonly StatusSourceEntry[]> => {
@@ -626,38 +631,38 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
           return computeSources(false);
         },
 
-      async spending(): Promise<readonly StatusSpendingEntry[]> {
-        const day = utcDay(postDeps.nowMs);
-        const caps = postDeps.policy.get().spending_caps_microusd;
-        const rows = await postDeps.store.listSpending({
-          day_utc: day,
-          limit: postDeps.limits.LIST_MAX_LIMIT,
-        });
-        const totals = new Map<string, number>();
-        for (const r of rows) {
-          totals.set(r.bucket, (totals.get(r.bucket) ?? 0) + r.cost_microusd);
-        }
-        const buckets = new Set<string>([...Object.keys(caps), ...totals.keys()]);
-        return [...buckets].sort().map((bucket) => {
-          const spent = totals.get(bucket) ?? 0;
-          const cap = caps[bucket] ?? null;
-          return {
-            bucket,
+        async spending(): Promise<readonly StatusSpendingEntry[]> {
+          const day = utcDay(postDeps.nowMs);
+          const caps = postDeps.policy.get().spending_caps_microusd;
+          const rows = await postDeps.store.listSpending({
             day_utc: day,
-            spent_microusd: spent,
-            cap_microusd: cap,
-            cap_reached: cap !== null && spent >= cap,
-          };
-        });
-      },
+            limit: postDeps.limits.LIST_MAX_LIMIT,
+          });
+          const totals = new Map<string, number>();
+          for (const r of rows) {
+            totals.set(r.bucket, (totals.get(r.bucket) ?? 0) + r.cost_microusd);
+          }
+          const buckets = new Set<string>([...Object.keys(caps), ...totals.keys()]);
+          return [...buckets].sort().map((bucket) => {
+            const spent = totals.get(bucket) ?? 0;
+            const cap = caps[bucket] ?? null;
+            return {
+              bucket,
+              day_utc: day,
+              spent_microusd: spent,
+              cap_microusd: cap,
+              cap_reached: cap !== null && spent >= cap,
+            };
+          });
+        },
 
-      async downloadingModels(): Promise<number> {
-        return 0;
-      },
+        async downloadingModels(): Promise<number> {
+          return 0;
+        },
 
-      async estimatedRemainingMs(): Promise<number | null> {
-        return null;
-      },
+        async estimatedRemainingMs(): Promise<number | null> {
+          return null;
+        },
       };
     },
   };
@@ -790,7 +795,7 @@ if (import.meta.main) {
       env: process.env,
     },
   );
-  const searchPath = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+  const searchPath = (process.env.PATH ?? '').split(delimiter).filter((p) => isAbsolute(p));
   const rawDiag = (process.env.OLYMPUS_DIAGNOSTIC_LOG ?? '').trim().toLowerCase();
   const diagnosticLog = rawDiag === '1' || rawDiag === 'true';
   const rawDashBase = process.env[ENV_DASHBOARD_BASE_URL]?.trim();

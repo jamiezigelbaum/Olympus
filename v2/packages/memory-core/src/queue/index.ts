@@ -1,12 +1,14 @@
 // Derived background queue (Plan 3.2, 9, R9, P12, P14, P21, Amendments 2, 6, 8, 9, 16, 20).
 // No jobs table, single writer, worker-thread pure work, unified scheduler, quiet idle, frozen surface.
 
+import { createHash } from 'node:crypto';
 import { createHelperSupervisor, type HelperTable } from '../connectors/helpers.ts';
 export type { HelperTable };
 import { createSpendGuard } from '../connectors/spend.ts';
 import { validateSourceLocalDescriptors } from '../connectors/validate.ts';
 import type { Connector } from '../contracts/connector.ts';
-import { isModelCallError } from '../contracts/model-provider.ts';
+import type { Extractor } from '../contracts/extractor.ts';
+import { isModelCallError, type ModelRouter } from '../contracts/model-provider.ts';
 import type {
   CreateQueue,
   Queue,
@@ -15,6 +17,7 @@ import type {
   QueueState,
   QueueThroughput,
 } from '../contracts/queue.ts';
+import type { ReconcileIngestionResult } from '../contracts/store.ts';
 import type { OwnedDir } from '../owned-dir.ts';
 import {
   type Account,
@@ -61,6 +64,48 @@ export interface QueueRuntimeDeps extends Omit<QueueDeps, 'dataDir' | 'installBi
   readonly dataDir?: string;
   readonly helpers?: HelperTable;
   readonly installBinDir?: string;
+}
+
+function computeExtractorVersion(extractors: readonly Extractor[]): string {
+  const descriptors = extractors
+    .map((e) => ({
+      name: e.name,
+      v: e.capabilityVersion ?? '1',
+      mimes: [...new Set(e.supportedMimeTypes.map((m) => m.trim().toLowerCase()))].sort(),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const digest = createHash('sha256')
+    .update(JSON.stringify(descriptors))
+    .digest('hex')
+    .slice(0, 12); // number-ok: 12-hex capability fingerprint
+  return `extract-v2:${digest}`;
+}
+
+function probeCapabilities(extractors: readonly Extractor[], models: ModelRouter) {
+  let sawSandboxProbe = false;
+  let anySandboxOk = false;
+  for (const ext of extractors) {
+    const doc = ext.doctor?.();
+    if (doc?.sandbox) {
+      sawSandboxProbe = true;
+      if (doc.sandbox.ok) anySandboxOk = true;
+    }
+  }
+  const sandboxAvailable = sawSandboxProbe ? anySandboxOk : true;
+  const transcribeAvailable = models.getActiveModel('transcribe') !== null;
+  const seeAvailable = models.getActiveModel('see') !== null;
+  const supports =
+    extractors.length > 0
+      ? (mimeType: string, filename?: string) =>
+          extractors.some((e) => e.supports(mimeType, filename))
+      : undefined;
+  return {
+    extractorVersion: computeExtractorVersion(extractors),
+    sandboxAvailable,
+    transcribeAvailable,
+    seeAvailable,
+    supports,
+  };
 }
 
 function toWorkFailureCode(err: unknown): WorkFailureCode {
@@ -547,6 +592,44 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     return refreshStatusSnapshot();
   };
 
+  const runReconcileIngestion = async (options?: {
+    readonly force?: boolean;
+  }): Promise<ReconcileIngestionResult> => {
+    const caps = probeCapabilities(deps.extractors, deps.models);
+    if (!deps.store.reconcileIngestion) {
+      return {
+        extractor_version: caps.extractorVersion,
+        previous_extractor_version: null,
+        reconciler_version: 1,
+        version_changed: false,
+        reconciled_at: nowMs(),
+        silent_skips_labeled_names_only: 0,
+        silent_skips_requeued: 0,
+        silent_skips_labeled_typed: 0,
+        mismapped_skips_requeued: 0,
+        sandbox_failures_requeued: 0,
+        parked_unparked: 0,
+        parked_skipped_unsupported: 0,
+        version_upgrade_requeued: 0,
+        work_owed_repaired: 0,
+        total_requeued: 0,
+      };
+    }
+    const result = await deps.store.reconcileIngestion({
+      extractor_version: caps.extractorVersion,
+      now_ms: nowMs(),
+      sandbox_available: caps.sandboxAvailable,
+      transcribe_available: caps.transcribeAvailable,
+      see_available: caps.seeAvailable,
+      supports: caps.supports,
+      force: options?.force,
+    });
+    if (result.total_requeued > 0 && state === 'running') {
+      wake();
+    }
+    return result;
+  };
+
   const queue: Queue = {
     async start() {
       if (state === 'running') {
@@ -568,6 +651,8 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
             if (signal.aborted) return;
           }
         }
+        await runReconcileIngestion();
+        if (signal.aborted) return;
         const accounts = await deps.store.listAccounts();
         if (signal.aborted) return;
         for (const acct of accounts) knownAccounts.set(acct.id, acct);
@@ -627,6 +712,8 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     },
 
     requestFreshness: (filter, options) => runFreshnessRequest(syncDeps(), filter, options),
+
+    reconcileIngestion: (options) => runReconcileIngestion(options),
 
     withConnector: (accountId, fn) => runWithConnector(syncDeps(), accountId, fn),
 

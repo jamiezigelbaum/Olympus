@@ -1,5 +1,7 @@
 // Extractor contract (Plan 4.2, R37).
 
+import type { WorkFailureCode } from '../types.ts';
+
 export interface ExtractRequest {
   readonly item_id: string;
   readonly file_path: string;
@@ -23,6 +25,16 @@ export interface PreparedMediaInfo {
   readonly height: number;
 }
 
+export interface ExtractorDoctorSnapshot {
+  readonly platform?: NodeJS.Platform;
+  readonly ffmpegPath?: string | null;
+  readonly pdftotextPath?: string | null;
+  readonly bwrapPath?: string | null;
+  readonly sandbox?:
+    | { readonly ok: true; readonly backend: string }
+    | { readonly ok: false; readonly reason: string };
+}
+
 export type ExtractResult =
   | {
       readonly status: 'ready';
@@ -34,11 +46,18 @@ export type ExtractResult =
       readonly prepared_media?: PreparedMediaInfo;
     }
   | { readonly status: 'skipped'; readonly reason: string }
-  | { readonly status: 'failed'; readonly error: string; readonly retryable: boolean };
+  | {
+      readonly status: 'failed';
+      readonly error: string;
+      readonly retryable: boolean;
+      readonly failure_code?: WorkFailureCode;
+    };
 
 export interface Extractor {
   readonly name: string;
+  readonly capabilityVersion?: string;
   readonly supportedMimeTypes: readonly string[];
   supports(mimeType: string, filename?: string): boolean;
   extract(req: ExtractRequest): Promise<ExtractResult>;
+  doctor?(): ExtractorDoctorSnapshot;
 }

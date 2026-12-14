@@ -43,6 +43,7 @@ const BOOL_FLAGS = new Set([
   'json',
   'help',
   'fix',
+  'ingestion',
   'from-me',
   'has-attachment',
   'deep-read',

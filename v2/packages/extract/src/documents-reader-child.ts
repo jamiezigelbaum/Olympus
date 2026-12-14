@@ -117,6 +117,32 @@ export async function readPlainTextDocument(
   return { status: 'ready', text, partial: false, model_used: null };
 }
 
+function sheetXmlToText(xml: string): string {
+  const rows: string[] = [];
+  for (const rowMatch of xml.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/gi)) {
+    const cells: string[] = [];
+    for (const cellMatch of rowMatch[1]!.matchAll(/<c\b([^>]*)>([\s\S]*?)<\/c>/gi)) {
+      const attrs = cellMatch[1] ?? '';
+      const inner = cellMatch[2] ?? '';
+      const isSharedStr = /\bt\s*=\s*["']s["']/i.test(attrs);
+      if (isSharedStr) continue;
+      const inlineMatch = /<is\b[^>]*>([\s\S]*?)<\/is>/i.exec(inner);
+      if (inlineMatch) {
+        const txt = xmlToText(inlineMatch[1]!);
+        if (txt.length > 0) cells.push(txt);
+        continue;
+      }
+      const valMatch = /<v\b[^>]*>([\s\S]*?)<\/v>/i.exec(inner);
+      if (valMatch) {
+        const txt = decodeXmlEntities(valMatch[1]!).trim();
+        if (txt.length > 0) cells.push(txt);
+      }
+    }
+    if (cells.length > 0) rows.push(cells.join('\t'));
+  }
+  return rows.join('\n').trim();
+}
+
 export async function readOoxmlDocument(
   req: Omit<ExtractRequest, 'signal'>,
   _ctx: ReaderContext,
@@ -133,20 +159,23 @@ export async function readOoxmlDocument(
         /^word\/(header|footer)\d*\.xml$/.test(n) ||
         /^ppt\/slides\/slide\d+\.xml$/.test(n) ||
         /^ppt\/notesslides\/notesslide\d+\.xml$/.test(n) ||
-        n === 'xl/sharedstrings.xml'
+        n === 'xl/sharedstrings.xml' ||
+        /^xl\/worksheets\/sheet\d+\.xml$/.test(n)
       );
     })
     .sort((a, b) => {
       const sa = slideNumber(a.name);
       const sb = slideNumber(b.name);
-      return sa !== sb ? sa - sb : a.name.localeCompare(b.name);
+      if (sa !== sb) return sa - sb;
+      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
     });
 
   const parts: string[] = [];
   for (const entry of targets) {
     const xml = readZipEntryText(buf, entry);
     if (!xml) continue;
-    const text = xmlToText(xml);
+    const isSheet = /^xl\/worksheets\/sheet\d+\.xml$/i.test(entry.name);
+    const text = isSheet ? sheetXmlToText(xml) : xmlToText(xml);
     if (text.length > 0) parts.push(text);
   }
   const combined = parts.join('\n\n').replace(/\0/g, '').trim();

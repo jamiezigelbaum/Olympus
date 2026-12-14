@@ -318,6 +318,9 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       unlock,
       queue,
       models,
+      store: openedStore,
+      elevatedScope,
+      extractors,
       connectorRegistry: config.deps.connectorRegistry,
       getGate: () => {
         if (!builtGate) throw new EngineApiError('engine_unavailable', 'Gate not initialized');
@@ -439,7 +442,8 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       return allowed.has(trimmed);
     };
 
-    const diagnostics = config.diagnosticLog === true ? createDiagnosticLogger({ dataDir }) : undefined;
+    const diagnostics =
+      config.diagnosticLog === true ? createDiagnosticLogger({ dataDir }) : undefined;
 
     const router = createEngineRouter({
       gate,

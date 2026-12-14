@@ -5,12 +5,14 @@ import { existsSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type {
-  ExtractRequest,
-  ExtractResult,
-  Extractor,
-  Limits,
-  ModelRouter,
+import {
+  isModelCallError,
+  type ExtractRequest,
+  type ExtractResult,
+  type Extractor,
+  type Limits,
+  type ModelRouter,
+  type WorkFailureCode,
 } from '@olympus/memory-core';
 import type { OwnedDir } from '@olympus/memory-core/owned-dir';
 import {
@@ -135,12 +137,42 @@ function bundleReaderOnce(modulePath: string): Promise<Uint8Array | null> {
   return pending;
 }
 
-function isRetryableModelError(err: unknown, aborted: boolean): boolean {
-  if (aborted) return true;
-  if (err && typeof err === 'object' && 'retryable' in err) {
-    return Boolean((err as { retryable?: unknown }).retryable);
+function classifyModelFailure(
+  err: unknown,
+  aborted: boolean,
+): {
+  readonly error: ExtractErrorCode;
+  readonly retryable: boolean;
+  readonly failure_code: WorkFailureCode;
+} {
+  if (aborted) {
+    return { error: 'aborted', retryable: true, failure_code: 'cancelled' };
   }
-  return true;
+  if (isModelCallError(err)) {
+    switch (err.kind) {
+      case 'unavailable':
+        return { error: 'model_call_failed', retryable: true, failure_code: 'model_unavailable' };
+      case 'stalled':
+        return { error: 'model_call_failed', retryable: true, failure_code: 'stalled' };
+      case 'cap_reached':
+        return { error: 'model_call_failed', retryable: true, failure_code: 'model_cap_reached' };
+      case 'cancelled':
+        return { error: 'aborted', retryable: true, failure_code: 'cancelled' };
+      case 'bad_output':
+        return { error: 'model_call_failed', retryable: true, failure_code: 'model_bad_output' };
+      case 'provider_error':
+        return {
+          error: 'model_call_failed',
+          retryable: Boolean(err.retryable),
+          failure_code: 'provider_error',
+        };
+    }
+  }
+  const retryable =
+    err && typeof err === 'object' && 'retryable' in err
+      ? Boolean((err as { retryable?: unknown }).retryable)
+      : true;
+  return { error: 'model_call_failed', retryable, failure_code: 'extract_failed' };
 }
 
 interface MediaExtractDeps {
@@ -221,10 +253,12 @@ async function extractMediaWithModel(
         };
       } catch (err) {
         const aborted = Boolean(req.signal?.aborted);
+        const mapped = classifyModelFailure(err, aborted);
         return {
           status: 'failed',
-          error: aborted ? 'aborted' : 'model_call_failed',
-          retryable: isRetryableModelError(err, aborted),
+          error: mapped.error,
+          retryable: mapped.retryable,
+          failure_code: mapped.failure_code,
         };
       }
     }
@@ -265,14 +299,16 @@ async function extractMediaWithModel(
         });
       } catch (err) {
         const aborted = Boolean(req.signal?.aborted);
-        const code: ExtractErrorCode =
+        const mapped =
           err instanceof ExtractBoundaryError
-            ? err.code
-            : aborted
-              ? 'aborted'
-              : 'model_call_failed';
-        const retryable =
-          err instanceof ExtractBoundaryError ? err.retryable : isRetryableModelError(err, aborted);
+            ? {
+                error: err.code,
+                retryable: err.retryable,
+                failure_code: (err.code === 'aborted'
+                  ? 'cancelled'
+                  : 'extract_failed') as WorkFailureCode,
+              }
+            : classifyModelFailure(err, aborted);
         if (parts.length > 0) {
           return {
             status: 'ready',
@@ -282,7 +318,12 @@ async function extractMediaWithModel(
             model_used: modelUsed,
           };
         }
-        return { status: 'failed', error: code, retryable };
+        return {
+          status: 'failed',
+          error: mapped.error,
+          retryable: mapped.retryable,
+          failure_code: mapped.failure_code,
+        };
       }
     }
     return {
@@ -377,6 +418,7 @@ export function createExtractRunner(options: ExtractRunnerOptions): ExtractRunne
 
   return {
     name: options.name ?? 'extract-runner',
+    capabilityVersion: 'extract-runner:2',
     get supportedMimeTypes(): readonly string[] {
       const mimes = readers.flatMap((r) => [...r.supportedMimeTypes]);
       if (mediaDeps) mimes.push(...AUDIO_MIME_TYPES, ...IMAGE_MIME_TYPES);

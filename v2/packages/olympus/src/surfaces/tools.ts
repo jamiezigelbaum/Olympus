@@ -178,7 +178,7 @@ function fieldSpec<F extends string>(
 // Per-action and per-op field table for olympus_manage (engine L4 validation & op description).
 export const MANAGE_OP_FIELDS: ManageOpFieldTable = Object.freeze({
   status: Object.freeze({ requiresOp: false, fields: fieldSpec([], ['detail']) }),
-  doctor: Object.freeze({ requiresOp: false, fields: fieldSpec([], ['fix']) }),
+  doctor: Object.freeze({ requiresOp: false, fields: fieldSpec([], ['fix', 'ingestion']) }),
   setup: Object.freeze({
     requiresOp: true,
     ops: Object.freeze({
@@ -335,6 +335,7 @@ function buildManageProperties(sourceIds: readonly string[]): Record<ManageFlatK
     op: str(MANAGE_OP_DESCRIPTION),
     detail: strEnum(['summary', 'full'], 'For status.'),
     fix: bool('For doctor.'),
+    ingestion: bool('For doctor: include ingestion completeness audit.'),
     source: str(sourceDescription(sourceIds, false)),
     account_id: str(),
     display_name: str('New display name.'),

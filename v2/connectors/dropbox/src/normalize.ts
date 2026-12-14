@@ -6,7 +6,10 @@ export const TEXT_INLINE_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB inline plain-text
 
 const extSet = (s: string): ReadonlySet<string> => new Set(s.split(' '));
 const TEXT_EXTS = extSet(
-  '.md .txt .json .jsonl .ndjson .csv .tsv .yaml .yml .xml .html .ts .js .py .sh .log .org .rst .tex',
+  '.md .txt .json .jsonl .ndjson .csv .tsv .yaml .yml .xml .html .htm ' +
+    '.ts .tsx .js .jsx .mjs .cjs .py .sh .log .org .rst .tex ' +
+    '.css .scss .sql .toml .ini .cfg .conf .swift .metal ' +
+    '.c .h .cpp .hpp .cc .hh .go .rs .java .kt .rb .php .pl .pm .r .lua .zig',
 );
 const IMAGE_EXTS = extSet('.png .jpg .jpeg .webp .gif .heic .bmp .svg .tif .tiff .avif');
 const AUDIO_EXTS = extSet('.mp3 .m4a .wav .ogg .opus .flac .aac .wma');
@@ -23,12 +26,17 @@ const BINARY_MIME: Readonly<Record<string, string>> = Object.freeze({
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
   '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
   '.heic': 'image/heic',
   '.mp3': 'audio/mpeg',
   '.m4a': 'audio/mp4',
   '.wav': 'audio/wav',
   '.ogg': 'audio/ogg',
   '.opus': 'audio/opus',
+  '.flac': 'audio/flac',
+  '.aac': 'audio/aac',
 });
 const isRec = (v: unknown): v is Rec => Boolean(v && typeof v === 'object' && !Array.isArray(v));
 export const asRec = (v: unknown): Rec | null => (isRec(v) ? v : null);
@@ -150,6 +158,11 @@ export function buildFileItem(
   if (parentPath) ensureFolderChain(parentPath, folders);
   const size = nonNegInt(entry.size);
   const mime = entry.is_downloadable !== false ? BINARY_MIME[extOf(name)] : undefined;
+  const tooLarge =
+    bodyText === undefined &&
+    size !== undefined &&
+    ((mime !== undefined && size > maxExtractBytes) ||
+      (TEXT_EXTS.has(extOf(name)) && size > maxExtractBytes));
   const attachment_ref: Core.NormalizedAttachmentRef | undefined =
     bodyText === undefined && mime && (size ?? 0) <= maxExtractBytes
       ? {
@@ -170,6 +183,7 @@ export function buildFileItem(
     content_hash: str(entry.content_hash),
     size_bytes: size,
     is_downloadable: typeof entry.is_downloadable === 'boolean' ? entry.is_downloadable : undefined,
+    too_large: tooLarge ? true : undefined,
   });
   return {
     part,

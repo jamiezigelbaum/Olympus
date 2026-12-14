@@ -479,6 +479,25 @@ function* readTierSetBatches(
       const keptOriginal = yieldRow.carryText
         ? resolveKeptOriginal(row, opts.ctx.places.readRoots)
         : null;
+      const shouldQueueKeptOriginal =
+        yieldRow.carryText &&
+        keptOriginal !== null &&
+        !underNamesOnly &&
+        !keepText &&
+        fileState?.extractStatus === 'skipped';
+      const settledExtractStatus: ExtractStatus = yieldRow.carryText
+        ? shouldQueueKeptOriginal
+          ? 'pending'
+          : (fileState?.extractStatus ?? 'skipped')
+        : 'skipped';
+      const settledSkipError: string | null =
+        settledExtractStatus === 'skipped' && yieldRow.carryText
+          ? underNamesOnly
+            ? 'names_only'
+            : fileState?.id === 'empty_no_text'
+              ? 'empty'
+              : 'migrated_unextracted'
+          : null;
       const trustDomains = allCopies.length
         ? [...new Set(allCopies.map((c) => c.domain))]
         : (['secure_local'] as const);
@@ -489,14 +508,14 @@ function* readTierSetBatches(
         rejudge_pending: yieldRow.carryRejudge && resolved.rejudgePending,
         secret_tombstone: yieldRow.secretTombstone,
         file_state_id: fileStateId,
-        extract_status: yieldRow.carryText ? (fileState?.extractStatus ?? 'skipped') : 'skipped',
+        extract_status: settledExtractStatus,
         ...(isPartial ? { extract_partial: true } : {}),
         extract_error:
           yieldRow.carryExtractError && fileState?.keepError
             ? (ext?.error ?? 'extract_failed')
             : isPartial
               ? 'partial_read'
-              : null,
+              : settledSkipError,
         ...(isOcr ? { ocr: true } : {}),
         ...(keptOriginal ?? {}),
         chunks: yieldRow.carryChunks && keepText ? buildMigratedChunks(chosenChunks) : [],

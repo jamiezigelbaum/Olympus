@@ -9,6 +9,8 @@ import type {
   AttachmentSummary,
   DirectSendHandoff,
   DisambiguationCandidate,
+  ExtractorDoctorSnapshot,
+  IngestionAuditReport,
   IngestEnvelope,
   ItemFilter,
   Level,
@@ -23,6 +25,7 @@ import type {
   ReadInput,
   ReadOrder,
   ReadResult,
+  ReconcileIngestionResult,
   ResolvedLimitEntry,
   SearchInput,
   SearchResult,
@@ -139,6 +142,7 @@ export type ManageStatusOp = {
 export type ManageDoctorOp = {
   readonly action: 'doctor';
   readonly fix?: boolean;
+  readonly ingestion?: boolean;
 };
 
 export type ManageSetupOp = {
@@ -230,6 +234,20 @@ export interface DoctorCheck {
   readonly message: string;
 }
 
+export interface DoctorExtractorEntry {
+  readonly name: string;
+  readonly capability_version: string;
+  readonly supported_mime_count: number;
+  readonly doctor?: ExtractorDoctorSnapshot;
+}
+
+export interface DoctorIngestionReport extends IngestionAuditReport {
+  readonly extractors: readonly DoctorExtractorEntry[];
+  readonly see_model_configured: boolean;
+  readonly transcribe_model_configured: boolean;
+  readonly reconciled?: ReconcileIngestionResult;
+}
+
 export type SignInStep =
   | { readonly kind: 'open_address'; readonly address: string }
   | { readonly kind: 'show_code'; readonly form: 'qr' | 'code'; readonly code: string }
@@ -247,6 +265,7 @@ export type ManageResult =
       readonly summary: string;
       readonly checks: readonly DoctorCheck[];
       readonly passkeys: readonly PasskeySummary[];
+      readonly ingestion?: DoctorIngestionReport;
     }
   | {
       readonly action: 'setup';

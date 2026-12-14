@@ -257,7 +257,11 @@ export async function runCli(
       case 'doctor':
         return finish(
           await client.manageTyped(
-            { action: 'doctor', ...(p.bools.get('fix') ? { fix: true } : {}) },
+            {
+              action: 'doctor',
+              ...(p.bools.get('fix') ? { fix: true } : {}),
+              ...(p.bools.get('ingestion') ? { ingestion: true } : {}),
+            },
             turn,
             callId,
           ),
@@ -350,12 +354,18 @@ export async function runCli(
           return { exitCode: 2, stdout: '', stderr: 'export requires an item_id\n' };
         }
         if (!client.exportOriginal) {
-          return { exitCode: 1, stdout: '', stderr: 'Original file export is not supported by this client\n' };
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: 'Original file export is not supported by this client\n',
+          };
         }
         const exported = await client.exportOriginal(itemId, turn);
         const safeName =
-          exported.filename.replace(/[\\/\0\r\n]+/g, '_').replace(/^\.+/, '').trim() ||
-          `${itemId}.bin`;
+          exported.filename
+            .replace(/[\\/\0\r\n]+/g, '_')
+            .replace(/^\.+/, '')
+            .trim() || `${itemId}.bin`;
         const rawOut = optStr('out');
         let destPath: string;
         if (!rawOut) {
@@ -427,7 +437,11 @@ export async function runCli(
           return { exitCode: 2, stdout: '', stderr: 'export-all requires --out <dir>\n' };
         }
         return finish(
-          await client.manage({ action: 'setup', op: 'export_all', out_dir: resolve(out) }, turn, callId),
+          await client.manage(
+            { action: 'setup', op: 'export_all', out_dir: resolve(out) },
+            turn,
+            callId,
+          ),
           (m) => `${m.summary}\n`,
         );
       }

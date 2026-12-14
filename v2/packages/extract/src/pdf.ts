@@ -58,7 +58,19 @@ export function createPdfExtractor(options: PdfExtractorOptions): Extractor {
 
   return {
     name: options.name ?? 'pdf-extractor',
+    capabilityVersion: 'pdf-extractor:1',
     supportedMimeTypes: pdftotextCmd ? PDF_MIME_TYPES : [],
+    doctor() {
+      const sandbox = getSandbox();
+      return {
+        platform: process.platform,
+        pdftotextPath: pdftotextCmd,
+        bwrapPath: bwrapCmd,
+        sandbox: sandbox.ok
+          ? { ok: true, backend: sandbox.backend }
+          : { ok: false, reason: sandbox.reason },
+      };
+    },
     supports(mimeType: string, filename?: string): boolean {
       return Boolean(pdftotextCmd) && supportsPdf(mimeType, filename);
     },

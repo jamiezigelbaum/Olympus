@@ -310,17 +310,44 @@ export type MessageKind = 'message' | 'reaction' | 'edit' | 'system';
 export type ItemStatus = 'live' | 'superseded' | 'deleted';
 
 export const EXTRACT_ERROR_CODES = {
+  // Explicit skip reasons (extract_status = 'skipped')
+  names_only: 'folder or scope is configured as names_only or skip',
   no_file: 'the item names no file to read',
   too_large: 'the file is above EXTRACT_MAX_FILE_BYTES',
   unsupported: 'no extractor reads this kind of file',
   empty: 'the file holds nothing to read',
+  migrated_unextracted: 'migrated from v1 without extracted text or original',
+  // Explicit failure reasons (extract_status = 'failed')
   not_regular_file: 'the original is not a regular file',
   work_folder: 'the extract work folder refused the file',
   invalid_media: 'the media could not be decoded',
+  audio_prep_failed: 'audio decoding or chunking failed in the sandbox',
+  audio_truncated: 'audio decoded to zero samples or truncated',
+  child_failed: 'the sandboxed extractor exited with an error',
+  model_call_failed: 'the media extraction model call failed',
   sandbox_unavailable: 'the extractor could not start its sandbox',
   failed: 'anything else',
 } as const;
 export type ExtractErrorCode = keyof typeof EXTRACT_ERROR_CODES;
+
+export const EXTRACT_SKIP_REASON_CODES: ReadonlySet<ExtractErrorCode> = new Set<ExtractErrorCode>([
+  'names_only',
+  'no_file',
+  'too_large',
+  'unsupported',
+  'empty',
+  'migrated_unextracted',
+]);
+
+export const RECOVERABLE_EXTRACT_ERROR_CODES: ReadonlySet<ExtractErrorCode> =
+  new Set<ExtractErrorCode>([
+    'sandbox_unavailable',
+    'model_call_failed',
+    'child_failed',
+    'audio_prep_failed',
+    'work_folder',
+    'failed',
+  ]);
 
 export const WORK_FAILURE_CODES = {
   original_missing: 'the original was not where the store said',
@@ -336,6 +363,18 @@ export const WORK_FAILURE_CODES = {
   internal: 'anything else',
 } as const;
 export type WorkFailureCode = keyof typeof WORK_FAILURE_CODES;
+
+export const RECOVERABLE_WORK_FAILURE_CODES: ReadonlySet<WorkFailureCode> =
+  new Set<WorkFailureCode>([
+    'model_unavailable',
+    'provider_error',
+    'stalled',
+    'cancelled',
+    'extract_failed',
+    'model_cap_reached',
+    'model_bad_output',
+    'original_unreadable',
+  ]);
 
 export const ACCOUNT_ERROR_CODES = {
   auth_expired: 'the sign-in expired',

@@ -34,10 +34,63 @@ type ResolveExtractOutcome =
   | { readonly kind: 'retry'; readonly code: WorkFailureCode }
   | { readonly kind: 'failed'; readonly error: ExtractErrorCode };
 
-function toExtractErrorCode(raw: string | null | undefined): ExtractErrorCode {
-  return raw !== undefined && raw !== null && Object.hasOwn(EXTRACT_ERROR_CODES, raw)
-    ? (raw as ExtractErrorCode)
-    : 'failed';
+const EXTRACT_CODE_ALIASES: Readonly<Record<string, ExtractErrorCode>> = Object.freeze({
+  file_empty: 'empty',
+  file_too_large: 'too_large',
+  unsupported_mime: 'unsupported',
+  file_not_found: 'no_file',
+  file_unreadable: 'failed',
+  not_a_regular_file: 'not_regular_file',
+  path_outside_root: 'work_folder',
+  disallowed_job: 'unsupported',
+});
+
+export function toExtractErrorCode(raw: string | null | undefined): ExtractErrorCode {
+  if (raw === undefined || raw === null) return 'failed';
+  if (Object.hasOwn(EXTRACT_ERROR_CODES, raw)) return raw as ExtractErrorCode;
+  if (Object.hasOwn(EXTRACT_CODE_ALIASES, raw)) return EXTRACT_CODE_ALIASES[raw]!;
+  return 'failed';
+}
+
+function classifyMissingOriginalReason(
+  item: ScopedItem,
+  maxExtractBytes: number,
+): ExtractErrorCode {
+  if (item.names_only) return 'names_only';
+  if (item.metadata_json && item.metadata_json !== '{}') {
+    try {
+      const meta = JSON.parse(item.metadata_json) as Record<string, unknown>;
+      if (meta.too_large === true) return 'too_large';
+      if (typeof meta.size_bytes === 'number' && meta.size_bytes > maxExtractBytes) {
+        return 'too_large';
+      }
+      if (typeof meta.content_skipped === 'string') return 'unsupported';
+    } catch {
+      // Ignore malformed metadata JSON and fall through to media_kind/no_file.
+    }
+  }
+  if (item.media_kind === 'video') return 'unsupported';
+  return 'no_file';
+}
+
+function toRetryableWorkFailureCode(res: {
+  readonly error: string;
+  readonly failure_code?: WorkFailureCode;
+}): WorkFailureCode {
+  if (res.failure_code) return res.failure_code;
+  if (res.error === 'child_stalled') return 'stalled';
+  if (res.error === 'aborted') return 'cancelled';
+  return 'extract_failed';
+}
+
+function hasMediaFamilyExtractor(
+  extractors: StageContext['extractors'],
+  mediaKind: 'audio' | 'image',
+): boolean {
+  const prefix = `${mediaKind}/`;
+  return extractors.some((e) =>
+    e.supportedMimeTypes.some((m) => m.toLowerCase().startsWith(prefix)),
+  );
 }
 
 export function openExtractWorkDir(dataDir: string): OwnedDir {
@@ -61,7 +114,12 @@ async function resolveExtractFile(
   item: ScopedItem,
   original: ItemOriginal | undefined,
 ): Promise<ResolveExtractOutcome> {
-  if (!original || !ctx.dataDir) return { kind: 'skip', reason: 'no_file' };
+  if (!original || !ctx.dataDir) {
+    return {
+      kind: 'skip',
+      reason: classifyMissingOriginalReason(item, ctx.limits.EXTRACT_MAX_FILE_BYTES),
+    };
+  }
 
   if (original.kind === 'local') {
     const filePath = accountOriginalPath(ctx.dataDir, item.account_id, item.id);
@@ -197,7 +255,7 @@ async function processExtractFile(
     } else if (res.status === 'skipped') {
       await skipExtract(ctx, item.id, res.reason);
     } else if (res.retryable) {
-      await ctx.recordFailure(item.id, 'extract', 'extract_failed');
+      await ctx.recordFailure(item.id, 'extract', toRetryableWorkFailureCode(res));
     } else {
       await writeExtract(ctx, {
         item_id: item.id,
@@ -207,8 +265,11 @@ async function processExtractFile(
     }
     return;
   }
-  if (item.media_kind === 'audio' || item.media_kind === 'image') {
-    // Extract-before-screen exception (P9): media + fixed prompt only; output enters store write only.
+  if (
+    (item.media_kind === 'audio' || item.media_kind === 'image') &&
+    !hasMediaFamilyExtractor(ctx.extractors, item.media_kind)
+  ) {
+    // Extract-before-screen exception (P9): only when no sandboxed media extractor is registered.
     const opts = { signal: ctx.signal, priority: 'background' as const };
     const res =
       item.media_kind === 'audio'
@@ -262,6 +323,11 @@ export async function runPrepareStage(ctx: StageContext): Promise<boolean> {
       }
       if (item.body_text !== null) {
         await writeExtract(ctx, { item_id: item.id, extract_status: 'ready' });
+        ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
+        continue;
+      }
+      if (item.names_only) {
+        await skipExtract(ctx, item.id, 'names_only');
         ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
         continue;
       }

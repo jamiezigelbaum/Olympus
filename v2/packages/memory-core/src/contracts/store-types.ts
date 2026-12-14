@@ -554,3 +554,87 @@ export interface ApplyFolderMembersResult {
   readonly skipped: number;
   readonly removed: number;
 }
+
+export interface IngestionSourceSummary {
+  readonly source: string;
+  readonly total: number;
+  readonly ready: number;
+  readonly pending: number;
+  readonly skipped: number;
+  readonly failed: number;
+  readonly parked: number;
+}
+
+export interface IngestionReasonBucket {
+  readonly reason: string | null;
+  readonly source: string;
+  readonly media_kind: MediaKind;
+  readonly has_original: boolean;
+  readonly count: number;
+}
+
+export interface IngestionParkedBucket {
+  readonly stage: WorkStage;
+  readonly last_error: WorkFailureCode;
+  readonly source: string;
+  readonly media_kind: MediaKind;
+  readonly count: number;
+  readonly max_requeue_count: number;
+}
+
+export interface ReconcileIngestionResult {
+  readonly extractor_version: string;
+  readonly previous_extractor_version: string | null;
+  readonly reconciler_version: number;
+  readonly version_changed: boolean;
+  readonly reconciled_at: number;
+  readonly silent_skips_labeled_names_only: number;
+  readonly silent_skips_requeued: number;
+  readonly silent_skips_labeled_typed: number;
+  readonly mismapped_skips_requeued: number;
+  readonly sandbox_failures_requeued: number;
+  readonly parked_unparked: number;
+  readonly parked_skipped_unsupported: number;
+  readonly version_upgrade_requeued: number;
+  readonly work_owed_repaired: number;
+  readonly total_requeued: number;
+}
+
+export interface ReconcileIngestionInput {
+  readonly extractor_version: string;
+  readonly now_ms: number;
+  readonly sandbox_available: boolean;
+  readonly transcribe_available: boolean;
+  readonly see_available: boolean;
+  readonly supports?: (mimeType: string, filename?: string) => boolean;
+  readonly force?: boolean;
+}
+
+export interface IngestionReconcileState {
+  readonly extractor_version: string;
+  readonly reconciler_version: number;
+  readonly last_reconciled_at: number | null;
+  readonly last_summary: ReconcileIngestionResult | null;
+}
+
+export interface IngestionAuditReport {
+  readonly total_live_items: number;
+  readonly by_status: {
+    readonly ready: number;
+    readonly pending: number;
+    readonly skipped: number;
+    readonly failed: number;
+  };
+  readonly accounting_balanced: boolean;
+  readonly silent_skip_count: number;
+  readonly skipped_with_original_unexplained_count: number;
+  readonly recoverable_failed_count: number;
+  readonly parked_failure_count: number;
+  readonly pending_not_in_work_owed: number;
+  readonly work_owed_not_pending: number;
+  readonly by_source: readonly IngestionSourceSummary[];
+  readonly skip_reasons: readonly IngestionReasonBucket[];
+  readonly failure_reasons: readonly IngestionReasonBucket[];
+  readonly parked_failures: readonly IngestionParkedBucket[];
+  readonly reconcile_state: IngestionReconcileState;
+}

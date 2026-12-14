@@ -8,7 +8,7 @@ import type { CredentialStore } from './credential-store.ts';
 import type { Extractor } from './extractor.ts';
 import type { ModelRouter } from './model-provider.ts';
 import type { SortStage } from './sort-stage.ts';
-import type { Store } from './store.ts';
+import type { ReconcileIngestionResult, Store } from './store.ts';
 
 export interface FreshnessRequestOptions {
   readonly signal?: AbortSignal;
@@ -99,6 +99,7 @@ export interface Queue {
     options?: FreshnessRequestOptions,
   ): Promise<FreshnessReport>;
   status(): Promise<QueueStatus>;
+  reconcileIngestion?(options?: { readonly force?: boolean }): Promise<ReconcileIngestionResult>;
   withConnector<T>(
     account_id: string,
     fn: (connector: Connector, ctx: ConnectorContext) => Promise<T>,

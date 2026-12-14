@@ -170,6 +170,52 @@ export function formatDoctorPlain(
   if (res.passkeys.length > 0) {
     lines.push(`Passkeys: ${res.passkeys.map((p) => `${p.label} (${p.rp_id})`).join(', ')}`);
   }
+  if (res.ingestion) {
+    const ing = res.ingestion;
+    lines.push(
+      '',
+      `Ingestion audit (${ing.total_live_items} live non-Secret items, balanced=${ing.accounting_balanced}):`,
+      `  ready=${ing.by_status.ready} pending=${ing.by_status.pending} skipped=${ing.by_status.skipped} failed=${ing.by_status.failed} parked=${ing.parked_failure_count}`,
+    );
+    if (ing.by_source.length > 0) {
+      lines.push('  By source:');
+      for (const s of ing.by_source) {
+        lines.push(
+          `    ${s.source}: total=${s.total} ready=${s.ready} pending=${s.pending} skipped=${s.skipped} failed=${s.failed} parked=${s.parked}`,
+        );
+      }
+    }
+    if (ing.skip_reasons.length > 0) {
+      lines.push('  Skip reasons (top 15):');
+      for (const b of ing.skip_reasons.slice(0, 15)) {
+        lines.push(
+          `    ${b.reason ?? '<none>'} | ${b.source} | ${b.media_kind} | orig=${b.has_original ? 'yes' : 'no'} : ${b.count}`,
+        );
+      }
+    }
+    if (ing.failure_reasons.length > 0) {
+      lines.push('  Failure reasons (top 15):');
+      for (const b of ing.failure_reasons.slice(0, 15)) {
+        lines.push(
+          `    ${b.reason ?? '<none>'} | ${b.source} | ${b.media_kind} | orig=${b.has_original ? 'yes' : 'no'} : ${b.count}`,
+        );
+      }
+    }
+    if (ing.parked_failures.length > 0) {
+      lines.push('  Parked work_failures:');
+      for (const b of ing.parked_failures) {
+        lines.push(
+          `    ${b.stage}/${b.last_error} | ${b.source} | ${b.media_kind} (max_requeue=${b.max_requeue_count}) : ${b.count}`,
+        );
+      }
+    }
+    lines.push(
+      `  Reconciler: version=${ing.reconcile_state.reconciler_version} extractor=${ing.reconcile_state.extractor_version || '(none)'}` +
+        (ing.reconcile_state.last_reconciled_at
+          ? ` last=${new Date(ing.reconcile_state.last_reconciled_at).toISOString()}`
+          : ''),
+    );
+  }
   return `${lines.join('\n')}\n`;
 }
 
