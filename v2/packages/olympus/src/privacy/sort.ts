@@ -1,5 +1,6 @@
-// Milestone 1 SortStage (Plan 7, R24a, P19a, L0 Amendment 2).
-// Pure stage: no ReadScope, no Store handle. Single-call judging only; overlong items stay pending.
+// SortStage (Plan 7, R24a, P19a, L0 Amendment 2).
+// Pure stage: no ReadScope, no Store handle. Splits overlong items into overlapping windows
+// and short-circuits on the first Secure verdict.
 
 import {
   LEVEL_PRIVATE,
@@ -11,15 +12,22 @@ import {
   type ModelSpec,
   type SortItemWindow,
   type SortJobOutput,
+  type SortStageItem,
   type SortStageUndecided,
   type SortStageVerdict,
   type SortVerdict,
 } from '@olympus/memory-core';
 import { buildSortPolicyPrompt, computeJudgeVersion } from './prompt.ts';
 
-const CHARS_PER_TOKEN = 4; // number-ok: conservative 4 chars/token estimate for single-call fit check
+// Conservative tokenizer ratio (dense code, JSON, numbers, URLs, and non-Latin text) so
+// windowed calls stay inside the model's context window without triggering HTTP 400s.
+const CHARS_PER_TOKEN = 1.2; // number-ok: conservative tokenizer headroom for dense documents
 
-function maxSingleCallChars(spec: ModelSpec | null, limits: Limits): number | null {
+function maxUserPayloadChars(
+  spec: ModelSpec | null,
+  limits: Limits,
+  policyPromptLength: number,
+): number | null {
   const caps: number[] = [];
   if (spec?.context_window && spec.context_window > 0) {
     const reserve = limits.ANSWER_CONTEXT_RESERVE_TOKENS;
@@ -27,25 +35,98 @@ function maxSingleCallChars(spec: ModelSpec | null, limits: Limits): number | nu
       spec.context_window > reserve
         ? spec.context_window - reserve
         : Math.floor(spec.context_window / 2);
-    caps.push(Math.max(1, tokens) * CHARS_PER_TOKEN);
+    caps.push(Math.floor(Math.max(1, tokens) * CHARS_PER_TOKEN) - policyPromptLength);
   }
   const quirkCap = spec?.quirks?.max_input_chars;
   if (typeof quirkCap === 'number' && Number.isInteger(quirkCap) && quirkCap > 0) {
+    if (policyPromptLength > quirkCap) return 0;
     caps.push(quirkCap);
   }
   return caps.length > 0 ? Math.min(...caps) : null;
 }
 
+function serializedUserLength(win: SortItemWindow): number {
+  return JSON.stringify([{ i: 1, ...win }]).length;
+}
+
+function buildItemWindows(
+  item: SortStageItem,
+  maxUserChars: number | null,
+  overlapChars: number,
+): readonly SortItemWindow[] {
+  const fullWindow: SortItemWindow = {
+    item_id: item.item_id,
+    window_index: 0,
+    ...(item.title !== null ? { title: item.title } : {}),
+    ...(item.metadata_summary !== undefined ? { metadata_summary: item.metadata_summary } : {}),
+    text: item.body_text,
+  };
+  if (maxUserChars === null || serializedUserLength(fullWindow) <= maxUserChars) {
+    return [fullWindow];
+  }
+  if (maxUserChars <= 0) return [];
+
+  let title = item.title;
+  let metadataSummary = item.metadata_summary;
+  const makeWin = (windowIndex: number, text: string): SortItemWindow => ({
+    item_id: item.item_id,
+    window_index: windowIndex,
+    ...(title !== null ? { title } : {}),
+    ...(metadataSummary !== undefined ? { metadata_summary: metadataSummary } : {}),
+    text,
+  });
+
+  // Drop optional metadata/title only if their envelope alone leaves no room for body text.
+  if (serializedUserLength(makeWin(0, '')) >= maxUserChars) {
+    metadataSummary = undefined;
+  }
+  if (serializedUserLength(makeWin(0, '')) >= maxUserChars) {
+    title = null;
+  }
+
+  const windows: SortItemWindow[] = [];
+  let offset = 0;
+  while (offset < item.body_text.length || windows.length === 0) {
+    const windowIndex = windows.length;
+    const baseLen = serializedUserLength(makeWin(windowIndex, ''));
+    const availChars = maxUserChars - baseLen;
+    if (availChars <= 0) return [];
+
+    const remaining = item.body_text.length - offset;
+    let sliceLen = Math.min(remaining, availChars);
+    let win = makeWin(windowIndex, item.body_text.slice(offset, offset + sliceLen));
+    let actualLen = serializedUserLength(win);
+    while (actualLen > maxUserChars && sliceLen > 1) {
+      const textSerialized = Math.max(1, actualLen - baseLen);
+      sliceLen = Math.max(
+        1,
+        Math.min(sliceLen - 1, Math.floor((sliceLen * availChars) / textSerialized)),
+      );
+      win = makeWin(windowIndex, item.body_text.slice(offset, offset + sliceLen));
+      actualLen = serializedUserLength(win);
+    }
+    if (actualLen > maxUserChars) return [];
+
+    windows.push(win);
+    if (offset + sliceLen >= item.body_text.length) break;
+
+    const overlap = Math.min(overlapChars, Math.floor(sliceLen / 4));
+    offset += Math.max(1, sliceLen - overlap);
+  }
+  return windows;
+}
+
 function parseSingleVerdict(
   output: SortJobOutput | undefined,
   itemId: string,
+  expectedWindowIndex: number,
 ): SortVerdict | 'missing' | 'bad_output' {
   if (!output || !Array.isArray(output.verdicts)) return 'bad_output';
   let found: SortVerdict | null = null;
   for (const entry of output.verdicts) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return 'bad_output';
     if (entry.item_id !== itemId) continue;
-    if (entry.window_index !== 0 || found !== null) return 'bad_output';
+    if (entry.window_index !== expectedWindowIndex || found !== null) return 'bad_output';
     found = entry;
   }
   if (found === null) return 'missing';
@@ -72,55 +153,78 @@ export const createSortStage: CreateSortStage = (deps) => ({
     const policyPrompt = buildSortPolicyPrompt(
       options?.policy_prompt ?? (await deps.getPolicyPrompt()),
     );
-    const maxChars = maxSingleCallChars(spec, deps.limits);
+    const maxUserChars = maxUserPayloadChars(spec, deps.limits, policyPrompt.length);
     const verdicts: SortStageVerdict[] = [];
     const undecided: SortStageUndecided[] = [];
 
     for (const item of items) {
       if (options?.signal?.aborted) throw cancelled(spec);
 
-      const window: SortItemWindow = {
-        item_id: item.item_id,
-        window_index: 0,
-        ...(item.title !== null ? { title: item.title } : {}),
-        ...(item.metadata_summary !== undefined ? { metadata_summary: item.metadata_summary } : {}),
-        text: item.body_text,
-      };
-      if (maxChars !== null && policyPrompt.length + JSON.stringify([window]).length > maxChars) {
+      const windows = buildItemWindows(item, maxUserChars, deps.limits.JUDGE_WINDOW_OVERLAP_CHARS);
+      if (windows.length === 0) {
         undecided.push({ item_id: item.item_id, judged_hash: item.body_hash, kind: 'missing' });
         continue;
       }
 
-      try {
-        const res = await deps.models.run(
-          'sort',
-          { policy_prompt: policyPrompt, items: [window] },
-          { ...(options?.signal ? { signal: options.signal } : {}), priority: 'background' },
-        );
-        const parsed = parseSingleVerdict(res.output, item.item_id);
-        if (parsed === 'missing' || parsed === 'bad_output') {
-          undecided.push({ item_id: item.item_id, judged_hash: item.body_hash, kind: parsed });
-          continue;
+      let decidedSecure = false;
+      let failed = false;
+      let lastVerdict: SortVerdict | null = null;
+      let lastModelShortName = '';
+
+      for (let w = 0; w < windows.length; w += 1) {
+        if (options?.signal?.aborted) throw cancelled(spec);
+        const win = windows[w]!;
+        try {
+          const res = await deps.models.run(
+            'sort',
+            { policy_prompt: policyPrompt, items: [win] },
+            { ...(options?.signal ? { signal: options.signal } : {}), priority: 'background' },
+          );
+          const parsed = parseSingleVerdict(res.output, item.item_id, win.window_index);
+          if (parsed === 'missing' || parsed === 'bad_output') {
+            undecided.push({ item_id: item.item_id, judged_hash: item.body_hash, kind: parsed });
+            failed = true;
+            break;
+          }
+          lastVerdict = parsed;
+          lastModelShortName = res.model_short_name;
+          if (parsed.level === LEVEL_SECURE) {
+            verdicts.push({
+              item_id: item.item_id,
+              judged_hash: item.body_hash,
+              level: LEVEL_SECURE,
+              judge_version: computeJudgeVersion(policyPrompt, res.model_short_name),
+              model: res.model_short_name,
+              reason: parsed.reason,
+              windows_evaluated: w + 1,
+            });
+            decidedSecure = true;
+            break;
+          }
+        } catch (err) {
+          if (isModelCallError(err) && err.kind === 'bad_output') {
+            undecided.push({
+              item_id: item.item_id,
+              judged_hash: item.body_hash,
+              kind: 'bad_output',
+            });
+            failed = true;
+            break;
+          }
+          throw err;
         }
+      }
+
+      if (!failed && !decidedSecure && lastVerdict !== null) {
         verdicts.push({
           item_id: item.item_id,
           judged_hash: item.body_hash,
-          level: parsed.level,
-          judge_version: computeJudgeVersion(policyPrompt, res.model_short_name),
-          model: res.model_short_name,
-          reason: parsed.reason,
-          windows_evaluated: 1,
+          level: lastVerdict.level,
+          judge_version: computeJudgeVersion(policyPrompt, lastModelShortName),
+          model: lastModelShortName,
+          reason: lastVerdict.reason,
+          windows_evaluated: windows.length,
         });
-      } catch (err) {
-        if (isModelCallError(err) && err.kind === 'bad_output') {
-          undecided.push({
-            item_id: item.item_id,
-            judged_hash: item.body_hash,
-            kind: 'bad_output',
-          });
-          continue;
-        }
-        throw err;
       }
     }
 

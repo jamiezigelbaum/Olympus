@@ -145,33 +145,35 @@ export async function runJudgeStage(ctx: StageContext): Promise<boolean> {
     .filter((x): x is SortStageItem => x !== null);
   if (inputs.length === 0) return false;
   return withStageFlight(ctx, 'judge', inputs.length, async () => {
-    const startedAt = ctx.nowMs();
-    try {
-      const res = await ctx.sortStage.sort(inputs, { signal: ctx.signal });
-      const seen = new Set<string>();
-      for (const v of res.verdicts) {
-        seen.add(v.item_id);
-        await ctx.store.recordJudgeVerdict({ ...v, judged_at: ctx.nowMs() });
-      }
-      if (res.verdicts.length > 0) {
-        ctx.recordCompleted?.('judge', res.verdicts.length, Math.max(1, ctx.nowMs() - startedAt));
-      }
-      for (const u of res.undecided) {
-        seen.add(u.item_id);
-        await ctx.recordFailure(u.item_id, 'judge', 'model_bad_output');
-      }
-      for (const item of inputs) {
-        if (!seen.has(item.item_id)) {
+    for (const item of inputs) {
+      if (ctx.signal.aborted) break;
+      const startedAt = ctx.nowMs();
+      try {
+        const res = await ctx.sortStage.sort([item], { signal: ctx.signal });
+        let handled = false;
+        for (const v of res.verdicts) {
+          if (v.item_id !== item.item_id) continue;
+          handled = true;
+          await ctx.store.recordJudgeVerdict({ ...v, judged_at: ctx.nowMs() });
+          ctx.recordCompleted?.('judge', 1, Math.max(1, ctx.nowMs() - startedAt));
+        }
+        for (const u of res.undecided) {
+          if (u.item_id !== item.item_id) continue;
+          handled = true;
+          await ctx.recordFailure(u.item_id, 'judge', 'model_bad_output');
+        }
+        if (!handled) {
           await ctx.recordFailure(item.item_id, 'judge', 'model_bad_output');
         }
+      } catch (err) {
+        await handleStageErr(ctx, 'judge', [item.item_id], err);
+        if (
+          err instanceof WorkerDiedError ||
+          (isModelCallError(err) && err.kind !== 'provider_error')
+        ) {
+          break;
+        }
       }
-    } catch (err) {
-      await handleStageErr(
-        ctx,
-        'judge',
-        inputs.map((i) => i.item_id),
-        err,
-      );
     }
   });
 }
