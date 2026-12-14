@@ -63,6 +63,8 @@ function ancestorFolders(start: string, top: string): string[] {
   }
 }
 
+const HOST_SEARCH_PATH = (process.env.PATH ?? '').split(':').filter((p) => p.startsWith('/'));
+
 async function observeProbe(
   root: string,
   scratchRoot: string,
@@ -73,7 +75,7 @@ async function observeProbe(
   const runner = createExtractRunner({
     allowedRoot: root,
     scratchRoot,
-    searchPath: [],
+    searchPath: HOST_SEARCH_PATH,
     readers: [probeReader],
     limits: DEFAULT_LIMITS,
   });
@@ -162,7 +164,7 @@ test('wall 1 every registered reader refuses links to files outside the allowed 
       const runner = createExtractRunner({
         allowedRoot: root,
         scratchRoot,
-        searchPath: [],
+        searchPath: HOST_SEARCH_PATH,
         readers: [probeReader],
         limits: DEFAULT_LIMITS,
       });

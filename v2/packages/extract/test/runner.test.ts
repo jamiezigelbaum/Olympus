@@ -28,6 +28,8 @@ const PROGRESS_MODULE = join(
   'progress-reader.mjs',
 );
 
+const HOST_SEARCH_PATH = (process.env.PATH ?? '').split(':').filter((p) => p.startsWith('/'));
+
 function makeScratchRoot(parent: string): string {
   const root = join(parent, 'extract-scratch');
   mkdirSync(root, { recursive: true });
@@ -46,7 +48,7 @@ runExtractorConformance(async ({ limits }) => {
     extractor: createExtractRunner({
       limits,
       scratchRoot: makeScratchRoot(scratch.dir),
-      searchPath: [],
+      searchPath: HOST_SEARCH_PATH,
       readers: [
         {
           name: 'good-text',
@@ -71,7 +73,7 @@ describe('ExtractRunner proofs (L9)', () => {
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
         scratchRoot: makeScratchRoot(dir),
-        searchPath: [],
+        searchPath: HOST_SEARCH_PATH,
         readers: [
           {
             name: 'good-text',
@@ -116,7 +118,7 @@ describe('ExtractRunner proofs (L9)', () => {
       await writeFile(filePath, expected, 'utf8');
       const runner = createExtractRunner({
         scratchRoot: makeScratchRoot(dir),
-        searchPath: [],
+        searchPath: HOST_SEARCH_PATH,
         readers: [
           {
             name: 'noisy-text',
@@ -147,7 +149,7 @@ describe('ExtractRunner proofs (L9)', () => {
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
         scratchRoot: makeScratchRoot(dir),
-        searchPath: [],
+        searchPath: HOST_SEARCH_PATH,
         readers: [
           {
             name: 'partial-reader',
@@ -178,7 +180,7 @@ describe('ExtractRunner proofs (L9)', () => {
       await writeFile(filePath, 'trigger hang', 'utf8');
       const runner = createExtractRunner({
         scratchRoot: makeScratchRoot(dir),
-        searchPath: [],
+        searchPath: HOST_SEARCH_PATH,
         readers: [
           {
             name: 'hang-reader',
@@ -209,7 +211,7 @@ describe('ExtractRunner proofs (L9)', () => {
       await writeFile(filePath, '10,300', 'utf8');
       const runner = createExtractRunner({
         scratchRoot: makeScratchRoot(dir),
-        searchPath: [],
+        searchPath: HOST_SEARCH_PATH,
         readers: [
           {
             name: 'prog-reader',
@@ -240,7 +242,7 @@ describe('ExtractRunner proofs (L9)', () => {
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
         scratchRoot: makeScratchRoot(dir),
-        searchPath: [],
+        searchPath: HOST_SEARCH_PATH,
         readers: [
           {
             name: 'thrower',
@@ -317,7 +319,7 @@ describe('ExtractRunner proofs (L9)', () => {
         const runner = createExtractRunner({
           limits: DEFAULT_LIMITS,
           scratchRoot: makeScratchRoot(dir),
-          searchPath: [],
+          searchPath: HOST_SEARCH_PATH,
           readers: [
             {
               name: 'net-reader',
@@ -351,7 +353,7 @@ describe('ExtractRunner proofs (L9)', () => {
       await writeFile(filePath, data, 'utf8');
       const runner = createExtractRunner({
         scratchRoot: makeScratchRoot(dir),
-        searchPath: [],
+        searchPath: HOST_SEARCH_PATH,
         readers: [
           {
             name: 'good',
@@ -403,7 +405,7 @@ describe('ExtractRunner proofs (L9)', () => {
           limits: DEFAULT_LIMITS,
           allowedRoot: root,
           scratchRoot: makeScratchRoot(dir),
-          searchPath: [],
+          searchPath: HOST_SEARCH_PATH,
           readers: [
             {
               name: 'good',
@@ -461,7 +463,7 @@ describe('ExtractRunner proofs (L9)', () => {
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
         scratchRoot: makeScratchRoot(dir),
-        searchPath: [],
+        searchPath: HOST_SEARCH_PATH,
         readers: [
           {
             name: 'good',
@@ -493,7 +495,7 @@ describe('ExtractRunner proofs (L9)', () => {
       const runner = createExtractRunner({
         limits: DEFAULT_LIMITS,
         scratchRoot: makeScratchRoot(dir),
-        searchPath: [],
+        searchPath: HOST_SEARCH_PATH,
         readers: [
           {
             name: 'hang',
