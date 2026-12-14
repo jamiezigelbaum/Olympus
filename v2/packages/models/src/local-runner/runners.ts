@@ -77,7 +77,7 @@ const FATAL_CODES: Readonly<Record<string, ModelErrorDetail>> = Object.freeze({
 
 export function spawnStdioEmbedRunner(
   command: readonly string[],
-  spec: ModelSpec,
+  _spec: ModelSpec,
   connectMs: number,
   signal?: AbortSignal,
   onChildSpawned?: (tracked: TrackedChild) => void,

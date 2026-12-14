@@ -8,10 +8,11 @@ import { assertItemSchemaPolicy } from './chunks.ts';
 import { openDatabase } from './driver.ts';
 import { createStoreEntities } from './entities.ts';
 import { invalidateFolderTreeCache, readFolderTreeLevel } from './folder-tree.ts';
-import { pruneFilteredItemsTx, readIngestionAudit, reconcileIngestionTx } from './ingestion.ts';
+import { readIngestionAudit, reconcileIngestionTx } from './ingestion.ts';
 import { createJournalSettler, placeOriginalLocked } from './journal.ts';
 import { deleteSourceDataTx, snapshotStoreTo } from './lifecycle.ts';
 import { readSchemaVersion, runMigrations } from './migrate.ts';
+import { pruneFilteredItemsTx } from './prune.ts';
 import { createStoreReaders } from './reads.ts';
 import { applyOwnerRuleChangeTx, evaluateOwnerRuleChange } from './rule-changes.ts';
 import {

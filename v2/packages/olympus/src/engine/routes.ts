@@ -675,7 +675,7 @@ export function createEngineRouter(
       }
 
       // 4. Read and validate body (if any) under the route's byte cap.
-      let body: unknown = undefined;
+      let body: unknown;
       if (matched.validateBody) {
         const maxBytes =
           matched.rule === 'ingest'

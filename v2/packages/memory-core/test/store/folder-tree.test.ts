@@ -55,7 +55,7 @@ test('getFolderTreeLevel builds path-aware hierarchy for v1-migrated folders, co
       path: '/1 Projects/Alpha/Raw',
       sync_mode: 'skip', // genuine exception!
     });
-    const archive = await store.upsertFolder({
+    await store.upsertFolder({
       account_id: acct.id,
       external_id: '/2 Archive',
       name: '/2 Archive',

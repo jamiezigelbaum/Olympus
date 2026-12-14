@@ -36,7 +36,7 @@ async function readTurn(
     await host.executeTool('olympus_read', { item_ids: ['fixture-item'] }, context);
     const reads = engine.requests.filter(({ path }) => path === ENGINE_V1_ROUTES.verbRead);
     expect(reads).toHaveLength(1);
-    return (reads[0]?.body as VerbReadRequest).turn;
+    return (reads[0]!.body as VerbReadRequest).turn;
   } finally {
     await engine.close();
   }
@@ -109,7 +109,7 @@ async function withRegisteredRead(
         const request = engine.requests.at(-1);
         expect(request?.path).toBe(ENGINE_V1_ROUTES.approvalCheck);
         return {
-          turn: (request?.body as ApprovalCheckRequest).turn,
+          turn: (request!.body as ApprovalCheckRequest).turn,
           card: hook?.requireApproval !== undefined,
         };
       },
@@ -117,7 +117,7 @@ async function withRegisteredRead(
         await host.executeTool(toolName, input, ctx, 'executed-read');
         const request = engine.requests.at(-1);
         expect(request?.path).toBe(ENGINE_V1_ROUTES.verbRead);
-        return (request?.body as VerbReadRequest).turn;
+        return (request!.body as VerbReadRequest).turn;
       },
     });
   } finally {

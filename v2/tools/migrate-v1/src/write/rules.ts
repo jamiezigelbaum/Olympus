@@ -5,6 +5,7 @@
 import {
   isStrongIdentityKind,
   LEVEL_SECURE,
+  type Folder,
   type Identity,
   type IdentityKey,
   type NormalizedConversation,
@@ -277,7 +278,7 @@ export async function upsertFolderWithAncestry(
     ...(folder.sync_mode !== undefined ? { sync_mode: folder.sync_mode } : {}),
     ...(folder.metadata ? { metadata_json: JSON.stringify(folder.metadata) } : {}),
   };
-  let row;
+  let row: Folder;
   try {
     row = await store.upsertFolder(input);
   } catch (err) {

@@ -345,13 +345,23 @@ export function verifySettingsShapes(
     if (!Object.hasOwn(tbl, k)) throw new Error(`v1_settings_unknown_${lbl}_kind: ${k} at ${at}`);
   };
   const walk = (fk: V1SettingsFileKind, sh: Shape, pl: string): void => {
-    if (sh.t === 'arr') return walk(fk, sh.item, `${pl}[]`);
-    if (sh.t === 'branch') return (walk(fk, sh.then, pl), walk(fk, sh.other, pl));
+    if (sh.t === 'arr') {
+      walk(fk, sh.item, `${pl}[]`);
+      return;
+    }
+    if (sh.t === 'branch') {
+      walk(fk, sh.then, pl);
+      walk(fk, sh.other, pl);
+      return;
+    }
     if (sh.t === 'tagged') {
       for (const [k, v] of Object.entries(sh.v)) walk(fk, v, `${pl}[${k}]`);
       return;
     }
-    if (sh.t === 'oneOf') return void sh.keys.forEach((k) => chk(sels, k, 'selector', pl));
+    if (sh.t === 'oneOf') {
+      for (const k of sh.keys) chk(sels, k, 'selector', pl);
+      return;
+    }
     if (sh.t !== 'obj') return;
     for (const s of sh.fixSel ?? []) chk(sels, s.kind, 'selector', pl);
     for (const e of sh.fixEff ?? []) chk(effs, e.kind, 'effect', pl);
@@ -489,12 +499,21 @@ export function extractEntries(
   idx = 0,
 ): void {
   if (val == null) return;
-  if (sh.t === 'branch')
-    return extractEntries(fk, pickBranch(sh, val as object), val, inh, out, idx);
-  if (sh.t === 'tagged')
-    return extractEntries(fk, sh.v[(val as Record<string, string>)[sh.tag]!]!, val, inh, out, idx);
-  if (sh.t === 'arr')
-    return void (val as unknown[]).forEach((el, i) => extractEntries(fk, sh.item, el, inh, out, i));
+  if (sh.t === 'branch') {
+    extractEntries(fk, pickBranch(sh, val as object), val, inh, out, idx);
+    return;
+  }
+  if (sh.t === 'tagged') {
+    extractEntries(fk, sh.v[(val as Record<string, string>)[sh.tag]!]!, val, inh, out, idx);
+    return;
+  }
+  if (sh.t === 'arr') {
+    const arr = val as unknown[];
+    for (let i = 0; i < arr.length; i += 1) {
+      extractEntries(fk, sh.item, arr[i], inh, out, i);
+    }
+    return;
+  }
   if (sh.t !== 'obj') return;
   const r = val as Record<string, unknown>;
   const scope = [...inh, ...(sh.fixSel ?? [])];
@@ -538,9 +557,12 @@ export function extractEntries(
     if (v === undefined || s.role !== 'effect') continue;
     if (s.emit) {
       const [sk, ek, ev, many] = s.emit;
-      if (many)
-        (v as unknown[]).forEach((el, i) => push([...scope, selA(sk, el)], [effA(ek, ev)], i));
-      else push([...scope, selA(sk, v)], [effA(ek, ev)]);
+      if (many) {
+        const arr = v as unknown[];
+        for (let i = 0; i < arr.length; i += 1) {
+          push([...scope, selA(sk, arr[i])], [effA(ek, ev)], i);
+        }
+      } else push([...scope, selA(sk, v)], [effA(ek, ev)]);
     } else if (s.ek) deferred.push([s, v]);
     else extractEntries(fk, s.shape, v, scope, out, idx);
   }

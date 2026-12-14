@@ -30,7 +30,7 @@ export const veniceDescriptor: ProviderDescriptor = {
   billed: true,
   supportedJobs: VENICE_JOBS,
   admitModel(spec) {
-    if (spec.quirks && Object.prototype.hasOwnProperty.call(spec.quirks, 'venice_mode')) {
+    if (spec.quirks && Object.hasOwn(spec.quirks, 'venice_mode')) {
       return `Model "${spec.short_name}": self-declared trust field "venice_mode" is not allowed`;
     }
     if (UNVERIFIED_SEALED_PREFIX_RE.test(spec.provider_model_id)) {

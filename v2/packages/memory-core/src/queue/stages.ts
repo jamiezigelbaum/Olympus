@@ -5,11 +5,7 @@ import { orderByParent } from '../connectors/ingest.ts';
 import type { ConnectorRegistryView } from '../connectors/registry.ts';
 import type { CredentialStore } from '../contracts/credential-store.ts';
 import type { Extractor } from '../contracts/extractor.ts';
-import {
-  isModelCallError,
-  type ModelRouter,
-  type ModelRunResult,
-} from '../contracts/model-provider.ts';
+import { isModelCallError, type ModelRouter } from '../contracts/model-provider.ts';
 import type { SortStage, SortStageItem } from '../contracts/sort-stage.ts';
 import type { ScopedItem, Store, UpsertChunkInput } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';

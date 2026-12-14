@@ -25,9 +25,7 @@ import {
   ParentItemNotFoundError,
   type ExtractStatus,
   type ItemStatus,
-  type Level,
   type MessageKind,
-  type TierSource,
 } from '../types.ts';
 import { endItem, resolveChunkMediaPaths, runLiveItemStatement } from './chunks.ts';
 import type { SqliteDatabase } from './driver.ts';

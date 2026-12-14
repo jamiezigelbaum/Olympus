@@ -1,7 +1,6 @@
 // Minimal Sources screen & Pickers with per-row privacy choice, clickable connector picker,
 // and inline account renaming (Plan 10 #2, R29, R39).
 
-import { LEVEL_PRIVATE, LEVEL_SECRET, LEVEL_SECURE } from '@olympus/memory-core';
 import {
   escapeHtml,
   formatAccountLabel,
@@ -19,6 +18,10 @@ import type {
   StatusResponse,
   StatusSourceEntry,
 } from '../types.ts';
+import {
+  renderPrivacyOptions,
+  renderPrivacySelect as renderSharedPrivacySelect,
+} from './privacy-shared.ts';
 
 function statusDotClass(s: StatusSourceEntry): string {
   if (s.status === 'active') return s.pending_extract + s.pending_judge > 0 ? 'syncing' : 'on';
@@ -42,27 +45,13 @@ function renderPrivacySelect(input: {
   readonly currentRule?: OwnerRule;
   readonly label: string;
 }): string {
-  const currentVal =
-    input.currentRule && input.currentRule.tier !== null
-      ? String(input.currentRule.tier)
-      : 'default';
-  const ruleIdAttr = input.currentRule ? ` data-rule-id="${escapeHtml(input.currentRule.id)}"` : '';
-  const opts = [
-    ['default', 'Auto'],
-    [String(LEVEL_PRIVATE), 'Internal'],
-    [String(LEVEL_SECURE), 'Confidential'],
-    [String(LEVEL_SECRET), 'Secret'],
-  ]
-    .map(
-      ([val, text]) =>
-        `<option value="${val}"${val === currentVal ? ' selected' : ''}>${text}</option>`,
-    )
-    .join('');
-
-  return `<select class="compact-select" aria-label="${escapeHtml(input.label)}" data-privacy-select
-    data-prev-val="${escapeHtml(currentVal)}"
-    data-target-kind="${escapeHtml(input.targetKind)}"
-    data-target-id="${escapeHtml(input.targetId)}"${ruleIdAttr}>${opts}</select>`;
+  return renderSharedPrivacySelect({
+    targetKind: input.targetKind,
+    targetId: input.targetId,
+    currentRule: input.currentRule,
+    ariaLabel: input.label,
+    trackPrevVal: true,
+  });
 }
 
 function renderConnectorPicker(
@@ -325,17 +314,7 @@ function renderFolderTreeRow(input: {
     return `<button class="${cls}" type="button" data-fseg-val="${val}" aria-pressed="${isExplicit || isInherited ? 'true' : 'false'}"${title ? ` title="${escapeHtml(title)}"` : ''}>${text}</button>`;
   }).join('');
 
-  const privOpts = [
-    ['default', 'Auto'],
-    [String(LEVEL_PRIVATE), 'Internal'],
-    [String(LEVEL_SECURE), 'Confidential'],
-    [String(LEVEL_SECRET), 'Secret'],
-  ]
-    .map(
-      ([val, text]) =>
-        `<option value="${val}"${val === initPriv ? ' selected' : ''}>${text}</option>`,
-    )
-    .join('');
+  const privOpts = renderPrivacyOptions(initPriv);
 
   const privHidden = effectiveSync === 'skip' ? ' hidden' : '';
   const ruleIdAttr = rule ? ` data-rule-id="${escapeHtml(rule.id)}"` : '';

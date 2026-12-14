@@ -61,7 +61,10 @@ function checkStrArray(
 
 function checkIdentity(raw: unknown, id: string, field: string, err: BatchValidationError[]): void {
   const add = (m: string): void => void err.push({ external_id: id, message: `${field}${m}` });
-  if (!isObj(raw)) return add(' must be an object');
+  if (!isObj(raw)) {
+    add(' must be an object');
+    return;
+  }
   if (!isStr(raw.kind)) add('.kind must be a non-empty string');
   if (!isStr(raw.value_norm)) add('.value_norm must be a non-empty string');
   if (raw.display_name != null && typeof raw.display_name !== 'string')
@@ -82,7 +85,11 @@ function checkIdentityArray(
   if (!Array.isArray(val)) err.push({ external_id: id, message: `${label} must be an array` });
   else if (val.length > maxItems)
     err.push({ external_id: id, message: `${label} exceeds PUSH_BATCH_MAX_ITEMS` });
-  else val.forEach((x, i) => checkIdentity(x, id, `${label}[${i}]`, err));
+  else {
+    for (let i = 0; i < val.length; i += 1) {
+      checkIdentity(val[i], id, `${label}[${i}]`, err);
+    }
+  }
 }
 
 function checkItem(
@@ -296,9 +303,9 @@ export function validateNormalizedBatch(
     checkStrArray(entry.item_external_ids, fid, 'folder_members.item_external_ids', maxItems, err);
   });
   if (!itemsOversized) {
-    raw.items.forEach((item, idx) =>
-      checkItem(item, idx, options.mode, options.localSpec, maxItems, err),
-    );
+    for (let idx = 0; idx < raw.items.length; idx += 1) {
+      checkItem(raw.items[idx], idx, options.mode, options.localSpec, maxItems, err);
+    }
   }
   if (raw.cursor !== undefined && !isObj(raw.cursor)) {
     err.push({ external_id: 'batch', message: 'cursor must be an object' });

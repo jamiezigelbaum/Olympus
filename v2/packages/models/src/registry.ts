@@ -286,7 +286,7 @@ export function buildModelsRegistry(
   const overriddenJobs: MC.ModelJob[] = [];
 
   for (const job of MODEL_JOBS) {
-    const hasOv = Object.prototype.hasOwnProperty.call(ovJobs, job);
+    const hasOv = Object.hasOwn(ovJobs, job);
     if (hasOv) overriddenJobs.push(job);
     const listRaw = hasOv ? ovJobs[job] : defJobs[job];
     if (listRaw === undefined || listRaw === null) {

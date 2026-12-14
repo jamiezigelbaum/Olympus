@@ -72,7 +72,7 @@ export const DASHBOARD_APP_JS = `(function () {
 
   function savePendingDashboardOp(approvalUrl, operation) {
     try {
-      var m = /\/approvals\/([^/?#]+)/.exec(approvalUrl || '');
+      var m = /\\/approvals\\/([^/?#]+)/.exec(approvalUrl || '');
       if (!m) return;
       window.sessionStorage.setItem(
         PENDING_OP_KEY,

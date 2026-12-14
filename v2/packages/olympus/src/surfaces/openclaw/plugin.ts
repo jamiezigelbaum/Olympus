@@ -179,7 +179,7 @@ async function resolveSafeWorkspaceExportPath(
       .replace(/^\.+/, '')
       .trim() || 'original.bin';
   const wsReal = await realpath(workspaceDir);
-  let relInput =
+  const relInput =
     typeof rawOutputPath === 'string' && rawOutputPath.trim().length > 0
       ? rawOutputPath.trim()
       : join('outputs', safeName);

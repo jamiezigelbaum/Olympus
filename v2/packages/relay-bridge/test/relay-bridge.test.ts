@@ -239,9 +239,9 @@ describe('@olympus/relay-bridge (M5)', () => {
       expect(hdrMap.get(SURFACE_RESPONSE_HEADER)).toBe('chatgpt');
       expect(calls).toHaveLength(1);
       expect(
-        (calls[0]?.turn as { session_kind: string; supports_direct_send: boolean }).session_kind,
+        (calls[0]!.turn as { session_kind: string; supports_direct_send: boolean }).session_kind,
       ).toBe('owner_dm');
-      expect((calls[0]?.turn as { supports_direct_send: boolean }).supports_direct_send).toBe(
+      expect((calls[0]!.turn as { supports_direct_send: boolean }).supports_direct_send).toBe(
         false,
       );
 

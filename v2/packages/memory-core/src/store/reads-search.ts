@@ -10,7 +10,6 @@ import type {
   StoreFtsResult,
   StoreSearchCount,
   StoreSearchCountQuery,
-  StoreTitleHit,
   StoreTitleQuery,
   StoreTitleResult,
   StoreVectorHit,
@@ -151,12 +150,6 @@ function readCoverageStats(
     partial_extract_count: pt,
     stale_accounts: stale,
   };
-}
-
-interface FacetRow {
-  readonly key: string;
-  readonly label: string;
-  readonly cnt: number;
 }
 
 interface NameRow {

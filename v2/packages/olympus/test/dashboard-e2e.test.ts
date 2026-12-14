@@ -233,7 +233,10 @@ describe('Olympus 2.0 built-in dashboard (M4)', () => {
       const jsRes = await fetch(`${base}/dashboard/app.js`);
       expect(jsRes.status).toBe(200);
       expect(jsRes.headers.get('content-type')).toContain('application/javascript');
-      expect(await jsRes.text()).toContain('X-Olympus-Dashboard');
+      const jsText = await jsRes.text();
+      expect(jsText).toContain('X-Olympus-Dashboard');
+      // Guard against template-literal escape bugs breaking the served browser script.
+      expect(() => new Function(jsText)).not.toThrow();
 
       const lockedHome = await fetch(`${base}/`);
       expect(lockedHome.status).toBe(200);

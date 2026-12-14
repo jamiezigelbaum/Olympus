@@ -64,7 +64,7 @@ export async function verifySourceBatch(
       !isDeleted &&
       item.media_kind === 'audio' &&
       settlement.extract_status === 'ready' &&
-      Boolean(item.body_text)
+      item.body_text
     ) {
       ctx.counts.transcripts += 1;
     }
