@@ -72,6 +72,9 @@ const MPEG_SYNC_MASK = 0xe0; // number-ok: MPEG frame sync mask
 const MPEG_LAYER_MASK = 0x06; // number-ok: MPEG layer bits mask
 const ADTS_MASK = 0xf6; // number-ok: ADTS sync mask
 const ADTS_VAL = 0xf0; // number-ok: ADTS sync value
+const IMAGE_PREP_MAX_DIM = 2048; // number-ok: crisp OCR/vision ceiling that avoids >16 MiB raw PNG blowup
+const IMAGE_PREP_FALLBACK_DIM = 1280; // number-ok: secondary cap if dense 2048px PNG still exceeds safe size
+const IMAGE_PREP_MAX_PNG_BYTES = 12 * 1024 * 1024; // number-ok: keeps clean PNG below 16 MiB model max_image_bytes
 
 const FFMPEG_QUIET_IN = '-v error -y -nostdin -protocol_whitelist file'.split(' ');
 const FFMPEG_AUDIO_DEC_OUT =
@@ -372,29 +375,46 @@ export async function prepareImageInSandbox(
 ): Promise<ImagePrepOutcome> {
   const demuxer = await sniffMediaDemuxer(opts.inputPath, 'image').catch(() => null);
   if (!demuxer) return { ok: false, error: 'invalid_media', retryable: false };
-  const pamPath = join(opts.scratchDir, 'pixels.pam');
-  const dec = await runFfmpegStep(
-    opts,
-    { inputPath: opts.inputPath, scratchDir: opts.scratchDir },
-    [...FFMPEG_QUIET_IN, '-f', demuxer, '-i', opts.inputPath, ...FFMPEG_PAM_OUT, pamPath],
-    'image-decode',
-    'invalid_media',
-  );
-  if (!dec.ok) return dec;
-  const pamStat = await stat(pamPath).catch(() => null);
-  if (!pamStat || pamStat.size === 0) {
-    return { ok: false, error: 'invalid_media', retryable: false };
-  }
-  const pngPath = join(opts.scratchDir, 'clean.png');
-  const enc = await runFfmpegStep(
-    opts,
-    { scratchDir: opts.scratchDir },
-    [...FFMPEG_QUIET_IN, '-f', 'pam_pipe', '-i', pamPath, ...FFMPEG_PNG_OUT, pngPath],
-    'image-encode',
-    'invalid_media',
-  );
-  if (!enc.ok) return enc;
-  const bytes = new Uint8Array(await readFile(pngPath));
-  if (bytes.byteLength === 0) return { ok: false, error: 'invalid_media', retryable: false };
-  return { ok: true, bytes, mimeType: 'image/png' };
+  const encodeAtMaxDim = async (maxDim: number, suffix: string): Promise<ImagePrepOutcome> => {
+    const pamPath = join(opts.scratchDir, `pixels${suffix}.pam`);
+    const scaleFilter = `scale='min(${maxDim},iw)':'min(${maxDim},ih)':force_original_aspect_ratio=decrease`;
+    const dec = await runFfmpegStep(
+      opts,
+      { inputPath: opts.inputPath, scratchDir: opts.scratchDir },
+      [
+        ...FFMPEG_QUIET_IN,
+        '-f',
+        demuxer,
+        '-i',
+        opts.inputPath,
+        '-vf',
+        scaleFilter,
+        ...FFMPEG_PAM_OUT,
+        pamPath,
+      ],
+      'image-decode',
+      'invalid_media',
+    );
+    if (!dec.ok) return dec;
+    const pamStat = await stat(pamPath).catch(() => null);
+    if (!pamStat || pamStat.size === 0) {
+      return { ok: false, error: 'invalid_media', retryable: false };
+    }
+    const pngPath = join(opts.scratchDir, `clean${suffix}.png`);
+    const enc = await runFfmpegStep(
+      opts,
+      { scratchDir: opts.scratchDir },
+      [...FFMPEG_QUIET_IN, '-f', 'pam_pipe', '-i', pamPath, ...FFMPEG_PNG_OUT, pngPath],
+      'image-encode',
+      'invalid_media',
+    );
+    if (!enc.ok) return enc;
+    const bytes = new Uint8Array(await readFile(pngPath));
+    if (bytes.byteLength === 0) return { ok: false, error: 'invalid_media', retryable: false };
+    return { ok: true, bytes, mimeType: 'image/png' };
+  };
+
+  const first = await encodeAtMaxDim(IMAGE_PREP_MAX_DIM, '');
+  if (!first.ok || first.bytes.byteLength <= IMAGE_PREP_MAX_PNG_BYTES) return first;
+  return encodeAtMaxDim(IMAGE_PREP_FALLBACK_DIM, '-sm');
 }

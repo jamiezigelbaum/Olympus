@@ -112,6 +112,8 @@ export interface StatusSourceEntry {
   readonly pending_extract: number;
   readonly pending_judge: number;
   readonly parked_failures: number;
+  readonly has_conversations?: boolean;
+  readonly has_folders?: boolean;
 }
 
 export interface StatusSpendingEntry {

@@ -205,14 +205,29 @@ export function renderSourcesScreen(input: {
               }),
             )}'>Reconnect</button>`
           : '';
-      const pickerHref = `/sources/${encodeURIComponent(src.account_id)}/picker`;
+      const hasConvs = src.has_conversations !== false;
+      const hasFolders = src.has_folders !== false;
+      const showPicker =
+        src.has_conversations === undefined && src.has_folders === undefined
+          ? true
+          : Boolean(src.has_conversations || src.has_folders);
+      const pickerBase = `/sources/${encodeURIComponent(src.account_id)}/picker`;
+      const pickerHref = !hasConvs && hasFolders ? `${pickerBase}?view=folders` : pickerBase;
+      const pickerLabel =
+        hasConvs && hasFolders ? 'Chats &amp; folders' : hasFolders ? 'Folders' : 'Chats';
       const drawerId = `rename-src-${src.account_id}`;
+      const titleHtml = showPicker
+        ? `<a class="rowlink" href="${pickerHref}">${escapeHtml(primaryTitle)}</a>`
+        : `<span>${escapeHtml(primaryTitle)}</span>`;
+      const pickerMenuItem = showPicker
+        ? `<a class="btn sm" href="${pickerHref}">${pickerLabel}</a>`
+        : '';
 
       return `<div class="srow">
         <div class="smain">
           <div class="stitle">
             <span class="dot ${statusDotClass(src)}" aria-hidden="true"></span>
-            <a class="rowlink" href="${pickerHref}">${escapeHtml(primaryTitle)}</a>
+            ${titleHtml}
             ${showSublabel ? `<span class="sublabel">${escapeHtml(secondaryLabel)}</span>` : ''}
           </div>
           <div class="sline">${escapeHtml(metaParts.join(' · '))}</div>
@@ -229,7 +244,7 @@ export function renderSourcesScreen(input: {
             <summary class="btn sm" aria-label="Actions for ${escapeHtml(titleText)} ${escapeHtml(friendlyLabel)}">⋯</summary>
             <div class="rowmenu-pop">
               <button class="btn sm" type="button" data-manage-op='${escapeHtml(syncPayload)}'>Sync now</button>
-              <a class="btn sm" href="${pickerHref}">Chats &amp; folders</a>
+              ${pickerMenuItem}
               <button class="btn sm" type="button" data-toggle-drawer="${escapeHtml(drawerId)}">Rename</button>
               <button class="btn sm danger" type="button" data-confirm="Disconnect this source?" data-manage-op='${escapeHtml(disconnectPayload)}'>Disconnect</button>
               <button class="btn sm danger" type="button" data-confirm="Delete all indexed data for this source? This cannot be undone." data-manage-op='${escapeHtml(deletePayload)}'>Delete indexed data</button>
@@ -291,10 +306,18 @@ export function renderSourcePickerScreen(input: {
         ? 'folders'
         : input.mode;
 
-  const tabs = `<div class="subtabs">
-    <a class="subtab${activeMode === 'conversations' ? ' on' : ''}" href="${baseHref}?view=conversations">Chats (${formatCount(input.conversations.conversations?.length ?? 0)})</a>
-    <a class="subtab${activeMode === 'folders' ? ' on' : ''}" href="${baseHref}?view=folders">Folders &amp; labels (${formatCount(input.folders.folders?.length ?? 0)})</a>
-  </div>`;
+  const tabItems: string[] = [];
+  if (hasConvs || !hasFolders) {
+    tabItems.push(
+      `<a class="subtab${activeMode === 'conversations' ? ' on' : ''}" href="${baseHref}?view=conversations">Chats (${formatCount(input.conversations.conversations?.length ?? 0)})</a>`,
+    );
+  }
+  if (hasFolders || !hasConvs) {
+    tabItems.push(
+      `<a class="subtab${activeMode === 'folders' ? ' on' : ''}" href="${baseHref}?view=folders">Folders &amp; labels (${formatCount(input.folders.folders?.length ?? 0)})</a>`,
+    );
+  }
+  const tabs = tabItems.length > 1 ? `<div class="subtabs">${tabItems.join('')}</div>` : '';
 
   let listHtml = '';
   let nextCursor: string | null | undefined;

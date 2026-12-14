@@ -31,7 +31,7 @@ import { placeholders } from './filters.ts';
 import { parseItemOriginal, parseJsonObject } from './helpers.ts';
 import { runWriteTx } from './write-path.ts';
 
-export const INGESTION_RECONCILER_VERSION = 1;
+export const INGESTION_RECONCILER_VERSION = 2;
 const MAX_AUTO_REQUEUE_PER_VERSION = 3; // number-ok: bounded automatic unpark retries per extractor_version
 const AUDIT_BUCKET_MAX_ROWS = 2_000; // number-ok: bounded aggregate bucket cap for doctor --ingestion
 
@@ -622,6 +622,45 @@ export function reconcileIngestionTx(
           row.last_reconciled_version === input.extractor_version ? Number(row.requeue_count) : 0;
         if (!input.force && effectiveCount >= MAX_AUTO_REQUEUE_PER_VERSION) continue;
         unparkWfStmt.run(effectiveCount + 1, input.extractor_version, row.item_id);
+        parkedUnparked += 1;
+      }
+    })();
+  }
+
+  // 4b. Unpark transient `judge` / `embed` work_failures bounded by MAX_AUTO_REQUEUE_PER_VERSION.
+  const parkedDownstream = db
+    .prepare(
+      `SELECT wf.item_id, wf.stage, wf.last_error, wf.requeue_count, wf.last_reconciled_version
+       FROM work_failures wf
+       JOIN items i ON i.id = wf.item_id
+       WHERE wf.stage IN ('judge', 'embed') AND wf.parked = 1
+         AND i.status = 'live' AND i.tier != ?
+       LIMIT ?`,
+      'ing_rec_parked_downstream',
+    )
+    .all<{
+      item_id: string;
+      stage: WorkStage;
+      last_error: WorkFailureCode;
+      requeue_count: number;
+      last_reconciled_version: string | null;
+    }>(pageSize, LEVEL_SECRET, pageSize);
+
+  if (parkedDownstream.length > 0) {
+    const unparkStageStmt = db.prepare(
+      `UPDATE work_failures
+       SET parked = 0, attempts = 0, next_attempt_at = 0,
+           requeue_count = ?, last_reconciled_version = ?
+       WHERE item_id = ? AND stage = ?`,
+      'ing_rec_unpark_stage_wf',
+    );
+    db.transaction(() => {
+      for (const row of parkedDownstream) {
+        if (!RECOVERABLE_WORK_FAILURE_CODES.has(row.last_error)) continue;
+        const effectiveCount =
+          row.last_reconciled_version === input.extractor_version ? Number(row.requeue_count) : 0;
+        if (!input.force && effectiveCount >= MAX_AUTO_REQUEUE_PER_VERSION) continue;
+        unparkStageStmt.run(effectiveCount + 1, input.extractor_version, row.item_id, row.stage);
         parkedUnparked += 1;
       }
     })();
