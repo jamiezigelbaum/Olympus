@@ -103,7 +103,10 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
 
   const rawHttp = createConnectorHttpDetailed({
     accountId: opts.account.id,
-    auth: opts.pending ? { kind: 'none' } : opts.descriptor.auth,
+    auth:
+      opts.pending && opts.descriptor.auth.kind !== 'api_key'
+        ? { kind: 'none' }
+        : opts.descriptor.auth,
     httpSpec: opts.descriptor.http,
     credentialStore: opts.credentialStore,
     limits,
