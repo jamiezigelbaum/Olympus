@@ -94,13 +94,124 @@ function parseFormOrJson(headers: ReadonlyArray<readonly [string, string]>, body
   return out;
 }
 
+const FILTER_KEYS = new Set([
+  'source',
+  'account_id',
+  'conversation_id',
+  'conversation_query',
+  'folder',
+  'person',
+  'author',
+  'from_me',
+  'parent_item_id',
+  'has_attachment',
+  'media_kind',
+  'date_field',
+  'after',
+  'before',
+]);
+
+const READ_ONLY_TOOLS = new Set([
+  'olympus_list',
+  'olympus_read',
+  'olympus_search',
+  'olympus_answer',
+]);
+
+function stripNullish(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.filter((v) => v !== null && v !== undefined).map(stripNullish);
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === null || v === undefined) continue;
+      out[k] = stripNullish(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function normalizeFilterHostArgs(raw: Record<string, unknown>): Record<string, unknown> {
+  const cleaned = stripNullish(raw) as Record<string, unknown>;
+  const filter: Record<string, unknown> =
+    cleaned.filter && typeof cleaned.filter === 'object' && !Array.isArray(cleaned.filter)
+      ? { ...(cleaned.filter as Record<string, unknown>) }
+      : {};
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(cleaned)) {
+    if (k === 'filter') continue;
+    if (k === 'sources') {
+      if (filter.source === undefined) filter.source = v;
+      continue;
+    }
+    if (FILTER_KEYS.has(k)) {
+      if (filter[k] === undefined) filter[k] = v;
+      continue;
+    }
+    out[k] = v;
+  }
+  if (Object.keys(filter).length > 0) out.filter = filter;
+  return out;
+}
+
+function normalizeListArgs(raw: Record<string, unknown>): Record<string, unknown> {
+  const cleaned = stripNullish(raw) as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  if (cleaned.filter && typeof cleaned.filter === 'object' && !Array.isArray(cleaned.filter)) {
+    for (const [k, v] of Object.entries(cleaned.filter as Record<string, unknown>)) {
+      out[k === 'sources' ? 'source' : k] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(cleaned)) {
+    if (k === 'filter') continue;
+    out[k === 'sources' ? 'source' : k] = v;
+  }
+  return out;
+}
+
 export function createRemoteMcpHandler(options: RemoteMcpHandlerOptions) {
   let cachedTools: readonly OlympusToolDefinition[] | null = options.tools ?? null;
 
   async function resolveTools(): Promise<readonly OlympusToolDefinition[]> {
     if (cachedTools) return cachedTools;
     const lims = await options.client.limits();
-    cachedTools = createToolTable({ limits: lims.limits });
+    let sourceIds: string[] = [];
+    try {
+      const statusOut = await options.client.manage(
+        { action: 'status' },
+        {
+          turn_id: `relay-init-${randomUUID()}`,
+          session_id: 'relay:init',
+          session_kind: 'owner_dm',
+          sender_is_owner: true,
+          supports_direct_send: false,
+          approval_channel: 'approval_page',
+          scheduled_job: null,
+        },
+      );
+      if (statusOut.status === 'done' && statusOut.data && typeof statusOut.data === 'object') {
+        const data = statusOut.data as {
+          readonly sources?: ReadonlyArray<{ readonly source?: string }>;
+          readonly available_connectors?: ReadonlyArray<{ readonly source_id?: string }>;
+        };
+        const ids = new Set<string>();
+        for (const s of data.sources ?? []) {
+          if (typeof s.source === 'string' && s.source) ids.add(s.source);
+        }
+        for (const c of data.available_connectors ?? []) {
+          if (typeof c.source_id === 'string' && c.source_id) ids.add(c.source_id);
+        }
+        sourceIds = [...ids].sort();
+      }
+    } catch {
+      // Fall back to limits-only table if status is unavailable at startup.
+    }
+    cachedTools = createToolTable({
+      limits: lims.limits,
+      ...(sourceIds.length > 0 ? { registry: { listSourceIds: () => sourceIds } } : {}),
+    });
     return cachedTools;
   }
 
@@ -248,6 +359,15 @@ export function createRemoteMcpHandler(options: RemoteMcpHandlerOptions) {
               name: t.name,
               description: t.description,
               inputSchema: t.inputSchema,
+              ...(READ_ONLY_TOOLS.has(t.name)
+                ? {
+                    annotations: {
+                      readOnlyHint: true,
+                      destructiveHint: false,
+                      openWorldHint: false,
+                    },
+                  }
+                : {}),
             })),
           },
         },
@@ -273,15 +393,37 @@ export function createRemoteMcpHandler(options: RemoteMcpHandlerOptions) {
       try {
         let outcome: VerbOutcome<unknown>;
         if (name === 'olympus_list') {
-          outcome = await options.client.list(args as unknown as ListInput, turn);
+          outcome = await options.client.list(
+            normalizeListArgs(args) as unknown as ListInput,
+            turn,
+          );
         } else if (name === 'olympus_read') {
-          outcome = await options.client.read(args as unknown as ReadInput, turn);
+          outcome = await options.client.read(
+            normalizeFilterHostArgs(args) as unknown as ReadInput,
+            turn,
+          );
         } else if (name === 'olympus_search') {
-          outcome = await options.client.search(args as unknown as SearchInput, turn);
+          const norm = normalizeFilterHostArgs(args);
+          const q = typeof norm.query === 'string' ? norm.query.trim() : '';
+          if (!q) {
+            const listInput = normalizeListArgs({
+              ...norm,
+              sort: norm.sort === 'newest' ? 'newest_saved' : undefined,
+            });
+            delete listInput.query;
+            outcome = await options.client.list(listInput as unknown as ListInput, turn);
+          } else {
+            outcome = await options.client.search(norm as unknown as SearchInput, turn);
+          }
         } else if (name === 'olympus_answer') {
-          outcome = await options.client.answer(args as unknown as AnswerInput, turn);
+          const norm = normalizeFilterHostArgs(args);
+          if (typeof norm.question !== 'string' && typeof norm.query === 'string') {
+            norm.question = norm.query;
+            delete norm.query;
+          }
+          outcome = await options.client.answer(norm as unknown as AnswerInput, turn);
         } else if (name === 'olympus_manage') {
-          const { call_id, ...op } = args;
+          const { call_id, ...op } = stripNullish(args) as Record<string, unknown>;
           outcome = await options.client.manage(
             op as unknown as ManageOperation,
             turn,

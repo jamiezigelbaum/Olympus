@@ -518,6 +518,39 @@ describe('@olympus/relay-bridge (M5)', () => {
           body: new Uint8Array(0),
         });
         expect(delResp.status).toBe(204);
+
+        // ChatGPT-style null optional fields + top-level source filter normalize cleanly
+        const searchWithNulls = await bridge.handleRequest({
+          method: 'POST',
+          path: '/mcp',
+          headers: [
+            ['content-type', 'application/json'],
+            ['authorization', `Bearer ${tok.access_token}`],
+          ],
+          body: Buffer.from(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 43,
+              method: 'tools/call',
+              params: {
+                name: 'olympus_search',
+                arguments: {
+                  query: '',
+                  sources: ['demo'],
+                  sort: 'newest',
+                  cursor: null,
+                  call_id: null,
+                },
+              },
+            }),
+          ),
+        });
+        expect(searchWithNulls.status).toBe(200);
+        const searchJson = JSON.parse(Buffer.from(searchWithNulls.body).toString('utf8')) as {
+          result: { isError?: boolean; content: Array<{ text: string }> };
+        };
+        expect(searchJson.result.isError).toBeUndefined();
+        expect(JSON.parse(searchJson.result.content[0]!.text).kind).toBe('items');
       } finally {
         await consent.close();
       }

@@ -66,14 +66,19 @@ function compileSchema<T>(schema: JsonSchema, label: string): (raw: unknown) => 
   return (raw: unknown): T => {
     const res = validator.validate(raw);
     if (!res.valid) {
-      const first = res.errors[0];
+      let specific = res.errors[0];
+      for (const err of res.errors) {
+        const curLen = specific?.instanceLocation?.length ?? 0;
+        const nextLen = err.instanceLocation?.length ?? 0;
+        if (nextLen >= curLen) specific = err;
+      }
       const loc =
-        first?.instanceLocation && first.instanceLocation !== '#'
-          ? `${label}${first.instanceLocation.slice(1).replace(/\//g, '.')}`
+        specific?.instanceLocation && specific.instanceLocation !== '#'
+          ? `${label}${specific.instanceLocation.slice(1).replace(/\//g, '.')}`
           : label;
       throw new EngineApiError(
         'bad_request',
-        first ? `${loc}: ${first.error}` : `Invalid ${label}`,
+        specific ? `${loc}: ${specific.error}` : `Invalid ${label}`,
       );
     }
     return raw as T;
