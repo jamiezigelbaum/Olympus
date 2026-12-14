@@ -360,4 +360,191 @@ describe('non-correlated person, author, and conversation_query filters', () => 
       expect(byConv.items.map((i) => i.id)).toEqual([msg1.item_id]);
     });
   });
+
+  test('person, author, conversation_query, and searchNames fold diacritics and match multi-word names without substring false positives', async () => {
+    await withTempStore(async (store) => {
+      const now = Date.now();
+      const acct = await store.upsertAccount({
+        source: 'chat-feed',
+        part: 'messages',
+        external_account_id: 'u-fold',
+        display_name: 'Chat',
+      });
+      const convDiacritic = await store.upsertConversation({
+        account_id: acct.id,
+        external_id: 'c-diacritic',
+        kind: 'dm',
+        title: 'Dr. Jayadā Stadelmann',
+        last_item_at: now,
+      });
+      const jayPerson = await store.upsertPerson({ display_name: 'Dr. Jayadā Stadelmann' });
+      const jayIdent = await store.upsertIdentity({
+        person_id: jayPerson.id,
+        source: 'chat-feed',
+        kind: 'handle',
+        value_norm: 'jayada-handle',
+        display_name: 'Dr. Jayadā Stadelmann',
+        name_source: 'profile',
+        link_reason: 'self',
+      });
+      const carlosPerson = await store.upsertPerson({ display_name: 'Carlos Rivera Morales' });
+      const carlosIdent = await store.upsertIdentity({
+        person_id: carlosPerson.id,
+        source: 'chat-feed',
+        kind: 'email',
+        value_norm: 'carlos@law.example',
+        display_name: 'Carlos Rivera Morales',
+        name_source: 'profile',
+        link_reason: 'self',
+      });
+      const jordanPerson = await store.upsertPerson({ display_name: 'Jordan Reed' });
+      const jordanIdent = await store.upsertIdentity({
+        person_id: jordanPerson.id,
+        source: 'chat-feed',
+        kind: 'email',
+        value_norm: 'jordan@example.com',
+        display_name: 'Jordan Reed',
+        name_source: 'profile',
+        link_reason: 'self',
+      });
+
+      const mJay = await store.upsertItem({
+        account_id: acct.id,
+        source: 'chat-feed',
+        part: 'messages',
+        external_id: 'm-jay',
+        conversation_id: convDiacritic.id,
+        sender_identity_id: jayIdent.id,
+        media_kind: 'audio',
+        message_kind: 'message',
+        title: 'Voice note',
+        body_text: 'Quick voice update',
+        body_hash: 'h-jay',
+        authored_at: now,
+        saved_at: now,
+        extract_status: 'ready',
+      });
+      const mCarlos = await store.upsertItem({
+        account_id: acct.id,
+        source: 'chat-feed',
+        part: 'messages',
+        external_id: 'm-carlos',
+        sender_identity_id: carlosIdent.id,
+        media_kind: 'email',
+        message_kind: 'message',
+        title: 'Contract review',
+        body_text: 'Draft attached',
+        body_hash: 'h-carlos',
+        authored_at: now - 500,
+        saved_at: now - 500,
+        extract_status: 'ready',
+      });
+      await store.upsertItem({
+        account_id: acct.id,
+        source: 'chat-feed',
+        part: 'messages',
+        external_id: 'm-jordan',
+        sender_identity_id: jordanIdent.id,
+        media_kind: 'email',
+        message_kind: 'message',
+        title: 'Coffee',
+        body_text: 'See you tomorrow',
+        body_hash: 'h-jordan',
+        authored_at: now - 1000,
+        saved_at: now - 1000,
+        extract_status: 'ready',
+      });
+
+      const scope = createPrivateReadScope('fold-filter-test');
+      // Diacritic-folded person, author, conversation_query, and searchNames
+      const byJayPerson = await store.listItems(scope, {
+        filter: { person: 'Jayada' },
+        limit: 10,
+      });
+      expect(byJayPerson.items.map((i) => i.id)).toEqual([mJay.item_id]);
+
+      const byJayConv = await store.listItems(scope, {
+        filter: { conversation_query: 'Jayada' },
+        limit: 10,
+      });
+      expect(byJayConv.items.map((i) => i.id)).toEqual([mJay.item_id]);
+
+      const byJayNames = await store.searchNames(scope, 'Jayada', 10, ['person', 'conversation']);
+      expect(byJayNames.some((c) => c.title === 'Dr. Jayadā Stadelmann')).toBe(true);
+
+      // Multi-word partial name ("Carlos Rivera" -> "Carlos Rivera Morales")
+      const byCarlosPerson = await store.listItems(scope, {
+        filter: { person: 'Carlos Rivera' },
+        limit: 10,
+      });
+      expect(byCarlosPerson.items.map((i) => i.id)).toEqual([mCarlos.item_id]);
+
+      const byCarlosAuthor = await store.listItems(scope, {
+        filter: { author: 'Carlos Rivera' },
+        limit: 10,
+      });
+      expect(byCarlosAuthor.items.map((i) => i.id)).toEqual([mCarlos.item_id]);
+
+      // Word-boundary guard: "Dan" must NOT match "Jordan Reed"
+      const byDan = await store.listItems(scope, {
+        filter: { person: 'Dan' },
+        limit: 10,
+      });
+      expect(byDan.items).toEqual([]);
+    });
+  });
+
+  test('nextPendingWork embed supports per-source scoping so older sources do not starve behind newer backfills', async () => {
+    await withTempStore(async (store) => {
+      const now = Date.now();
+      const chatAcct = await store.upsertAccount({
+        source: 'chat-feed',
+        part: 'messages',
+        external_account_id: 'u-chat',
+        display_name: 'Chat',
+      });
+      const hlAcct = await store.upsertAccount({
+        source: 'highlights-feed',
+        part: 'highlights',
+        external_account_id: 'u-hl',
+        display_name: 'Highlights',
+      });
+      await store.setActiveIndexVersion('test-idx-v1');
+      await store.upsertItem({
+        account_id: chatAcct.id,
+        source: 'chat-feed',
+        part: 'messages',
+        external_id: 'chat-new',
+        media_kind: 'text',
+        body_text: 'Brand new chat message',
+        body_hash: 'hc-1',
+        authored_at: now,
+        saved_at: now,
+        extract_status: 'ready',
+      });
+      const olderHl = await store.upsertItem({
+        account_id: hlAcct.id,
+        source: 'highlights-feed',
+        part: 'highlights',
+        external_id: 'hl-old',
+        media_kind: 'bookmark',
+        title: 'Classic Book',
+        body_text: 'Important older highlight',
+        body_hash: 'hh-1',
+        authored_at: now - 86_400_000 * 30,
+        saved_at: now,
+        extract_status: 'ready',
+      });
+
+      const unscoped = await store.nextPendingWork('embed', { limit: 1, now_ms: now });
+      expect(unscoped[0]?.source).toBe('chat-feed');
+
+      const scoped = await store.nextPendingWork('embed', {
+        limit: 1,
+        now_ms: now,
+        source: 'highlights-feed',
+      });
+      expect(scoped.map((r) => r.item_id)).toEqual([olderHl.item_id]);
+    });
+  });
 });

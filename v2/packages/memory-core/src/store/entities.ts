@@ -772,42 +772,56 @@ export function createStoreEntities(
         if (out.length >= limit) return out;
       }
       const fetchLimit = limit + seen.size;
+      const sourceFilter = opts.source?.trim();
       const rows =
-        stage === 'embed'
+        stage === 'embed' && sourceFilter
           ? db
               .prepare(
-                `WITH cand(item_id, sort_ts) AS (
-                   SELECT item_id, sort_ts FROM (
-                     SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_now
-                     WHERE stage = 'embed' AND parked = 0 AND ready_at = 0
-                     ORDER BY sort_ts DESC, item_id DESC LIMIT ?
-                   )
-                   UNION
-                   SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_retry
-                   WHERE stage = 'embed' AND parked = 0 AND ready_at > 0 AND ready_at <= ?
-                   UNION
-                   SELECT item_id, sort_ts FROM (
-                     SELECT item_id, sort_ts FROM embed_rechunk_owed INDEXED BY idx_embed_rechunk_owed_now
-                     WHERE parked = 0 AND ready_at = 0
-                     ORDER BY sort_ts DESC, item_id DESC LIMIT ?
-                   )
-                   UNION
-                   SELECT item_id, sort_ts FROM embed_rechunk_owed INDEXED BY idx_embed_rechunk_owed_retry
-                   WHERE parked = 0 AND ready_at > 0 AND ready_at <= ?
-                 )
-                 SELECT ${cols} FROM cand JOIN items i ON i.id = cand.item_id
-                 ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
-                'queue_embed',
+                `SELECT ${cols}
+                   FROM items i INDEXED BY idx_items_source_authored_dated
+                   JOIN work_owed w ON w.stage = 'embed' AND w.item_id = i.id
+                  WHERE i.source = ? AND i.status = 'live' AND i.tier != ${LEVEL_SECRET}
+                    AND w.parked = 0 AND w.ready_at <= ?
+                  ORDER BY (i.authored_at IS NULL) ASC, COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC
+                  LIMIT ?`,
+                'queue_embed_by_source',
               )
-              .all<Record<string, unknown>>(
-                fetchLimit,
-                fetchLimit,
-                opts.now_ms,
-                fetchLimit,
-                opts.now_ms,
-                fetchLimit,
-              )
-          : db
+              .all<Record<string, unknown>>(fetchLimit, sourceFilter, opts.now_ms, fetchLimit)
+          : stage === 'embed'
+            ? db
+                .prepare(
+                  `WITH cand(item_id, sort_ts) AS (
+                     SELECT item_id, sort_ts FROM (
+                       SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_now
+                       WHERE stage = 'embed' AND parked = 0 AND ready_at = 0
+                       ORDER BY sort_ts DESC, item_id DESC LIMIT ?
+                     )
+                     UNION
+                     SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_retry
+                     WHERE stage = 'embed' AND parked = 0 AND ready_at > 0 AND ready_at <= ?
+                     UNION
+                     SELECT item_id, sort_ts FROM (
+                       SELECT item_id, sort_ts FROM embed_rechunk_owed INDEXED BY idx_embed_rechunk_owed_now
+                       WHERE parked = 0 AND ready_at = 0
+                       ORDER BY sort_ts DESC, item_id DESC LIMIT ?
+                     )
+                     UNION
+                     SELECT item_id, sort_ts FROM embed_rechunk_owed INDEXED BY idx_embed_rechunk_owed_retry
+                     WHERE parked = 0 AND ready_at > 0 AND ready_at <= ?
+                   )
+                   SELECT ${cols} FROM cand JOIN items i ON i.id = cand.item_id
+                   ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
+                  'queue_embed',
+                )
+                .all<Record<string, unknown>>(
+                  fetchLimit,
+                  fetchLimit,
+                  opts.now_ms,
+                  fetchLimit,
+                  opts.now_ms,
+                  fetchLimit,
+                )
+            : db
               .prepare(
                 `WITH cand(item_id, sort_ts) AS (
                    SELECT item_id, sort_ts FROM (

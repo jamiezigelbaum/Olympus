@@ -42,6 +42,7 @@ import {
   buildTrigramQuery,
   escapeLike,
   expandSearchNameKinds,
+  foldSearchText,
   placeholders,
   type BuiltFilter,
 } from './filters.ts';
@@ -709,6 +710,7 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
         ? `AND ne.entity_kind IN (${placeholders(entityKinds.length)})`
         : '';
       const kindParams: SqlParam[] = entityKinds ?? [];
+      const folded = foldSearchText(trimmed);
       let rows = tri
         ? db
             .prepare(
@@ -723,12 +725,12 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
             .prepare(
               `SELECT ne.entity_kind, ne.target_id, ne.name, ne.source, ne.detail
                FROM names_fts_entries ne
-               WHERE LOWER(ne.name) LIKE ? ESCAPE '\\' ${kindSql} LIMIT ?`,
+               WHERE fold_text(ne.name) LIKE ? ESCAPE '\\' ${kindSql} LIMIT ?`,
               'read_names_like',
             )
             .all<NameRow>(
               fetchLimit,
-              `%${escapeLike(trimmed.toLowerCase())}%`,
+              `%${escapeLike(folded)}%`,
               ...kindParams,
               fetchLimit,
             );
@@ -748,6 +750,27 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
             )
             .all<NameRow>(fetchLimit, tokenMatch, ...kindParams, fetchLimit);
         }
+      }
+      if (rows.length === 0 && folded.length > 0) {
+        const foldedTokens = [
+          ...new Set((folded.match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => t.length >= 2)),
+        ].slice(0, 6);
+        const foldWhere =
+          foldedTokens.length >= 2
+            ? `(${foldedTokens.map(() => `fold_text(ne.name) LIKE ? ESCAPE '\\'`).join(' AND ')})`
+            : `fold_text(ne.name) LIKE ? ESCAPE '\\'`;
+        const foldParams: SqlParam[] =
+          foldedTokens.length >= 2
+            ? foldedTokens.map((t) => `%${escapeLike(t)}%`)
+            : [`%${escapeLike(folded)}%`];
+        rows = db
+          .prepare(
+            `SELECT ne.entity_kind, ne.target_id, ne.name, ne.source, ne.detail
+             FROM names_fts_entries ne
+             WHERE ${foldWhere} ${kindSql} LIMIT ?`,
+            'read_names_fold',
+          )
+          .all<NameRow>(fetchLimit, ...foldParams, ...kindParams, fetchLimit);
       }
 
       const seen = new Set<string>();

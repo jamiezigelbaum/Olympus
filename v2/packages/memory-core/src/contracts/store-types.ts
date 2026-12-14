@@ -510,6 +510,7 @@ export interface NextPendingWorkOptions {
   readonly limit: number;
   readonly now_ms: number;
   readonly priority_item_ids?: readonly string[];
+  readonly source?: string;
 }
 
 export interface PendingWorkItem {

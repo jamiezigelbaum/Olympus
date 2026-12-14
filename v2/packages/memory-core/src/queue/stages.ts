@@ -37,6 +37,7 @@ export interface StageContext {
   readonly recordFailure: (itemId: string, stage: WorkStage, err: unknown) => Promise<void>;
   readonly onPreempted: () => void;
   readonly batchLimit?: () => number;
+  readonly pickNextEmbedPending?: (limit: number) => Promise<readonly { readonly item_id: string }[]>;
 }
 
 export async function loadPending(
@@ -182,7 +183,23 @@ const BACKGROUND_EMBED_SLICE = 1; // number-ok: 1 chunk per background embed cal
 const EMBED_BATCH_MAX_ITEMS = 1; // number-ok: 1 item per CPU-bound embed turn so extract and search stay responsive
 
 export async function runEmbedStage(ctx: StageContext): Promise<boolean> {
-  const items: WorkerEmbedItem[] = (await loadPending(ctx, 'embed', EMBED_BATCH_MAX_ITEMS))
+  const pendingEmbed = ctx.pickNextEmbedPending
+    ? await ctx.pickNextEmbedPending(EMBED_BATCH_MAX_ITEMS)
+    : null;
+  const loadedEmbed =
+    pendingEmbed !== null
+      ? pendingEmbed.length > 0
+        ? orderByParent(
+            await ctx.store.getItems(
+              ctx.elevatedScope,
+              pendingEmbed.map((p) => p.item_id),
+            ),
+            (i) => i.id,
+            (i) => i.parent_item_id,
+          )
+        : []
+      : await loadPending(ctx, 'embed', EMBED_BATCH_MAX_ITEMS);
+  const items: WorkerEmbedItem[] = loadedEmbed
     .filter(
       (i) =>
         i.status === 'live' &&

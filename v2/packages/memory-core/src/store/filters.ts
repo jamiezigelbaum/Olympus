@@ -110,13 +110,41 @@ function folderSubtreeItemPredicate(folder: string, itemAlias: string): SqlPredi
 }
 
 const MAX_CONV_QUERY_TOKENS = 8; // number-ok: bounded token-match clauses
+const MAX_PERSON_QUERY_TOKENS = 6; // number-ok: bounded person display-name word tokens
+
+function foldedWordsExpr(colExpr: string): string {
+  // Normalize common punctuation into spaces so word-boundary LIKE ('% token %')
+  // matches "Vd. Jayadā Stadelmann" -> "jayada" and "Daniel Polo Zamorano" -> "daniel"+"polo"
+  // without false positives like "dan" matching "jordan".
+  return `(' ' || replace(replace(replace(replace(replace(replace(replace(fold_text(${colExpr}), '.', ' '), '-', ' '), '_', ' '), ',', ' '), '/', ' '), '(', ' '), ')', ' ') || ' ')`;
+}
+
+function personDisplayMatchPredicate(colExpr: string, rawQuery: string): SqlPredicate {
+  const folded = foldSearchText(rawQuery.trim());
+  const tokens = [
+    ...new Set((folded.match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => t.length >= 2)),
+  ].slice(0, MAX_PERSON_QUERY_TOKENS);
+  if (tokens.length === 0 || folded.includes('@') || /^\+?\d[\d\s\-()]+$/.test(folded)) {
+    return {
+      clause: `fold_text(${colExpr}) = ?`,
+      params: [folded],
+    };
+  }
+  const wordsExpr = foldedWordsExpr(colExpr);
+  const tokenSql = tokens.map(() => `${wordsExpr} LIKE ? ESCAPE '\\'`).join(' AND ');
+  return {
+    clause: `(fold_text(${colExpr}) = ? OR (${tokenSql}))`,
+    params: [folded, ...tokens.map((t) => `% ${escapeLike(t)} %`)],
+  };
+}
 
 export function conversationQueryPredicate(rawQuery: string, alias = 'cq'): SqlPredicate | null {
   const q = rawQuery.trim();
   if (!q) return null;
-  const like = `%${escapeLike(q.toLowerCase())}%`;
+  const folded = foldSearchText(q);
+  const like = `%${escapeLike(folded)}%`;
   const tri = buildTrigramQuery(q);
-  const branches: string[] = [`LOWER(${alias}.title) LIKE ? ESCAPE '\\'`];
+  const branches: string[] = [`fold_text(${alias}.title) LIKE ? ESCAPE '\\'`];
   const params: SqlParam[] = [like];
   if (tri) {
     branches.push(
@@ -124,12 +152,13 @@ export function conversationQueryPredicate(rawQuery: string, alias = 'cq'): SqlP
     );
     params.push(tri);
   }
-  const tokens = [...new Set((q.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => t.length >= 2))].slice(
-    0,
-    MAX_CONV_QUERY_TOKENS,
-  );
+  const tokens = [
+    ...new Set((folded.match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => t.length >= 2)),
+  ].slice(0, MAX_CONV_QUERY_TOKENS);
   if (tokens.length >= 2) {
-    branches.push(`(${tokens.map(() => `LOWER(${alias}.title) LIKE ? ESCAPE '\\'`).join(' AND ')})`);
+    branches.push(
+      `(${tokens.map(() => `fold_text(${alias}.title) LIKE ? ESCAPE '\\'`).join(' AND ')})`,
+    );
     for (const tok of tokens) params.push(`%${escapeLike(tok)}%`);
   }
   return {
@@ -216,13 +245,16 @@ export function buildItemFilterSql(filter?: ItemFilter, alias = 'i'): BuiltFilte
 
   if (filter.person !== undefined) {
     const p = filter.person;
+    const pFolded = foldSearchText(p.trim());
+    const perName = personDisplayMatchPredicate('per.display_name', p);
+    const pidName = personDisplayMatchPredicate("COALESCE(pid.display_name, '')", p);
     clauses.push(
       `${alias}.id IN (` +
         `WITH matched_p(id) AS MATERIALIZED (` +
-        `SELECT per.id FROM people per WHERE per.id = ? OR LOWER(per.display_name) = LOWER(?) ` +
+        `SELECT per.id FROM people per WHERE per.id = ? OR ${perName.clause} ` +
         `UNION ` +
         `SELECT pid.person_id FROM identities pid JOIN people sp ON sp.id = pid.person_id ` +
-        `WHERE LOWER(COALESCE(pid.display_name, '')) = LOWER(?) OR LOWER(pid.value_norm) = LOWER(?)` +
+        `WHERE ${pidName.clause} OR fold_text(pid.value_norm) = ?` +
         `), matched_sid(id) AS MATERIALIZED (` +
         `SELECT sid.id FROM matched_p mp CROSS JOIN identities sid ON sid.person_id = mp.id` +
         `) ` +
@@ -232,21 +264,26 @@ export function buildItemFilterSql(filter?: ItemFilter, alias = 'i'): BuiltFilte
         `WHERE i2.status = 'live' AND i2.tier != ?` +
         `)`,
     );
-    params.push(p, p, p, p, LEVEL_SECRET);
+    params.push(p, ...perName.params, ...pidName.params, pFolded, LEVEL_SECRET);
   }
   if (filter.author !== undefined) {
     const a = filter.author;
+    const aFolded = foldSearchText(a.trim());
+    const perName = personDisplayMatchPredicate('per.display_name', a);
+    const pidName = personDisplayMatchPredicate("COALESCE(pid.display_name, '')", a);
+    const spName = personDisplayMatchPredicate('sp.display_name', a);
+    const sidName = personDisplayMatchPredicate("COALESCE(sid.display_name, '')", a);
     clauses.push(
       `${alias}.id IN (` +
         `WITH matched_p(id) AS MATERIALIZED (` +
-        `SELECT per.id FROM people per WHERE per.id = ? OR LOWER(per.display_name) = LOWER(?) ` +
+        `SELECT per.id FROM people per WHERE per.id = ? OR ${perName.clause} ` +
         `UNION ` +
         `SELECT pid.person_id FROM identities pid JOIN people sp ON sp.id = pid.person_id ` +
-        `WHERE LOWER(COALESCE(pid.display_name, '')) = LOWER(?) OR LOWER(pid.value_norm) = LOWER(?)` +
+        `WHERE ${pidName.clause} OR fold_text(pid.value_norm) = ?` +
         `), matched_sid(id) AS MATERIALIZED (` +
         `SELECT sid.id FROM identities sid JOIN people sp ON sp.id = sid.person_id ` +
-        `WHERE sid.id = ? OR sp.id = ? OR LOWER(sp.display_name) = LOWER(?) ` +
-        `OR LOWER(COALESCE(sid.display_name, '')) = LOWER(?) OR LOWER(sid.value_norm) = LOWER(?)` +
+        `WHERE sid.id = ? OR sp.id = ? OR ${spName.clause} ` +
+        `OR ${sidName.clause} OR fold_text(sid.value_norm) = ?` +
         `) ` +
         `SELECT i2.id FROM matched_sid ms CROSS JOIN items i2 ON i2.sender_identity_id = ms.id ` +
         `WHERE i2.status = 'live' AND i2.tier != ? ` +
@@ -255,7 +292,18 @@ export function buildItemFilterSql(filter?: ItemFilter, alias = 'i'): BuiltFilte
         `WHERE ip.role = 'sender'` +
         `)`,
     );
-    params.push(a, a, a, a, a, a, a, a, a, LEVEL_SECRET);
+    params.push(
+      a,
+      ...perName.params,
+      ...pidName.params,
+      aFolded,
+      a,
+      a,
+      ...spName.params,
+      ...sidName.params,
+      aFolded,
+      LEVEL_SECRET,
+    );
   }
   if (filter.from_me !== undefined) {
     clauses.push(`${alias}.is_from_me = ?`);

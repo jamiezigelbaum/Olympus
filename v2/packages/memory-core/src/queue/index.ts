@@ -427,6 +427,43 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
 
   const localStageList = [runScreenStage, runPrepareStage, runEmbedStage] as const;
 
+  // Fair cross-source round-robin for background embed so smaller/older sources (e.g. bookmarks,
+  // highlights) embed alongside large chat/email backfills instead of starving behind sort_ts DESC.
+  const EMBED_SOURCES_TTL_MS = 60_000; // number-ok: 60s refresh for active embed source list
+  const EMBED_EMPTY_COOLDOWN_MS = 60_000; // number-ok: 60s skip cooldown for sources with 0 pending embeds
+  let embedSourcesCache: { readonly at: number; readonly sources: readonly string[] } | null = null;
+  let embedRrCursor = 0;
+  const embedEmptyUntil = new Map<string, number>();
+
+  async function pickNextEmbedPending(
+    limit: number,
+  ): Promise<readonly { readonly item_id: string }[]> {
+    const now = nowMs();
+    if (!embedSourcesCache || now - embedSourcesCache.at >= EMBED_SOURCES_TTL_MS) {
+      const accounts = await deps.store.listAccounts();
+      const sources = [...new Set(accounts.map((a) => a.source))].sort();
+      embedSourcesCache = { at: now, sources };
+    }
+    const sources = embedSourcesCache.sources;
+    if (sources.length > 1) {
+      for (let i = 0; i < sources.length; i += 1) {
+        const idx = (embedRrCursor + i) % sources.length;
+        const src = sources[idx]!;
+        const coolUntil = embedEmptyUntil.get(src) ?? 0;
+        if (coolUntil > now) continue;
+        const rows = await deps.store.nextPendingWork('embed', {
+          limit,
+          now_ms: now,
+          source: src,
+        });
+        embedRrCursor = (idx + 1) % sources.length;
+        if (rows.length > 0) return rows;
+        embedEmptyUntil.set(src, now + EMBED_EMPTY_COOLDOWN_MS);
+      }
+    }
+    return deps.store.nextPendingWork('embed', { limit, now_ms: now });
+  }
+
   const makeStageContext = (signal: AbortSignal): StageContext => ({
     ...deps,
     limits,
@@ -443,6 +480,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       preemptedCount += 1;
     },
     batchLimit: () => currentBatchLimit,
+    pickNextEmbedPending,
   });
 
   const sleepPaced = (ms: number, signal: AbortSignal): Promise<void> =>
