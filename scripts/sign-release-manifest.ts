@@ -12,7 +12,7 @@
  * https://olympusplugin.ai/install.sh.release.json): the release version, the
  * installer's SHA-256 and size, and those of every file it downloads, signed
  * with the release key (Ed25519). The engine checks it against the public key
- * in src/core/release-signing.ts before it runs an installer.
+ * in v1-archive:src/core/release-signing.ts before it runs an installer.
  *
  * The private key comes only from the operator: a PKCS#8 PEM file named by
  * --key-file or OLYMPUS_RELEASE_SIGNING_KEY_FILE, or the PEM itself in
@@ -32,7 +32,7 @@ import { fileURLToPath } from 'node:url';
 import {
   checkInstallerAgainstManifest, RELEASE_SIGNATURE_CONTEXT, RELEASE_SIGNING_PUBLIC_KEY, releaseManifestFor, releasePublicKey,
   SIGNED_RELEASE_SCHEMA, verifySignedReleaseManifest, type ReleasePlatform,
-} from '../src/core/release-signing.ts';
+} from './release-signing.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 export const SIGNED_INSTALLERS: Record<string, ReleasePlatform> = { 'install.sh': 'darwin-arm64', 'install-linux.sh': 'linux-x64' };
@@ -67,7 +67,7 @@ export function signInstaller(installerPath: string, privateKey: KeyObject, ...g
   // An explicit undefined means no key (tests, a caller with none); only an omitted argument means the shipped key.
   const shippedPublicKey = given.length ? given[0] : RELEASE_SIGNING_PUBLIC_KEY;
   const shipped = releasePublicKey(shippedPublicKey);
-  if (!shipped) throw new Error('The engine ships no release public key yet (src/core/release-signing.ts RELEASE_SIGNING_PUBLIC_KEY). Put the output of --public-key there first, in a release the users already run.');
+  if (!shipped) throw new Error('The engine ships no release public key yet (v1-archive:src/core/release-signing.ts RELEASE_SIGNING_PUBLIC_KEY). Put the output of --public-key there first, in a release the users already run.');
   if (publicKeyPem(privateKey) !== shipped.export({ type: 'spki', format: 'pem' }).toString()) {
     throw new Error('This private key is not the release key the engine ships; the engine would refuse what it signs.');
   }

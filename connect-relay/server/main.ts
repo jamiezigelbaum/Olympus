@@ -18,7 +18,7 @@
  *   RELAY_ADMIN_SOCKET    default <registry dir>/admin.sock
  *   RELAY_USAGE_PATH      daily usage totals, default <registry dir>/usage.json (server/usage.ts)
  *   RELAY_LEGACY_AUTH     `off` closes the legacy signature window (default on;
- *                         docs/design/chatgpt-plugin.md, "Relay protocol compatibility")
+ *                         v1-archive:docs/design/chatgpt-plugin.md, "Relay protocol compatibility")
  *
  * `main.ts admin <status|usage|revoke|restore|internal|external> ...` runs the operator command
  * instead of the relay (server/admin.ts), so the compiled binary carries both.

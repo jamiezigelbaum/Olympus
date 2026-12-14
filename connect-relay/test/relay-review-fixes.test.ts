@@ -26,7 +26,7 @@ import { AUTHENTICATED_RESPONSE_HEADER, mintCredential } from '../shared/tokens.
 import type { RelayLimits } from '../server/limits.ts';
 import { FileInstallRegistry, MemoryInstallRegistry } from '../server/registry.ts';
 import { startRelay, type RelayHandle } from '../server/relay.ts';
-import { createChatGptHandoffHandler, createChatGptHandoffs } from '../../src/workers/chatgpt/handoff.ts';
+import { createChatGptHandoffHandler, createChatGptHandoffs } from './helpers/handoff.ts';
 
 setDefaultTimeout(20_000);
 

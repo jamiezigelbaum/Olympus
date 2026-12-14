@@ -2,7 +2,7 @@
  * The private-answer fetch path, shared by the relay (which routes it and
  * answers CORS) and the engine (which serves it). No key material and no
  * crypto live here: the relay never needs either. See
- * docs/design/chatgpt-plugin.md, "Private answer panel".
+ * v1-archive:docs/design/chatgpt-plugin.md, "Private answer panel".
  *
  *   POST https://<relay>/private/oly2p.<installId>.<secret>
  *   Content-Type: application/json
@@ -19,7 +19,7 @@
  *   POST https://<relay>/private/oly2p.<installId>.<secret>/ask
  *   {"v":1,"publicKey":"<panel key>","iv":"…","ciphertext":"…"}   → 202
  *   (a private question sealed to the engine's job key; the relay forwards
- *   ciphertext it holds no key for; src/workers/chatgpt/private-question-contract.ts)
+ *   ciphertext it holds no key for; v1-archive:src/workers/chatgpt/private-question-contract.ts)
  *
  * The panel (a ChatGPT widget) calls it with `fetch`, so the browser sends an
  * Origin and preflights the JSON POST. Only the ChatGPT widget sandbox

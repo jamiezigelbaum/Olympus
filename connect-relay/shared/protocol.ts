@@ -24,7 +24,7 @@ import type { RequestLogEntry } from './request-log.ts';
  * advertised no scheme rejects that signature, the install retries at once
  * with scheme 2 (a relay from before the binding). A current relay accepts
  * scheme 3 always, and scheme 2 from installs it already knows only while
- * its legacy window is open (`acceptLegacyAuth`; docs/design/chatgpt-plugin.md,
+ * its legacy window is open (`acceptLegacyAuth`; v1-archive:docs/design/chatgpt-plugin.md,
  * "Relay protocol compatibility"). A registration proof of work is required
  * only for an install id the relay has never registered.
  *

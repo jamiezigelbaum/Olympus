@@ -30,7 +30,7 @@ export interface BridgeOptions {
   readonly demo?: boolean;
 }
 
-/** The pinned apps' names by client id (src/workers/remote-oauth/pinned-clients.ts); anything else is unnamed. */
+/** The pinned apps' names by client id (v1-archive:src/workers/remote-oauth/pinned-clients.ts); anything else is unnamed. */
 export function bridgeAppName(clientId: string | null): string | undefined {
   if (clientId === null) return undefined;
   if (/^https:\/\/chatgpt\.com\/oauth\/(?:[A-Za-z0-9_-]{1,128}\/)?client\.json$/.test(clientId)) return 'ChatGPT';

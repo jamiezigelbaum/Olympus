@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.5.0 - Unreleased
+## 1.5.0 - 2026-12-09
 
 Olympus 1.5 is the last feature release of Olympus. After it, Olympus gets security fixes only.
 
@@ -9,6 +9,9 @@ Olympus 1.5 is the last feature release of Olympus. After it, Olympus gets secur
 - **Pick several notebooks or folders at once.** The Evernote notebook picker and the folder pickers have checkboxes, a filter, Select all, Select none and one Save.
 - **Model downloads don't hang.** A download that stops sending data is retried and resumes where it stopped, the file is checked when it finishes, and a failed download has Try again on the dashboard. When you update, the new private model is downloaded before Olympus switches to the new version.
 - **Better answers.** The private model reads more per answer, including several files for one question and the right passage inside a long file; chats bring in the neighbouring messages; and a weak first search gets a follow-up.
+- **Set a whole source as Private yourself.** A privacy rule can now cover a source, and Olympus rechecks items when you lower one.
+- **Answers find recent things and read whole items.** Questions about what was saved or said lately search by date as well as by words; an answer can read a whole long item when an excerpt isn't enough, and its citations line up with what it says. Voice notes keep their titles, X bookmarks their save dates, and WhatsApp groups their names.
+- **Calmer Home and Sources.** A source that is caught up shows as caught up, without warnings for files that are only waiting.
 - **A failed update is undone safely**, and Olympus no longer stalls the dashboard or drops work because a clock ran out.
 - Claude: after this update, Claude may ask once more before it uses Olympus's answer tool. Choose Always allow again and it stays allowed.
 
@@ -18,6 +21,9 @@ Known issues in 1.5:
 - After you unpair WhatsApp or Telegram, Olympus restarts its background service once.
 - A WhatsApp contact you renamed may still show its older name in answers.
 - The Evernote picker still says "folders" where it means notebooks.
+- In ChatGPT, a slow Private answer's panel gives up after 2 minutes; Try again opens the finished answer.
+- On Linux, some setup text still says "Mac" and "up to a minute".
+- The small built-in private model can miss a fact that a larger model finds.
 
 - **After updating from 1.4.x, run `olympus dashboard` once to unlock the dashboard.** A browser that last opened 1.4.x shows "Dashboard controls are locked" until then: the dashboard now also needs a per-browser unlock key, so a server on another port of this computer can't use the owner's cookie (#1187).
 

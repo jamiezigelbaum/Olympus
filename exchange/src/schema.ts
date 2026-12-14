@@ -1,7 +1,7 @@
 /**
  * Strict request schemas for the Google token-exchange endpoint.
  *
- * The endpoint is a public API (docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md, "Threat
+ * The endpoint is a public API (v1-archive:docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md, "Threat
  * model"): anyone who can reach it can send it a request, so every field is
  * validated for shape and bound before anything touches Google. An unknown
  * field refuses the whole request rather than being silently dropped — a
@@ -34,7 +34,7 @@ const PRINTABLE_ASCII = /^[\x21-\x7E]+$/;
 const CODE_VERIFIER_PATTERN = /^[A-Za-z0-9._~-]{43,128}$/;
 
 const MAX_CODE_LENGTH = 2048;
-// Matches the relay's own cap (docs/ops/OAUTH_RELAY.md, "State format") — a
+// Matches the relay's own cap (v1-archive:docs/ops/OAUTH_RELAY.md, "State format") — a
 // state longer than this was never minted by this system either.
 const MAX_STATE_LENGTH = 2048;
 const MAX_REDIRECT_URI_LENGTH = 2048;

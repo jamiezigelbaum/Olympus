@@ -3,7 +3,7 @@
  * ChatGPT, Claude, Grok, and Grok Bot or Cursor.
  *
  * Every engine pins these clients by their client metadata document URLs
- * (src/workers/remote-oauth/pinned-clients.ts), and each normally names its
+ * (v1-archive:src/workers/remote-oauth/pinned-clients.ts), and each normally names its
  * own (CIMD). Some hosts register instead: the OpenAI plugin portal's Connect
  * does not complete without a client it registered (2026-10-11), Grok's
  * connectors register (server logs, Aug-Sep 2026), and Claude registers when
@@ -49,7 +49,7 @@ const STABLE_CLIENT_ID = `${CHATGPT_ORIGIN}/oauth/client.json`;
 // Same callback id shape as the engine's pinned-clients.ts.
 const CALLBACK_REDIRECT = /^https:\/\/chatgpt\.com\/connector\/oauth\/([A-Za-z0-9_-]{1,128})$/;
 // The same ids and return addresses as the engine's pinned-clients.ts
-// (test/remote-oauth.test.ts holds the two equal).
+// (v1-archive:test/remote-oauth.test.ts holds the two equal).
 const CLAUDE = { clientId: 'https://claude.ai/oauth/mcp-oauth-client-metadata', clientName: 'Claude' } as const;
 const GROK = { clientId: 'https://grok.com/oauth/mcp-client.json', clientName: 'Grok' } as const;
 const CURSOR = { clientId: 'https://cursor.com/oauth/mcp-client.json', clientName: 'Grok Bot or Cursor' } as const;

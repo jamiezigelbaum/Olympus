@@ -30,7 +30,7 @@ export interface RelayLimits {
    * Migration window: accept the pre-binding signature (scheme 2) from an
    * install this relay already knows (registered, or registered before and
    * expired). New registrations always need scheme 3. On by default until
-   * the sunset in docs/design/chatgpt-plugin.md ("Relay protocol
+   * the sunset in v1-archive:docs/design/chatgpt-plugin.md ("Relay protocol
    * compatibility"); `RELAY_LEGACY_AUTH=off` closes it.
    */
   readonly acceptLegacyAuth: boolean;

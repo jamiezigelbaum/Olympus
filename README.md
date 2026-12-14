@@ -238,7 +238,7 @@ computer**, marked **Not sent to ChatGPT**.
 
 Your computer needs to be awake and online. The panel runs inside ChatGPT's page,
 so it relies on the panel code ChatGPT loads; the
-[design](https://github.com/jamiezigelbaum/Olympus/blob/main/docs/design/chatgpt-plugin.md#who-can-read-the-answer) states that
+[design](https://github.com/jamiezigelbaum/Olympus/blob/v1.5.0/docs/design/chatgpt-plugin.md#who-can-read-the-answer) states that
 limit plainly.
 
 ### What ChatGPT can and can't see
@@ -268,8 +268,8 @@ ChatGPT **can't** see:
 The relay at `mcp.olympusplugin.ai` passes ChatGPT's requests to your computer. It
 stores and logs no questions, answers or tokens, but like any HTTPS service
 it handles them in transit. Full details: the
-[ChatGPT design](https://github.com/jamiezigelbaum/Olympus/blob/main/docs/design/chatgpt-plugin.md) and the
-[trust model](https://github.com/jamiezigelbaum/Olympus/blob/main/docs/TRUST_MODEL.md).
+[ChatGPT design](https://github.com/jamiezigelbaum/Olympus/blob/v1.5.0/docs/design/chatgpt-plugin.md) and the
+[trust model](https://github.com/jamiezigelbaum/Olympus/blob/v1.5.0/docs/TRUST_MODEL.md).
 
 ## Claude, Grok and other apps
 
@@ -381,7 +381,7 @@ Olympus uses **Personal** (ordinary personal and work content), **Private**
 Public tier on any new install, ChatGPT or OpenClaw, whichever posture you
 choose: anything that would have been Public is Personal. Installs made
 before 1.0 keep a **Public** tier. See the
-[tier mapping](https://github.com/jamiezigelbaum/Olympus/blob/main/docs/TRUST_MODEL.md#product-tier-names) for the unchanged
+[tier mapping](https://github.com/jamiezigelbaum/Olympus/blob/v1.5.0/docs/TRUST_MODEL.md#product-tier-names) for the unchanged
 storage identifiers.
 
 Four postures, chosen (and changeable) in setup — a config file, not a code
@@ -466,7 +466,7 @@ starting with the automatic download and existing-install checks. Its install
 command for a clean machine is:
 
 ```bash
-openclaw plugins install npm-pack:/absolute/path/to/olympus-1.4.4.tgz --force --accept-capabilities
+openclaw plugins install npm-pack:/absolute/path/to/olympus-1.5.0.tgz --force --accept-capabilities
 # On OpenClaw 2026.7.1, omit both flags for a clean install.
 # On newer hosts, --force also overwrites an existing plugin: check first.
 openclaw plugins enable olympus
@@ -830,7 +830,7 @@ hand goes through the `olympus` CLI. The whole agent tool surface is sixteen too
 `source_answer_result` (MCP and remote only), `source_index_status`, `source_index_search`, `source_watch_create`,
 `source_watches`, `source_watch_cancel`, `olympus_doctor`, `olympus_setup_status`, `ask_anonymously`, `archive_import`,
 `privacy_item_find`, `privacy_item_set` — declared in
-[`src/core/public-surface.ts`](src/core/public-surface.ts); Hermes over MCP sees
+[`src/core/public-surface.ts`](https://github.com/jamiezigelbaum/Olympus/blob/v1.5.0/src/core/public-surface.ts); Hermes over MCP sees
 the subset above, and worker bearer auth is enforced throughout.
 
 Operational note for connector-store corpora: a source with an account folder
@@ -869,11 +869,11 @@ bun run test:focus -- test/example.test.ts
 
 Use focused local proof while editing; GitHub requires each substantive CI lane
 and runs the complete suite in parallel before merge. See the canonical
-[engineering process](https://github.com/jamiezigelbaum/Olympus/blob/main/docs/ENGINEERING_PROCESS.md).
+[engineering process](https://github.com/jamiezigelbaum/Olympus/blob/v1.5.0/docs/ENGINEERING_PROCESS.md).
 
-Deep-dive docs: [contracts and architecture](https://github.com/jamiezigelbaum/Olympus/blob/main/docs/CONTRACTS.md) ·
-[trust model](https://github.com/jamiezigelbaum/Olympus/blob/main/docs/TRUST_MODEL.md) · [sovereignty config](https://github.com/jamiezigelbaum/Olympus/blob/main/docs/SOVEREIGNTY_CONFIG.md) ·
-[uninstall](https://github.com/jamiezigelbaum/Olympus/blob/main/docs/UNINSTALL.md)
+Deep-dive docs: [contracts and architecture](https://github.com/jamiezigelbaum/Olympus/blob/v1.5.0/docs/CONTRACTS.md) ·
+[trust model](https://github.com/jamiezigelbaum/Olympus/blob/v1.5.0/docs/TRUST_MODEL.md) · [sovereignty config](https://github.com/jamiezigelbaum/Olympus/blob/main/docs/SOVEREIGNTY_CONFIG.md) ·
+[uninstall](https://github.com/jamiezigelbaum/Olympus/blob/v1.5.0/docs/UNINSTALL.md)
 
 ## License
 

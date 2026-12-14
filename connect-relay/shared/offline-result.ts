@@ -1,16 +1,16 @@
 /**
  * What a tool call gets while its install is offline: one fixed result, the
  * same for every tool on both MCP endpoints, so an always-on agent backs off
- * and tries again later (docs/design/background-agents.md, section E). The
+ * and tries again later (v1-archive:docs/design/background-agents.md, section E). The
  * relay produces it (server/relay-mcp.ts); the engine's remote error schema
- * declares its shape (src/core/remote-result.ts), and a test holds the two
+ * declares its shape (v1-archive:src/core/remote-result.ts), and a test holds the two
  * together.
  *
  * "Last seen" is said coarsely: under an hour, then whole hours, then whole
  * days. It says nothing else about the install.
  */
 
-/** The remote error code of the offline result (src/core/remote-result.ts RemoteErrorCode). */
+/** The remote error code of the offline result (v1-archive:src/core/remote-result.ts RemoteErrorCode). */
 export const OFFLINE_ERROR_CODE = 'olympus_offline';
 /** How long an agent is asked to wait before trying again: the result's field and the HTTP Retry-After. */
 export const OFFLINE_RETRY_AFTER_SECONDS = 300;

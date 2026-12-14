@@ -10,7 +10,7 @@
  *   `_meta["mcp/www_authenticate"]`, which starts ChatGPT's account linking.
  *   Other tools also return an error.
  * - `mac_offline`: a routable credential for a registered install whose Mac
- *   has no live session (docs/design/background-agents.md, section E). The
+ *   has no live session (v1-archive:docs/design/background-agents.md, section E). The
  *   tool list is the one the credential's engine confirmed for it while
  *   online (server/surface-map.ts): ChatGPT's on the directory endpoint and
  *   for a credential mapped to ChatGPT, the remote list (the tools Claude,
@@ -24,9 +24,9 @@
  *   "this install exists and was last seen about this long ago".
  *
  * Both list the engine's ChatGPT tool set and serve the engine's own
- * dashboard bundle, from files scripts/build-chatgpt-relay-assets.ts generates
- * out of the engine source (the relay builds separately and imports nothing
- * from src); the remote list is generated the same way. Tool auth follows ChatGPT's per-tool `securitySchemes`
+ * dashboard bundle, from the frozen static files in connect-relay/server/generated/
+ * (captured from v1 at `v1-archive`; the relay builds separately and imports
+ * nothing outside connect-relay); the remote list is frozen the same way. Tool auth follows ChatGPT's per-tool `securitySchemes`
  * (developers.openai.com/plugins/build/auth): listing the protected tools to a
  * caller with no token is what lets ChatGPT's model pick one, and that tool's
  * `mcp/www_authenticate` error is the documented trigger for linking.

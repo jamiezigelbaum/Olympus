@@ -1,7 +1,7 @@
 /**
  * Olympus's Google token-exchange endpoint.
  *
- * Contract and threat model: docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md. In one
+ * Contract and threat model: v1-archive:docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md. In one
  * sentence: this is the smallest possible service that holds
  * `GOOGLE_CLIENT_SECRET` so the open-source Olympus worker never has to.
  *
@@ -72,7 +72,7 @@ const UPSTREAM_TIMEOUT_MS = 10_000;
 const DEFAULT_RATE_LIMIT_MAX = 20;
 const DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 60;
 
-// The one production relay URL (docs/ops/OAUTH_RELAY.md, "Hosting"). This is
+// The one production relay URL (v1-archive:docs/ops/OAUTH_RELAY.md, "Hosting"). This is
 // the only `redirect_uri` the publisher web client's authorization requests
 // ever use, so it is the sane default allowlist even before the owner sets
 // `ALLOWED_REDIRECT_URIS`.
@@ -154,7 +154,7 @@ async function handleExchange(request: Request, env: Env, deps: Deps): Promise<R
 
   // `state` is accepted and validated for shape, then never used again: this
   // endpoint holds no per-user key, so it cannot verify the relay state's
-  // HMAC signature. See docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md, "Why state
+  // HMAC signature. See v1-archive:docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md, "Why state
   // verification is not possible here". It is not forwarded to Google and
   // never logged.
 
@@ -215,7 +215,7 @@ function respondFromGoogle(outcome: GoogleUpstreamOutcome): Response {
     }
     return errorResponse(502, 'upstream_unreachable', 'Could not reach the Google token endpoint.');
   }
-  // Passed through unchanged (docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md): Google's
+  // Passed through unchanged (v1-archive:docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md): Google's
   // token response never contains this endpoint's own secret, so there is
   // nothing to redact. Headers are rebuilt from scratch rather than copied,
   // so nothing Google or an intermediary set (cookies, caching, infra
@@ -331,7 +331,7 @@ function errorResponse(status: number, error: string, message: string): Response
  * request body, a response body, a header value, an IP, or any field a caller
  * controls — an authorization code, a PKCE verifier, a refresh token, and the
  * relay `state` are all caller-controlled and all stay out of every log line
- * this module writes (docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md, "Hygiene").
+ * this module writes (v1-archive:docs/ops/GOOGLE_EXCHANGE_ENDPOINT.md, "Hygiene").
  */
 function logRequest(pathname: string, status: number, durationMs: number): void {
   console.log(JSON.stringify({ path: pathname, status, duration_ms: Math.round(durationMs) }));

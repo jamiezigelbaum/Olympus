@@ -5,7 +5,7 @@ import { DIRECTORY_MCP_PATH, type McpSurface } from '../shared/directory-tools.t
  * install shares one issuer and the same two protected resources (`/mcp`, and
  * the plugin directory's `/openai/mcp`), so these documents are
  * the same for all of them and must equal what an engine in relay mode
- * produces (`src/workers/remote-oauth/handler.ts`; test/remote-oauth.test.ts,
+ * produces (`v1-archive:src/workers/remote-oauth/handler.ts`; v1-archive:test/remote-oauth.test.ts,
  * "relay mode", holds the two equal).
  *
  * ChatGPT identifies itself with its client metadata document URL, which
@@ -115,7 +115,7 @@ export function metadataPreflight(): Response {
 
 /** RFC 6750 challenge with the RFC 9728 pointer that starts a client's authorization flow. */
 export function unauthorized(relay: RelayOrigin, error?: 'invalid_token', surface: McpSurface = 'default'): Response {
-  // Same shape as the engine's challenge (src/workers/remote-mcp.ts `unauthorized`).
+  // Same shape as the engine's challenge (v1-archive:src/workers/remote-mcp.ts `unauthorized`).
   const parts = ['realm="olympus"', `resource_metadata="${surfaceResource(relay, surface).protectedResourceMetadataUrl}"`];
   if (error) parts.push(`error="${error}"`, 'error_description="The connection token is not valid or has been revoked."');
   return new Response(JSON.stringify({ error: error ?? 'unauthorized' }), {

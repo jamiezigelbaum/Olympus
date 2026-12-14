@@ -1,17 +1,16 @@
 /**
  * Puts an Olympus release on the website, ready for site/deploy/deploy.sh.
  *
- *   bun scripts/publish-release-to-site.ts   (Olympus 1.0: the source-default beta.11 Desktop client)
- *   OLYMPUS_GOOGLE_PILOT_CLIENT_ID=<desktop client id>|none bun scripts/publish-release-to-site.ts
- *   bun scripts/publish-release-to-site.ts --artifact release-artifacts/olympus-<version>.tgz
- *   bun scripts/publish-release-to-site.ts --check
+ *   bun scripts/publish-release-to-site.ts --artifact release-artifacts/olympus-<version>.tgz (--whatsapp-bridge <bridge>-darwin-arm64 | --no-whatsapp-bridge) (--macos-helper <zip> | --no-macos-helper)
+ *   bun scripts/publish-release-to-site.ts --check [--version <semver>]
  *   bun scripts/publish-release-to-site.ts --pin-bun bun-darwin-aarch64.zip
- *   bun scripts/publish-release-to-site.ts --linux --artifact release-artifacts/olympus-<version>.tgz --whatsapp-bridge <bridge>-linux-x64
- *   bun scripts/publish-release-to-site.ts --linux --check
+ *   bun scripts/publish-release-to-site.ts --linux --artifact release-artifacts/olympus-<version>.tgz (--whatsapp-bridge <bridge>-linux-x64 | --no-whatsapp-bridge)
+ *   bun scripts/publish-release-to-site.ts --linux --check [--version <semver>]
  *   bun scripts/publish-release-to-site.ts --mac-local --artifact <olympus-<version>.tgz> --output <new dir>
  *
- * Builds the release tarball with scripts/release-artifact.ts (or takes the
- * one `--artifact` names), copies it to
+ * Takes a prebuilt release tarball (`--artifact`, built from the v1-archive
+ * tag for 1.x releases), derives the release version from its packaged
+ * `package/package.json`, copies it to
  * site/releases/<version>/olympus-<version>.tgz, and writes site/install.sh
  * from scripts/install-macos.sh with the tarball's version, SHA-256 and size
  * pinned. scripts/install-macos.sh is the one source of the installer; both
@@ -24,10 +23,11 @@
  * Run it with the archive from the pinned URL whenever the Bun pin changes.
  *
  * `--check` is what deploy.sh runs before publishing: site/install.sh must be
- * exactly the template rendered with its own pins, pin the version in
- * package.json, and name a tarball in site/releases/ with that SHA-256 and
- * size whose package is that version; site/uninstall.sh must be present.
- * Nothing is published that a fresh install would refuse.
+ * exactly the template rendered with its own pins and name a tarball in
+ * site/releases/ with that SHA-256 and size whose packaged version matches
+ * the installer pin (never compared to this checkout's 2.0 package.json);
+ * site/uninstall.sh must be present. Nothing is published that a fresh install
+ * would refuse.
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -35,7 +35,7 @@ import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, m
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { whatsappBridgeFileName } from '../src/core/whatsapp-bridge-name.ts';
+import { whatsappBridgeFileName } from './whatsapp-bridge-name.ts';
 
 export interface ReleasePins {
   version: string;
@@ -372,10 +372,18 @@ export function tarballPackage(path: string): { name?: string; version?: string 
   return JSON.parse(result.stdout) as { name?: string; version?: string };
 }
 
-export function sourceVersion(root: string): string {
-  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { version?: string };
-  if (!pkg.version) throw new Error('package.json has no version.');
-  return pkg.version;
+/** Validated release version derived from an olympus-<version>.tgz artifact. */
+export function releaseArtifactVersion(artifactPath: string): string {
+  const packaged = tarballPackage(artifactPath);
+  const version = packaged.version;
+  if (packaged.name !== 'olympus' || !version || !VERSION_PATTERN.test(version)) {
+    throw new Error(`${artifactPath} packages ${packaged.name}@${version}, not a valid olympus semver release.`);
+  }
+  const expectedName = `olympus-${version}.tgz`;
+  if (basename(artifactPath) !== expectedName) {
+    throw new Error(`${artifactPath} is not ${expectedName}, matching its packaged version ${version}.`);
+  }
+  return version;
 }
 
 /** On macOS verify the archive; elsewhere require the receipt from Mac verification. */
@@ -422,15 +430,8 @@ function verifyHelperArchive(path: string): void {
 /** Copy a tarball into site/releases and write site/install.sh pinned to it. */
 export function publishToSite(input: { root: string; artifact: string; bridge?: string; macosHelper?: string; macosHelperTeamId?: string }): ReleasePins & { tarball: string; installScript: string; bridge?: WhatsAppBridgePins } {
   if (!existsSync(input.artifact)) throw new Error(`${input.artifact} does not exist.`);
-  const version = sourceVersion(input.root);
+  const version = releaseArtifactVersion(input.artifact);
   const expectedName = `olympus-${version}.tgz`;
-  if (basename(input.artifact) !== expectedName) {
-    throw new Error(`${input.artifact} is not ${expectedName}, the tarball for package.json version ${version}.`);
-  }
-  const packaged = tarballPackage(input.artifact);
-  if (packaged.name !== 'olympus' || packaged.version !== version) {
-    throw new Error(`${input.artifact} packages ${packaged.name}@${packaged.version}, not olympus@${version}.`);
-  }
   const pins = { version, ...fileDigest(input.artifact) };
   const bridge = input.bridge ? bridgePinsFor(input.bridge, input.artifact) : undefined;
   if (input.macosHelperTeamId && input.macosHelperTeamId !== EXPECTED_HELPER_TEAM) throw new Error('The macOS helper team does not match the required team.');
@@ -492,15 +493,8 @@ function linuxQualificationProblem(pins: LinuxRuntimePins): string | undefined {
 /** Publish only the Linux installer and its shared immutable release asset. */
 export function publishLinuxToSite(input: { root: string; artifact: string; bridge?: string }): ReleasePins & { tarball: string; installScript: string; bridge?: WhatsAppBridgePins } {
   if (!existsSync(input.artifact)) throw new Error(`${input.artifact} does not exist.`);
-  const version = sourceVersion(input.root);
+  const version = releaseArtifactVersion(input.artifact);
   const expectedName = `olympus-${version}.tgz`;
-  if (basename(input.artifact) !== expectedName) {
-    throw new Error(`${input.artifact} is not ${expectedName}, the tarball for package.json version ${version}.`);
-  }
-  const packaged = tarballPackage(input.artifact);
-  if (packaged.name !== 'olympus' || packaged.version !== version) {
-    throw new Error(`${input.artifact} packages ${packaged.name}@${packaged.version}, not olympus@${version}.`);
-  }
   const pins = { version, ...fileDigest(input.artifact) };
   const runtime = readLinuxRuntimePins(join(input.root, LINUX_RUNTIME_PINS));
   const qualificationProblem = linuxQualificationProblem(runtime);
@@ -562,16 +556,16 @@ export function publishLinuxToSite(input: { root: string; artifact: string; brid
 }
 
 /** Why the site's installer and release are not safe to publish; empty when they are. */
-export function checkSiteRelease(root: string): string[] {
+export function checkSiteRelease(root: string, options: { expectedVersion?: string } = {}): string[] {
   const problems: string[] = [];
   const finish = (): string[] => {
-    if (existsSync(join(root, SERVED_LINUX_INSTALL_SCRIPT))) problems.push(...checkLinuxSiteRelease(root));
+    if (existsSync(join(root, SERVED_LINUX_INSTALL_SCRIPT))) problems.push(...checkLinuxSiteRelease(root, options));
     return problems;
   };
   if (!existsSync(join(root, SERVED_UNINSTALL_SCRIPT))) problems.push(`${SERVED_UNINSTALL_SCRIPT} is missing.`);
   const installPath = join(root, SERVED_INSTALL_SCRIPT);
   if (!existsSync(installPath)) {
-    problems.push(`${SERVED_INSTALL_SCRIPT} is missing: run bun scripts/publish-release-to-site.ts.`);
+    problems.push(`${SERVED_INSTALL_SCRIPT} is missing: run bun scripts/publish-release-to-site.ts --artifact <olympus-<version>.tgz> (--whatsapp-bridge <bridge> | --no-whatsapp-bridge) (--macos-helper <zip> | --no-macos-helper).`);
     return finish();
   }
   const served = readFileSync(installPath, 'utf8');
@@ -585,7 +579,7 @@ export function checkSiteRelease(root: string): string[] {
   try {
     const expected = renderInstallScript(readFileSync(join(root, INSTALL_TEMPLATE), 'utf8'), pins, bridge, helper);
     if (expected !== served) {
-      problems.push(`${SERVED_INSTALL_SCRIPT} differs from ${INSTALL_TEMPLATE} rendered with its pins: run bun scripts/publish-release-to-site.ts again.`);
+      problems.push(`${SERVED_INSTALL_SCRIPT} differs from ${INSTALL_TEMPLATE} rendered with its pins: run bun scripts/publish-release-to-site.ts --artifact <olympus-<version>.tgz> (--whatsapp-bridge <bridge> | --no-whatsapp-bridge) (--macos-helper <zip> | --no-macos-helper) again.`);
     }
   } catch (error) {
     problems.push(error instanceof Error ? error.message : String(error));
@@ -605,8 +599,9 @@ export function checkSiteRelease(root: string): string[] {
     if (!existsSync(path)) problems.push(`macOS helper ${helper.name} is missing.`);
     else { const digest = fileDigest(path); if (digest.sha256 !== helper.sha256 || digest.bytes !== helper.bytes) problems.push('macOS helper does not match installer pins.'); }
   }
-  const version = sourceVersion(root);
-  if (pins.version !== version) problems.push(`${SERVED_INSTALL_SCRIPT} pins ${pins.version}, but package.json is ${version}.`);
+  if (options.expectedVersion && pins.version !== options.expectedVersion) {
+    problems.push(`${SERVED_INSTALL_SCRIPT} pins ${pins.version}, not the expected release version ${options.expectedVersion}.`);
+  }
   const tarball = join(root, releaseTarballPath(pins.version));
   if (!existsSync(tarball)) {
     problems.push(`${releaseTarballPath(pins.version)} is missing.`);
@@ -627,7 +622,7 @@ export function checkSiteRelease(root: string): string[] {
 }
 
 /** Why the Linux installer and release are not safe to publish; empty when they are. */
-export function checkLinuxSiteRelease(root: string): string[] {
+export function checkLinuxSiteRelease(root: string, options: { expectedVersion?: string } = {}): string[] {
   const problems: string[] = [];
   if (!existsSync(join(root, SERVED_LINUX_UNINSTALL_SCRIPT))) problems.push(`${SERVED_LINUX_UNINSTALL_SCRIPT} is missing.`);
   let runtime: LinuxRuntimePins;
@@ -641,7 +636,7 @@ export function checkLinuxSiteRelease(root: string): string[] {
   }
   const installPath = join(root, SERVED_LINUX_INSTALL_SCRIPT);
   if (!existsSync(installPath)) {
-    problems.push(`${SERVED_LINUX_INSTALL_SCRIPT} is missing: run bun scripts/publish-release-to-site.ts --linux --artifact <artifact> --whatsapp-bridge <bridge>.`);
+    problems.push(`${SERVED_LINUX_INSTALL_SCRIPT} is missing: run bun scripts/publish-release-to-site.ts --linux --artifact <artifact> (--whatsapp-bridge <bridge> | --no-whatsapp-bridge).`);
     return problems;
   }
   const served = readFileSync(installPath, 'utf8');
@@ -665,8 +660,9 @@ export function checkLinuxSiteRelease(root: string): string[] {
       if (digest.sha256 !== bridge.sha256 || digest.bytes !== bridge.bytes) problems.push(`${bridgePath} does not match the Linux installer's WhatsApp bridge pins.`);
     }
   }
-  const version = sourceVersion(root);
-  if (pins.version !== version) problems.push(`${SERVED_LINUX_INSTALL_SCRIPT} pins ${pins.version}, but package.json is ${version}.`);
+  if (options.expectedVersion && pins.version !== options.expectedVersion) {
+    problems.push(`${SERVED_LINUX_INSTALL_SCRIPT} pins ${pins.version}, not the expected release version ${options.expectedVersion}.`);
+  }
   const tarball = join(root, releaseTarballPath(pins.version));
   if (!existsSync(tarball)) {
     problems.push(`${releaseTarballPath(pins.version)} is missing.`);
@@ -697,9 +693,7 @@ export function checkLinuxSiteRelease(root: string): string[] {
 
 /** Local acceptance uses the real pinned installer without weakening publication qualification. */
 export function prepareLinuxLocalBundle(input: { root: string; artifact: string; output: string; bridge?: string }): ReleasePins & { directory: string } {
-  const version = sourceVersion(input.root);
-  const packaged = tarballPackage(input.artifact);
-  if (packaged.name !== 'olympus' || packaged.version !== version) throw new Error('Local tarball identity does not match the source package version.');
+  const version = releaseArtifactVersion(input.artifact);
   const pins = { version, ...fileDigest(input.artifact) };
   const runtime = readLinuxRuntimePins(join(input.root, LINUX_RUNTIME_PINS));
   const bridge = input.bridge ? bridgePinsFor(input.bridge, input.artifact, 'linux-x64') : undefined;
@@ -727,9 +721,7 @@ export function prepareLinuxLocalBundle(input: { root: string; artifact: string;
  * published command there, so the installer itself is never edited for a test.
  */
 export function prepareMacLocalBundle(input: { root: string; artifact: string; output: string; bridge?: string }): ReleasePins & { directory: string } {
-  const version = sourceVersion(input.root);
-  const packaged = tarballPackage(input.artifact);
-  if (packaged.name !== 'olympus' || packaged.version !== version) throw new Error('Local tarball identity does not match the source package version.');
+  const version = releaseArtifactVersion(input.artifact);
   const pins = { version, ...fileDigest(input.artifact) };
   const bridge = input.bridge ? bridgePinsFor(input.bridge, input.artifact) : undefined;
   const script = renderInstallScript(readFileSync(join(input.root, INSTALL_TEMPLATE), 'utf8'), pins, bridge);
@@ -762,8 +754,9 @@ function main(args: string[]): void {
     console.log(`SHA-256 ${result.sha256}; ${result.bytes} bytes. Not published or host-qualified.`);
     return;
   }
-  if (args[0] === '--linux' && args[1] === '--check' && args.length === 2) {
-    const problems = checkLinuxSiteRelease(ROOT);
+  if (args[0] === '--linux' && args[1] === '--check' && (args.length === 2 || (args.length === 4 && args[2] === '--version' && args[3]))) {
+    const expectedVersion = args[3];
+    const problems = checkLinuxSiteRelease(ROOT, expectedVersion ? { expectedVersion } : {});
     if (problems.length > 0) {
       console.error(`The site's Linux installer and release are not ready to publish:\n${problems.map((line) => `  - ${line}`).join('\n')}`);
       process.exit(1);
@@ -785,8 +778,9 @@ function main(args: string[]): void {
     console.log('Publish with: site/deploy/deploy.sh --dry-run, then site/deploy/deploy.sh');
     return;
   }
-  if (args[0] === '--check' && args.length === 1) {
-    const problems = checkSiteRelease(ROOT);
+  if (args[0] === '--check' && (args.length === 1 || (args.length === 3 && args[1] === '--version' && args[2]))) {
+    const expectedVersion = args[2];
+    const problems = checkSiteRelease(ROOT, expectedVersion ? { expectedVersion } : {});
     if (problems.length > 0) {
       console.error(`The site's installer and release are not ready to publish:\n${problems.map((line) => `  - ${line}`).join('\n')}`);
       process.exit(1);
@@ -836,14 +830,14 @@ function main(args: string[]): void {
   args = args.filter((arg) => arg !== '--no-whatsapp-bridge');
   let artifact: string | undefined;
   if (args[0] === '--artifact' && args[1] && args.length === 2) artifact = resolve(args[1]);
-  else if (args.length > 0 || (!bridge && !noBridge)) {
-    console.error('Usage: bun scripts/publish-release-to-site.ts [--artifact <olympus-<version>.tgz>] (--whatsapp-bridge <olympus-whatsapp-bridge-<fingerprint>-darwin-arm64> | --no-whatsapp-bridge) | --check | --pin-bun <bun-darwin-aarch64.zip> | --linux --artifact <olympus-<version>.tgz> (--whatsapp-bridge <olympus-whatsapp-bridge-<fingerprint>-linux-x64> | --no-whatsapp-bridge) | --linux --check | --mac-local --artifact <olympus-<version>.tgz> --output <new dir> [--whatsapp-bridge <bridge>] | --linux-local --artifact <olympus-<version>.tgz> --output <new dir> [--whatsapp-bridge <bridge>]');
+  else {
+    console.error('Usage: bun scripts/publish-release-to-site.ts --artifact <olympus-<version>.tgz> (--whatsapp-bridge <olympus-whatsapp-bridge-<fingerprint>-darwin-arm64> | --no-whatsapp-bridge) (--macos-helper <zip> | --no-macos-helper) | --check [--version <semver>] | --pin-bun <bun-darwin-aarch64.zip> | --linux --artifact <olympus-<version>.tgz> (--whatsapp-bridge <olympus-whatsapp-bridge-<fingerprint>-linux-x64> | --no-whatsapp-bridge) | --linux --check [--version <semver>] | --mac-local --artifact <olympus-<version>.tgz> --output <new dir> [--whatsapp-bridge <bridge>] | --linux-local --artifact <olympus-<version>.tgz> --output <new dir> [--whatsapp-bridge <bridge>]');
+    if (!artifact) console.error('Note: --artifact is required; build 1.x release tarballs from the v1-archive tag.');
     process.exit(2);
   }
-  if (!artifact) {
-    const built = spawnSync('bun', [join(ROOT, 'scripts/release-artifact.ts')], { cwd: ROOT, stdio: 'inherit' });
-    if (built.status !== 0) process.exit(built.status ?? 1);
-    artifact = join(ROOT, 'release-artifacts', `olympus-${sourceVersion(ROOT)}.tgz`);
+  if ((!bridge && !noBridge) || (bridge && noBridge)) {
+    console.error('Choose --whatsapp-bridge <path> or --no-whatsapp-bridge.');
+    process.exit(2);
   }
   const result = publishToSite({ root: ROOT, artifact, ...(bridge ? { bridge } : {}), ...(macosHelper ? { macosHelper, macosHelperTeamId: process.env.OLYMPUS_MACOS_HELPER_TEAM_ID ?? '' } : {}) });
   console.log(`Wrote ${result.tarball}`);

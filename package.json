@@ -1,134 +1,25 @@
 {
   "name": "olympus-source-checkout",
-  "version": "1.5.0-rc.0",
+  "version": "2.0.0-alpha.0",
   "private": true,
   "description": "Olympus is a private second brain that lives on your computer and works with any AI. You decide what each model sees.",
   "license": "MIT",
   "type": "module",
-  "bin": {
-    "olympus": "./bin/olympus"
-  },
   "files": [
     "LICENSE",
     "README.md"
   ],
-  "openclaw": {
-    "extensions": [
-      "./dist/index.js"
-    ],
-    "runtimeExtensions": [
-      "./dist/index.js"
-    ],
-    "install": {
-      "clawhubSpec": "clawhub:olympus",
-      "defaultChoice": "clawhub",
-      "minHostVersion": ">=2026.7.1"
-    },
-    "compat": {
-      "pluginApi": ">=2026.7.1"
-    },
-    "build": {
-      "openclawVersion": "2026.7.1"
-    }
-  },
-  "olympus": {
-    "linuxApprovalTransport": "owner-unix-socket-v1",
-    "linuxStateCompatibility": 1,
-    "linuxSettingsLayout": "receipt-v1"
-  },
   "scripts": {
-    "prepack": "bun scripts/standard-pack-guard.ts",
-    "build": "bun build ./src/native-plugin.ts --target=node --format=esm --outfile=dist/index.js && bun build ./src/cli.ts --target=node --format=esm --outfile=dist/cli.js && bun build ./scripts/source-embedding-drain.ts --target=node --format=esm --outfile=dist/embedding-drain.js && bun build ./src/workers/source-index/built-in-embedding/litert-helper.ts --target=bun --format=esm --outfile=dist/litert-helper.js && bun build ./src/workers/source-index/built-in-reasoning/model-worker.ts --target=node --format=esm --outfile=dist/model-worker.js && bun build ./src/workers/classification/secret-scan-worker.ts --target=bun --format=esm --outfile=dist/secret-scan-worker.js && bun build ./src/workers/engine-split/control-worker.ts --target=bun --format=esm --outfile=dist/engine-control-worker.js && bun build ./src/control-ui.ts --target=browser --format=esm --outfile=dist/control-ui/index.js && bun scripts/strip-generated-trailing-whitespace.ts dist/index.js dist/cli.js dist/embedding-drain.js dist/litert-helper.js dist/model-worker.js dist/secret-scan-worker.js dist/engine-control-worker.js dist/control-ui/index.js && bun scripts/build-chatgpt-relay-assets.ts",
-    "dist:check": "bun run build && git diff --exit-code -- dist/index.js dist/cli.js dist/embedding-drain.js dist/litert-helper.js dist/model-worker.js dist/secret-scan-worker.js dist/engine-control-worker.js dist/control-ui/index.js connect-relay/server/generated",
-    "release:artifact": "bun scripts/release-artifact.ts",
-    "release:managed-proof": "bun scripts/managed-package-proof.ts",
-    "release:qualification": "bun scripts/release-qualification-harness.ts",
-    "release:qualification:simulate": "bun scripts/qualification/simulated-clean-home.ts",
-    "release:qualification:inputs": "bun scripts/qualification/release-input-evidence.ts",
-    "artifact:receipt": "bun scripts/ci-artifact-receipt.ts --output release-artifacts/ci-provenance.json",
-    "openshell-posture:proof": "bun scripts/openshell-posture-proof.ts",
-    "resource-wiki:compile-proof": "bun scripts/resource-wiki-compile-proof.ts",
-    "resource-wiki:compile-real": "bun scripts/resource-wiki-compile-real.ts",
-    "source-readiness:proof": "bun scripts/source-readiness-proof.ts",
-    "source-ingestion:live-dashboard": "bun scripts/source-ingestion-live-dashboard.ts",
-    "source-ingestion:digest": "bun scripts/source-ingestion-digest.ts",
-    "source-embedding:drain": "bun scripts/source-embedding-drain.ts",
-    "embedding-identity:repair": "bun scripts/embedding-identity-repair.ts",
-    "source-exclusions:purge": "bun scripts/source-exclusion-purge.ts",
-    "source-exclusions:resolve-folder": "bun scripts/source-exclusion-resolve-folder.ts",
-    "venice:credit-status": "bun scripts/venice-credit-status.ts",
-    "dropbox-venice:extraction-proof": "bun scripts/dropbox-venice-extraction-proof.ts",
-    "dropbox-venice:extraction-proof:qwen3vl235b": "OLYMPUS_DROPBOX_VENICE_PROOF_EXTRACTOR_KIND=venice_qwen3vl235b_document OLYMPUS_DROPBOX_VENICE_PROOF_EXTRACTOR_VERSION=2026-06-22-qwen3vl235b-proof bun scripts/dropbox-venice-extraction-proof.ts",
-    "dropbox-venice:extraction-proof:grok43": "OLYMPUS_DROPBOX_VENICE_PROOF_EXTRACTOR_KIND=venice_grok43_document OLYMPUS_DROPBOX_VENICE_PROOF_EXTRACTOR_VERSION=2026-06-22-grok43-proof bun scripts/dropbox-venice-extraction-proof.ts",
-    "x-oauth2:seed-state": "bun scripts/x-oauth2-seed-state.ts",
-    "whatsapp:live-sync": "bun scripts/whatsapp-live-sync.ts",
-    "whatsapp:identity-backfill": "bun scripts/whatsapp-identity-backfill.ts",
-    "connector-store:embed": "bun scripts/connector-store-embed.ts",
-    "connector-store:locator-index": "bun scripts/connector-store-locator-index.ts",
-    "telegram:trust-reconcile": "bun scripts/telegram-trust-reconcile.ts",
-    "worktree:audit": "bun scripts/worktree-integration-audit.ts",
-    "local-vlm:promotion-gate": "bun scripts/local-vlm-promotion-gate.ts",
-    "email-source:serve": "bun src/workers/engine/server.ts",
-    "test": "bun run build && bun scripts/test-suite.ts",
-    "test:focus": "HOME=\"$(mktemp -d)\" bun test",
-    "test:fast": "bun run build && bun scripts/test-lane.ts fast && bun run test:connect-relay",
-    "test:exchange": "HOME=\"$(mktemp -d)\" bun test ./exchange/test",
-    "test:calibration": "HOME=\"$(mktemp -d)\" bun test ./eval/calibration",
     "test:connect-relay": "HOME=\"$(mktemp -d)\" bun test --parallel --timeout=15000 ./connect-relay/test",
-    "test:deploy": "bun run build && bun scripts/test-lane.ts deploy",
-    "test:go": "bun scripts/test-lane.ts go",
-    "contracts:check": "bun scripts/contract-version.ts",
-    "credentials:check": "bun scripts/credential-pattern-check.ts",
-    "risk:check": "bun scripts/change-risk.ts",
-    "typecheck": "tsc --noEmit && bun run typecheck:exchange && bun run typecheck:connect-relay",
-    "typecheck:exchange": "tsc --noEmit -p exchange/tsconfig.json",
+    "test:exchange": "HOME=\"$(mktemp -d)\" bun test ./exchange/test",
+    "typecheck": "tsc --noEmit && bun run typecheck:connect-relay && bun run typecheck:exchange",
     "typecheck:connect-relay": "tsc --noEmit -p connect-relay/tsconfig.json",
-    "guards": "bun scripts/guards.ts",
-    "prepush": "bun scripts/prepush.ts",
-    "ship": "bun scripts/ship.ts",
-    "verify": "bun run typecheck && bun run test:fast && bun run dist:check",
-    "verify:full": "bun run typecheck && bun run test && bun run dist:check",
-    "eval": "bun eval/run.ts",
-    "eval:real": "bun eval/run-real.ts",
-    "eval:passages": "bun eval/run-passages.ts",
-    "eval:draft-passages": "bun eval/draft-passage-questions.ts",
-    "eval:draft-deep-read": "bun eval/draft-deep-read-questions.ts",
-    "eval:deep-read": "bun eval/run-deep-read.ts",
-    "eval:classification": "bun eval/classification/cli.ts",
-    "eval:inspect-pack": "bun scripts/source-eval-pack-inspect.ts",
-    "tools-json": "bun src/cli.ts --tools-json"
-  },
-  "peerDependencies": {
-    "openclaw": ">=2026.7.1"
-  },
-  "peerDependenciesMeta": {
-    "openclaw": {
-      "optional": true
-    }
-  },
-  "dependencies": {
-    "@huggingface/tokenizers": "0.2.0",
-    "@modelcontextprotocol/sdk": "1.29.0",
-    "@streamparser/json": "0.0.26",
-    "entities": "7.0.1",
-    "fflate": "0.8.3",
-    "franc-min": "6.2.0",
-    "postal-mime": "4.1.4",
-    "stemmer": "2.0.1",
-    "stopwords-iso": "1.1.0",
-    "tinfoil": "1.4.0"
+    "typecheck:exchange": "tsc --noEmit -p exchange/tsconfig.json",
+    "boundaries:check": "test ! -f v2/scripts/check-boundaries.ts || bun v2/scripts/check-boundaries.ts",
+    "credentials:check": "bun scripts/credential-pattern-check.ts"
   },
   "devDependencies": {
     "@types/bun": "^1.3.0",
-    "@types/pngjs": "6.0.5",
-    "axe-core": "4.14.0",
-    "happy-dom": "20.14.0",
-    "pixelmatch": "7.1.0",
-    "pngjs": "7.0.0",
-    "terser": "^5.51.2",
     "typescript": "^5.9.3"
-  },
-  "optionalDependencies": {
-    "@parcel/watcher": "2.5.1"
   }
 }

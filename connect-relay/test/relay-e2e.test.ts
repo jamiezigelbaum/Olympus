@@ -13,7 +13,7 @@ import { DEMO_AUTHORIZE_PATH, FORWARDED_PATHS } from '../client/forward.ts';
 import { loadOrCreateIdentity, type InstallIdentity } from '../client/identity.ts';
 import { PROTOCOL_VERSION, base64url, installIdForPublicKey, signInstallMessage, spkiOf } from '../shared/protocol.ts';
 import { AUTHENTICATED_RESPONSE_HEADER, SURFACE_RESPONSE_HEADER, mintCredential, type CredentialSurface } from '../shared/tokens.ts';
-import { createOAuthRelayNonce, signOAuthRelayState } from '../../src/core/oauth-relay.ts';
+import { createOAuthRelayNonce, signOAuthRelayState } from './helpers/oauth-relay.ts';
 import type { RelayLimits } from '../server/limits.ts';
 import { installTag } from '../server/log.ts';
 import { FileInstallRegistry, MemoryInstallRegistry } from '../server/registry.ts';

@@ -8,7 +8,7 @@ fakes. Nothing here came from a real mailbox or drive.
 
 This is the only data the reviewer demo engine may hold. The demo engine is
 the one install where `remote.demoConsent` may be on, and its data directory
-carries the demo marker (`src/core/remote-access.ts`, `DEMO_INSTALL_MARKER_TEXT`).
+carries the demo marker ([`src/core/remote-access.ts`](https://github.com/jamiezigelbaum/Olympus/blob/v1-archive/src/core/remote-access.ts), `DEMO_INSTALL_MARKER_TEXT`).
 
 ## The person
 
