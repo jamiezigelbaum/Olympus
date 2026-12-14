@@ -58,6 +58,7 @@ function renderPrivacySelect(input: {
     .join('');
 
   return `<select class="compact-select" aria-label="${escapeHtml(input.label)}" data-privacy-select
+    data-prev-val="${escapeHtml(currentVal)}"
     data-target-kind="${escapeHtml(input.targetKind)}"
     data-target-id="${escapeHtml(input.targetId)}"${ruleIdAttr}>${opts}</select>`;
 }
@@ -141,8 +142,10 @@ export function renderSourcesScreen(input: {
   readonly nowMs: number;
 }): string {
   const accountRules = new Map<string, OwnerRule>();
+  const sourceRules = new Map<string, OwnerRule>();
   for (const r of input.rules) {
     if (r.target_kind === 'account') accountRules.set(r.target_id, r);
+    else if (r.target_kind === 'source') sourceRules.set(r.target_id, r);
   }
 
   const connectorById = new Map(
@@ -151,7 +154,7 @@ export function renderSourcesScreen(input: {
 
   const rows = input.status.sources
     .map((src) => {
-      const rule = accountRules.get(src.account_id);
+      const rule = accountRules.get(src.account_id) ?? sourceRules.get(src.source);
       const pending = src.pending_extract + src.pending_judge;
       const friendlyLabel = formatAccountLabel(src);
       const connectorMeta = connectorById.get(src.source);

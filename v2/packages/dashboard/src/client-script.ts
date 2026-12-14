@@ -68,6 +68,108 @@ export const DASHBOARD_APP_JS = `(function () {
     banner.hidden = false;
   }
 
+  var PENDING_OP_KEY = 'olympus_pending_dashboard_op';
+
+  function savePendingDashboardOp(approvalUrl, operation) {
+    try {
+      var m = /\/approvals\/([^/?#]+)/.exec(approvalUrl || '');
+      if (!m) return;
+      window.sessionStorage.setItem(
+        PENDING_OP_KEY,
+        JSON.stringify({
+          approval_id: decodeURIComponent(m[1]),
+          operation: operation,
+          return_to: window.location.pathname + window.location.search,
+        }),
+      );
+    } catch (_e) {}
+  }
+
+  function consumePendingDashboardOp(approvalId) {
+    try {
+      var raw = window.sessionStorage.getItem(PENDING_OP_KEY);
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      if (!parsed || parsed.approval_id !== approvalId) return null;
+      window.sessionStorage.removeItem(PENDING_OP_KEY);
+      return parsed;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function performInlineFreshTouch(msgEl) {
+    if (!window.PublicKeyCredential || !navigator.credentials) {
+      return Promise.resolve({ ok: false, fallback: true });
+    }
+    setMsg(msgEl, 'Confirm with passkey…', '');
+    return postJson('/dashboard/api/unlock/challenge', {
+      purpose: 'fresh_touch',
+      origin: window.location.origin,
+      label: 'Owner passkey',
+    })
+      .then(function (ch) {
+        if (!ch.ok) return { ok: false, fallback: true };
+        var opts = JSON.parse(ch.data.options_json);
+        opts.challenge = b64uToBuf(opts.challenge);
+        if (Array.isArray(opts.allowCredentials)) {
+          opts.allowCredentials = opts.allowCredentials.map(function (c) {
+            return Object.assign({}, c, { id: b64uToBuf(c.id) });
+          });
+        }
+        return navigator.credentials.get({ publicKey: opts }).then(
+          function (cred) {
+            if (!cred) return { ok: false, cancelled: true };
+            var payload = {
+              id: cred.id,
+              rawId: bufToB64u(cred.rawId),
+              type: cred.type,
+              response: {
+                clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+                authenticatorData: bufToB64u(cred.response.authenticatorData),
+                signature: bufToB64u(cred.response.signature),
+                userHandle: cred.response.userHandle ? bufToB64u(cred.response.userHandle) : undefined,
+              },
+              clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+            };
+            return postJson('/dashboard/api/unlock/verify-passkey', {
+              challenge_id: ch.data.challenge_id,
+              response_json: JSON.stringify(payload),
+              label: 'Owner passkey',
+            }).then(function (vr) {
+              return vr.ok ? { ok: true } : { ok: false, fallback: true };
+            });
+          },
+          function () {
+            return { ok: false, cancelled: true };
+          },
+        );
+      })
+      .catch(function () {
+        return { ok: false, fallback: true };
+      });
+  }
+
+  function manageWithInlineFreshTouch(operation, msgEl) {
+    return postJson('/dashboard/api/manage', { operation: operation }).then(function (res) {
+      var d = res && res.data ? res.data : {};
+      if (!res.ok || !d.approval_required || !d.approval_required.approval_url) {
+        return res;
+      }
+      return performInlineFreshTouch(msgEl).then(function (ft) {
+        if (ft.ok) {
+          setMsg(msgEl, 'Saving…', '');
+          return postJson('/dashboard/api/manage', { operation: operation });
+        }
+        if (ft.cancelled) {
+          return { ok: false, cancelled: true, status: 400, data: { error: { message: 'Passkey confirmation cancelled' } } };
+        }
+        savePendingDashboardOp(d.approval_required.approval_url, operation);
+        return res;
+      });
+    });
+  }
+
   function redirectFreshTouch() {
     var next = window.location.pathname + window.location.search;
     window.location.href = '/unlock?fresh=1&next=' + encodeURIComponent(next);
@@ -258,7 +360,7 @@ export const DASHBOARD_APP_JS = `(function () {
     var msgEl = row ? row.querySelector('.actmsg') : null;
     btn.disabled = true;
     setMsg(msgEl, 'Working…', '');
-    postJson('/dashboard/api/manage', { operation: op }).then(function (res) {
+    manageWithInlineFreshTouch(op, msgEl).then(function (res) {
       btn.disabled = false;
       if (handleErrorRedirect(res)) return;
       if (!res.ok) {
@@ -363,10 +465,12 @@ export const DASHBOARD_APP_JS = `(function () {
     if (!op) return;
     sel.disabled = true;
     setMsg(msgEl, 'Saving…', '');
-    postJson('/dashboard/api/manage', { operation: op }).then(function (res) {
+    var prevVal = sel.getAttribute('data-prev-val');
+    manageWithInlineFreshTouch(op, msgEl).then(function (res) {
       sel.disabled = false;
       if (handleErrorRedirect(res)) return;
       if (!res.ok) {
+        if (prevVal !== null) sel.value = prevVal;
         setMsg(msgEl, (res.data && res.data.error && res.data.error.message) || 'Failed', 'error');
         return;
       }
@@ -375,6 +479,10 @@ export const DASHBOARD_APP_JS = `(function () {
         window.location.href = d.approval_required.approval_url;
         return;
       }
+      sel.setAttribute('data-prev-val', val);
+      var nextRuleId = d.detail && d.detail.rule_id;
+      if (val === 'default') sel.removeAttribute('data-rule-id');
+      else if (nextRuleId) sel.setAttribute('data-rule-id', nextRuleId);
       setMsg(msgEl, 'Saved.', 'ok');
       if (d.change_id) showBanner(d.summary || 'Privacy rule updated.', d.change_id);
     });
@@ -397,6 +505,16 @@ export const DASHBOARD_APP_JS = `(function () {
       if (!res.ok) {
         setMsg(msgEl, (res.data && res.data.error && res.data.error.message) || 'Decision failed', 'error');
         return;
+      }
+      if (decision === 'approve') {
+        var pending = consumePendingDashboardOp(id);
+        if (pending && pending.operation) {
+          setMsg(msgEl, 'Approved. Applying change…', 'ok');
+          postJson('/dashboard/api/manage', { operation: pending.operation }).then(function () {
+            window.location.href = pending.return_to || '/sources';
+          });
+          return;
+        }
       }
       setMsg(msgEl, decision === 'approve' ? 'Approved.' : 'Declined.', 'ok');
       window.setTimeout(function () { window.location.reload(); }, 400);
@@ -480,9 +598,10 @@ export const DASHBOARD_APP_JS = `(function () {
     var promptText = ta ? ta.value.trim() : '';
     var msgEl = form.querySelector('.actmsg');
     setMsg(msgEl, 'Saving…', '');
-    postJson('/dashboard/api/manage', {
-      operation: { action: 'setup', op: 'set_policy', policy_prompt: promptText },
-    }).then(function (res) {
+    manageWithInlineFreshTouch(
+      { action: 'setup', op: 'set_policy', policy_prompt: promptText },
+      msgEl,
+    ).then(function (res) {
       if (handleErrorRedirect(res)) return;
       if (!res.ok) {
         setMsg(msgEl, (res.data && res.data.error && res.data.error.message) || 'Save failed', 'error');

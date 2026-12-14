@@ -50,6 +50,7 @@ export interface OwnerRuleAppliedResult {
   readonly status: 'applied';
   readonly affected_item_count: number;
   readonly change_id: string;
+  readonly rule_id?: string;
 }
 
 export interface OwnerRuleNeedsApprovalResult {
@@ -68,7 +69,11 @@ export type OwnerRuleApplyResult =
   | OwnerRuleRefusedResult;
 
 export interface OwnerRuleWriter {
-  apply(change: OwnerRuleChange, caller: CallerContext): Promise<OwnerRuleApplyResult>;
+  apply(
+    change: OwnerRuleChange,
+    caller: CallerContext,
+    tap?: TapProof,
+  ): Promise<OwnerRuleApplyResult>;
 }
 
 // --- Engine meeting places (Amendment 11) ---

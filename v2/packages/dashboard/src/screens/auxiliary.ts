@@ -25,7 +25,8 @@ export function renderApprovalScreen(input: {
     `;
   }
   const ap = input.approval;
-  const expired = ap.status === 'expired' || (ap.status === 'pending' && ap.expires_at <= input.nowMs);
+  const expired =
+    ap.status === 'expired' || (ap.status === 'pending' && ap.expires_at <= input.nowMs);
   const statusLabel = expired ? 'expired' : ap.status;
   const pillCls =
     statusLabel === 'approved'
@@ -36,9 +37,13 @@ export function renderApprovalScreen(input: {
 
   const freshNote =
     statusLabel === 'pending' && !input.freshTouch
-      ? `<div class="panel warn">
+      ? `<div class="panel warn" data-unlock-next="${escapeHtml(`/approvals/${ap.approval_id}`)}">
            <p style="margin:0 0 8px">A fresh touch is required to approve this request.</p>
-           <a class="btn primary sm" href="/unlock?fresh=1&amp;next=${encodeURIComponent(`/approvals/${ap.approval_id}`)}">Confirm with passkey / phrase</a>
+           <div class="rowform">
+             <button class="btn primary sm" type="button" data-passkey-action="fresh_touch">Confirm with passkey</button>
+             <a class="btn sm" href="/unlock?fresh=1&amp;next=${encodeURIComponent(`/approvals/${ap.approval_id}`)}">Use unlock phrase</a>
+             <span class="actmsg" data-passkey-msg role="status"></span>
+           </div>
          </div>`
       : '';
 

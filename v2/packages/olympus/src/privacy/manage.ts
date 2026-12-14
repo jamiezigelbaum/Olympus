@@ -408,7 +408,7 @@ export function createPrivacyExecutor(deps: PrivacyExecutorDeps): ManageExecutor
         return check.found && check.lowers ? needsTap(change) : { status: 'no_tap_needed' };
       }
 
-      const applied = await deps.ruleWriter.apply(change, caller);
+      const applied = await deps.ruleWriter.apply(change, caller, tap);
       if (applied.status === 'needs_approval') return needsTap(change, applied.approval_id);
       if (applied.status === 'refused') {
         if (caller.sender_is_owner && (change.kind === 'delete_rule' || change.kind === 'undo')) {
@@ -432,6 +432,7 @@ export function createPrivacyExecutor(deps: PrivacyExecutorDeps): ManageExecutor
         change_id: applied.change_id,
         detail: {
           affected_item_count: applied.affected_item_count,
+          ...(applied.rule_id ? { rule_id: applied.rule_id } : {}),
           ...(change.kind === 'set_rule' ? { rule: change.rule } : {}),
         },
       });

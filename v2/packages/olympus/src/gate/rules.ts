@@ -43,7 +43,11 @@ async function resolveRuleTargetInfo(
   const info: Record<string, RuleTargetInfo> = {};
   if (rules.length === 0) return info;
   const isHumanSurface = caller.surface === 'dashboard' || caller.surface === 'cli';
-  const scope = mintCallerScope('gate:list_rules', LEVEL_SECURE, 'resolve owner rule target titles');
+  const scope = mintCallerScope(
+    'gate:list_rules',
+    LEVEL_SECURE,
+    'resolve owner rule target titles',
+  );
 
   const itemIds = [
     ...new Set(rules.filter((r) => r.target_kind === 'item').map((r) => r.target_id)),
@@ -68,9 +72,7 @@ async function resolveRuleTargetInfo(
       if (!it) {
         info[r.id] = {
           label:
-            r.tier === LEVEL_SECRET
-              ? 'Protected item (Secret)'
-              : 'Removed or unavailable item',
+            r.tier === LEVEL_SECRET ? 'Protected item (Secret)' : 'Removed or unavailable item',
           subtitle: `Item ${r.target_id.slice(0, SHORT_ID_CHARS)}…`,
         };
         continue;
@@ -386,7 +388,11 @@ export function createOwnerRuleEngine(params: {
   };
 
   const writer: OwnerRuleWriter = {
-    async apply(change: OwnerRuleChange, caller: CallerContext): Promise<OwnerRuleApplyResult> {
+    async apply(
+      change: OwnerRuleChange,
+      caller: CallerContext,
+      gateTap?: TapProof,
+    ): Promise<OwnerRuleApplyResult> {
       if (!isOwnerContext(caller)) {
         return { status: 'refused', reason: 'Owner rules may only be changed on an owner turn.' };
       }
@@ -396,7 +402,10 @@ export function createOwnerRuleEngine(params: {
         'owner_rule',
         change as unknown as Record<string, unknown>,
       );
-      const tap: TapProof = approvals.claimApproved(callerKey, requestHash, now) ? 'given' : 'none';
+      const tap: TapProof =
+        gateTap === 'given' || approvals.claimApproved(callerKey, requestHash, now)
+          ? 'given'
+          : 'none';
       const step = await runChange(change, actorFor(caller), tap, change.kind);
       if (step.status === 'needs_tap') {
         const pending = approvals.getOrCreatePending({
@@ -411,7 +420,12 @@ export function createOwnerRuleEngine(params: {
         return { status: 'needs_approval', approval_id: pending.approval_id };
       }
       if (step.status === 'applied') {
-        return { status: 'applied', affected_item_count: step.affected, change_id: step.changeId };
+        return {
+          status: 'applied',
+          affected_item_count: step.affected,
+          change_id: step.changeId,
+          ...(step.ruleId ? { rule_id: step.ruleId } : {}),
+        };
       }
       return {
         status: 'refused',
