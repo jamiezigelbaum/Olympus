@@ -434,7 +434,9 @@ async function liveCase(dir: string, promotion: Promotion, column: Column, start
     if (column === 'large untruncated journal') {
       const initialSize = (await stat(join(dir, journal))).size;
       const owner = await account(writer, 'filler');
-      for (let i = 0; i < 96; i++) {
+      // Grow the WAL well past 2x initial size while leaving headroom below SQLite's 1000-page auto-checkpoint
+      // so the subsequent canary seed stays solely in olympus.db-wal.
+      for (let i = 0; i < 48; i++) {
         await writer.upsertItem({
           account_id: owner.id,
           source: 'synthetic',

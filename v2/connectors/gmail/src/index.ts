@@ -6,6 +6,7 @@ import * as N from './normalize.ts';
 export { GMAIL_INLINE_TEXT_MAX_BYTES, htmlToText } from './normalize.ts';
 export const GMAIL_API_MAX_RESULTS = 500; // number-ok: Gmail API v1 maxResults cap (1-500)
 export const GMAIL_DEFAULT_PAGE_SIZE = 100; // number-ok: Gmail default list/history page size
+export const GMAIL_FETCH_CONCURRENCY = 8; // number-ok: bounded parallel message fetch pool per sync
 const HTTP_NOT_FOUND = 404; // number-ok: Gmail expired historyId / missing message status
 const H_TYPES = ['messageAdded', 'messageDeleted', 'labelAdded', 'labelRemoved'] as const;
 const ME = 'gmail/v1/users/me/';
@@ -151,20 +152,19 @@ export function createGmailConnector(options: GmailConnectorOptions = {}): Core.
     }
     return Core.resolveEffectiveSyncMode(modes);
   }
-  async function fetchMsg(
-    ctx: Ctx,
-    id: string,
-    owner: string,
-    out: { items: Item[]; convs: Map<string, Conv> },
-  ): Promise<'ok' | 'skipped'> {
+  interface FetchedMsg {
+    readonly skipped: boolean;
+    readonly items: readonly Item[];
+    readonly conversation?: Conv | null;
+  }
+  async function fetchOneMsg(ctx: Ctx, id: string, owner: string): Promise<FetchedMsg> {
     const eid = enc(id);
     let msg: N.Rec;
     try {
       msg = await getJson(ctx, `${ME}messages/${eid}`, [['format', 'full']]);
     } catch (e) {
       if (is404(e)) {
-        out.items.push(N.makeDeletedTombstone(id, ctx.nowMs()));
-        return 'ok';
+        return { skipped: false, items: [N.makeDeletedTombstone(id, ctx.nowMs())] };
       }
       throw e;
     }
@@ -172,7 +172,7 @@ export function createGmailConnector(options: GmailConnectorOptions = {}): Core.
       Array.isArray(msg.labelIds) ? msg.labelIds.map(N.str).filter(Boolean) : []
     ) as string[];
     const mode = await resolveLabelSyncMode(ctx, labelIds);
-    if (mode === 'skip') return 'skipped';
+    if (mode === 'skip') return { skipped: true, items: [] };
     const parts = N.extractMimeParts(N.asRec(msg.payload));
     const attBodies = new Map<string, string>();
     if (mode !== 'names_only') {
@@ -191,8 +191,50 @@ export function createGmailConnector(options: GmailConnectorOptions = {}): Core.
       }
     }
     const n = N.normalizeMessage(msg, parts, owner, ctx.nowMs(), attBodies);
-    if (n) out.items.push(...n.items), mergeConv(out.convs, n.conversation);
-    return 'ok';
+    return n
+      ? { skipped: false, items: n.items, conversation: n.conversation }
+      : { skipped: false, items: [] };
+  }
+  async function fetchMessagesParallel(
+    ctx: Ctx,
+    ids: readonly string[],
+    owner: string,
+    out: { items: Item[]; convs: Map<string, Conv> },
+  ): Promise<number> {
+    if (ids.length === 0) return 0;
+    const results = new Array<FetchedMsg | undefined>(ids.length);
+    let nextIdx = 0;
+    let firstErr: unknown;
+    let hasErr = false;
+    const workerCount = Math.min(GMAIL_FETCH_CONCURRENCY, ids.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (!hasErr) {
+        const idx = nextIdx++;
+        if (idx >= ids.length) return;
+        try {
+          results[idx] = await fetchOneMsg(ctx, ids[idx]!, owner);
+        } catch (err) {
+          if (!hasErr) {
+            hasErr = true;
+            firstErr = err;
+          }
+          return;
+        }
+      }
+    });
+    await Promise.all(workers);
+    if (hasErr) throw firstErr;
+    let skippedCount = 0;
+    for (const r of results) {
+      if (!r) continue;
+      if (r.skipped) {
+        skippedCount += 1;
+        continue;
+      }
+      if (r.items.length > 0) out.items.push(...r.items);
+      if (r.conversation) mergeConv(out.convs, r.conversation);
+    }
+    return skippedCount;
   }
   const identify = (ctx: Ctx) =>
     fetchProfile(ctx)
@@ -246,9 +288,7 @@ export function createGmailConnector(options: GmailConnectorOptions = {}): Core.
         } while (hTok);
         if (!expired) {
           const out = { items: [] as Item[], convs: new Map<string, Conv>() };
-          for (const mid of up) {
-            if ((await fetchMsg(ctx, mid, owner, out)) === 'skipped') skipped += 1;
-          }
+          skipped += await fetchMessagesParallel(ctx, [...up], owner, out);
           for (const mid of del) out.items.push(N.makeDeletedTombstone(mid, ctx.nowMs()));
           const c = latestHid ? { historyId: latestHid } : {};
           total += await emitChunked(ctx, labels, [...out.convs.values()], out.items, c, true);
@@ -265,6 +305,7 @@ export function createGmailConnector(options: GmailConnectorOptions = {}): Core.
         const page = await getJson(ctx, `${ME}messages`, ps);
         let nextTok = N.str(page.nextPageToken);
         const out = { items: [] as Item[], convs: new Map<string, Conv>() };
+        const toFetch: string[] = [];
         for (const stub of N.asRecs(page.messages)) {
           const mid = N.idStr(stub.id);
           if (!mid) continue;
@@ -277,8 +318,9 @@ export function createGmailConnector(options: GmailConnectorOptions = {}): Core.
             continue;
           }
           consec = 0;
-          if ((await fetchMsg(ctx, mid, owner, out)) === 'skipped') skipped += 1;
+          toFetch.push(mid);
         }
+        skipped += await fetchMessagesParallel(ctx, toFetch, owner, out);
         const lp = N.compact({
           listPageToken: nextTok,
           pendingHistoryId: targetHid,
