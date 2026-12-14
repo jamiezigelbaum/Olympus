@@ -1087,4 +1087,61 @@ describe('Gmail live connector', () => {
     const items = handle.emittedBatches.flatMap((b) => b.items);
     expect(items.map((i) => i.external_id)).toEqual(['m-good']);
   });
+
+  test('decodes quoted-printable MIME parts cleanly (soft line breaks, =3D, UTF-8 multibyte)', async () => {
+    const qpBody = 'Summary:=20don=E2=80=99t miss =\r\nhttps://example.com/?a=3D1&b=3D2';
+    const b64 = Buffer.from(qpBody, 'utf8')
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '');
+    const handle = createScriptedConnectorContext('gmail', {
+      partId: 'email',
+      auth: GMAIL_SOURCE_DESCRIPTOR.auth,
+      http: GMAIL_SOURCE_DESCRIPTOR.http,
+      initialCursor: { historyId: '50' },
+      httpHandler: async (req) => {
+        const u = new URL(req.url);
+        if (u.pathname === '/gmail/v1/users/me/profile') {
+          return okJson({ emailAddress: 'owner@example.com', historyId: '51' });
+        }
+        if (u.pathname === '/gmail/v1/users/me/labels') {
+          return okJson({ labels: [{ id: 'INBOX', name: 'INBOX', type: 'system' }] });
+        }
+        if (u.pathname === '/gmail/v1/users/me/history') {
+          return okJson({
+            historyId: '51',
+            history: [{ id: '51', messagesAdded: [{ message: { id: 'm-qp' } }] }],
+          });
+        }
+        if (u.pathname === '/gmail/v1/users/me/messages/m-qp') {
+          return okJson({
+            id: 'm-qp',
+            threadId: 't-qp',
+            labelIds: ['INBOX'],
+            internalDate: '1767225600000',
+            payload: {
+              mimeType: 'multipart/alternative',
+              headers: [
+                { name: 'From', value: 'notes@otter.example' },
+                { name: 'Subject', value: 'Meeting summary' },
+              ],
+              parts: [
+                {
+                  mimeType: 'text/plain',
+                  headers: [{ name: 'Content-Transfer-Encoding', value: 'quoted-printable' }],
+                  body: { data: b64 },
+                },
+              ],
+            },
+          });
+        }
+        return { outcome: 'item_bad', status: 404, message: 'unexpected' };
+      },
+    });
+    const res = await gmailConnector.sync(handle.ctx);
+    expect(res.outcome).toBe('ok');
+    const [item] = handle.emittedBatches.flatMap((b) => b.items);
+    expect(item?.body_text).toBe('Summary: don’t miss https://example.com/?a=1&b=2');
+  });
 });

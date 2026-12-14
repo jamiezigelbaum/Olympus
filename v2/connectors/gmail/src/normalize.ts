@@ -55,6 +55,42 @@ export function decodeBase64Url(data: string): string {
     return '';
   }
 }
+export function decodeQuotedPrintable(input: string): string {
+  const unfolded = input.replace(/=\r?\n/g, '');
+  const bytes: number[] = [];
+  for (let i = 0; i < unfolded.length; i += 1) {
+    if (
+      unfolded[i] === '=' &&
+      i + 2 < unfolded.length &&
+      /^[0-9a-fA-F]{2}$/.test(unfolded.slice(i + 1, i + 3))
+    ) {
+      bytes.push(Number.parseInt(unfolded.slice(i + 1, i + 3), 16)); // number-ok: hex radix
+      i += 2;
+      continue;
+    }
+    const ch = unfolded.charCodeAt(i);
+    if (ch < 0x80) {
+      bytes.push(ch);
+    } else {
+      const encoded = new TextEncoder().encode(unfolded[i]!);
+      for (const b of encoded) bytes.push(b);
+    }
+  }
+  try {
+    return UTF8.decode(new Uint8Array(bytes));
+  } catch {
+    return unfolded;
+  }
+}
+function partHeader(part: Rec, headerName: string): string | undefined {
+  const target = headerName.toLowerCase();
+  for (const h of asRecs(part.headers)) {
+    if (str(h.name)?.toLowerCase() === target && typeof h.value === 'string') {
+      return h.value.trim();
+    }
+  }
+  return undefined;
+}
 const ENTITIES: Readonly<Record<string, string>> = Object.fromEntries(
   'nbsp: |amp:&|lt:<|gt:>|quot:"|apos:\'|mdash:—|ndash:–|hellip:…|copy:©'
     .split('|')
@@ -187,7 +223,12 @@ export function extractMimeParts(payload: Rec | null) {
       const [partId, idx, size] = [str(part.partId) ?? '', attachments.length, nnInt(b?.size)];
       attachments.push({ partId, idx, filename, mimeType, attachmentId, size });
     } else if (typeof b?.data === 'string' && b.data.trim()) {
-      const txt = decodeBase64Url(b.data);
+      const rawTxt = decodeBase64Url(b.data);
+      const cte = partHeader(part, 'content-transfer-encoding')?.toLowerCase();
+      const txt =
+        cte === 'quoted-printable' || (rawTxt.includes('=3D') && /=[0-9A-F]{2}/.test(rawTxt))
+          ? decodeQuotedPrintable(rawTxt)
+          : rawTxt;
       if (mimeType === 'text/plain' && txt.trim()) plain.push(txt);
       else if (mimeType === 'text/html' && txt.trim()) html.push(txt);
     }
