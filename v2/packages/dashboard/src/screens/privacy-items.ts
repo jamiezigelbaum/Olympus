@@ -287,7 +287,7 @@ export function renderPrivacyItemsTab(input: {
   return `
     <h1 class="ptitle">Privacy</h1>
     ${renderPrivacyNav('items')}
-    <p class="pintro">Browse or search your items and adjust privacy levels inline. Secret items never appear.</p>
+    <p class="pintro">Browse or search your items and adjust privacy levels inline. Items recognized as Secret do not appear here.</p>
     ${personChip}
     ${typeChips}
     <form class="rowform" method="get" action="/privacy" style="margin-bottom:14px">

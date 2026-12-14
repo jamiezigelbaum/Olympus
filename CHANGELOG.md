@@ -1,5 +1,34 @@
 # Changelog
 
+## 2.0.0 - 2026-12-14
+
+Olympus 2.0 is a ground-up architectural rebuild of Olympus on one unified SQLite spine, strict package boundaries, OS-sandboxed local extraction, passkey-protected local controls, and a clean five-verb surface across OpenClaw, MCP, CLI, and remote relay apps.
+
+### Highlights
+
+- **Single SQLite spine & derived work queue (`@olympus/memory-core`).** All 11 sources (Gmail, Google Drive, Dropbox, Local files, Archive imports, X bookmarks, Telegram, WhatsApp, Readwise, Evernote, and Apple Messages on macOS) flow through one transactional write path (`store.upsertItem`), one unified FTS5 + packed binary/exact float32 vector index, and a bounded background queue (`extract` → `screen` → `judge` → `embed`).
+- **Per-item privacy tiers: Internal, Confidential, and Secret.** Every item is judged individually on its own content (automatic labels can be wrong), with explicit owner rules overriding by specificity (`item` > narrowest folder/chat > `account` > `source` > `judge`). Once recognized as Secret, an item's body is cleared (`NULL`), zero chunks/FTS/vectors are stored, and it is never sent or answered from (recognition can miss secrets that do not match known patterns).
+- **Explicit Confidential disclosure gate & local audit log.** Default posture is `Ask me first` (with `Send it` and `Never send` options). Untrusted AI apps never receive raw Confidential items without explicit owner approval (OpenClaw inline approval or local dashboard approval page); direct owner chats in `Send it` mode receive Confidential items with a clear marker and a per-turn raw read cap (10 distinct items). Disclosures are logged locally in `audit.jsonl`.
+- **No-network OS-sandboxed extraction (`@olympus/extract`).** File, PDF, and media extraction runs inside a no-network OS child sandbox (`sandbox-exec` on macOS, `bubblewrap` on Linux) restricted to the single input file, minimal OS runtime libraries, and an isolated scratch directory.
+- **Passkey-protected local dashboard (`@olympus/dashboard`).** Served on loopback (`127.0.0.1:41900` by default) with WebAuthn passkeys (`@simplewebauthn/server`, requiring user verification), optional scrypt passphrase fallback, CSRF protection, fresh-touch confirmation for sensitive privacy changes, drill-down folder/label sync-mode pickers (`full` / `names_only` / `skip`), inline per-item privacy controls, People merge/rename, and Activity log.
+- **Six-job secure model router (`@olympus/models`).** Declarative `models.yaml` catalog supporting local models on your computer, Tinfoil sealed hardware (TEE attestation verified on each connection), and Venice (under Venice's own terms), with per-provider daily spend tracking.
+- **Five clean agent verbs + binary export.** Thin OpenClaw plugin (`dist/index.js`, `openclaw.plugin.json`, `openclaw >=2026.12.5`), stdio MCP server (`olympus mcp`), remote MCP relay bridge (`olympus relay`), and CLI (`olympus`) all share `olympus_list`, `olympus_read`, `olympus_search`, `olympus_answer`, `olympus_manage`, plus `olympus_export` for exporting original files to an agent workspace.
+- **Self-healing ingestion & diagnostics.** Versioned ingestion reconciler, typed skip/failure reasons, `olympus doctor --ingestion` completeness audit, `olympus folder-mode`, and `olympus prune` for safely removing junk files and skipped-folder items.
+- **Read-only v1 → v2 migrator (`olympus migrate-v1`).** Streams existing Olympus 1.x data roots strictly read-only with a mandatory pre-migration backup, carries compatible embeddings and owner rules forward without ever lowering a v1 privacy tier, and verifies row-by-row parity with `--verify-only`. See [docs/UPGRADE_V1_TO_V2.md](docs/UPGRADE_V1_TO_V2.md).
+
+### Breaking changes & removed 1.x features
+
+- Default data directory moved to `~/Library/Application Support/Olympus2` (macOS) and `~/.local/share/olympus2` (Linux), with default loopback port `41900`. Existing 1.x data directories are never modified automatically; migrate with `olympus migrate-v1`.
+- Tier labels renamed from `Personal` / `Private` / `Secret` to `Internal` / `Confidential` / `Secret`.
+- Minimum OpenClaw host version is now `>=2026.12.5`; minimum Bun runtime is `1.4.5`.
+- Removed 1.x features that are intentionally not part of 2.0: `zkAPI` anonymous questions, source watches, in-app ChatGPT Private-questions panels, four sovereignty presets, and staged install rollbacks.
+
+### Known issues / notes in 2.0.0
+
+- On macOS headless or synthetic-`HOME` environments without an accessible Keychain, `credentials.enc` requires `OLYMPUS_KEY_BACKEND=key-file` (owner-only `0600` key file) instead of the default macOS Keychain backend.
+- The ChatGPT directory reviewer path (`/openai/mcp`) on `connect-relay` remains pinned to the submitted listing while review is open; Olympus 2.0 remote MCP apps connect via `/mcp`.
+- Connecting WhatsApp uses an unofficial linked-device client (`whatsmeow`), which WhatsApp's terms do not allow; it is shipped as Go source and built locally.
+
 ## 1.5.0 - 2026-12-09
 
 Olympus 1.5 is the last feature release of Olympus. After it, Olympus gets security fixes only.

@@ -236,7 +236,7 @@ export function renderPrivacyRulesTab(input: {
       <div class="sheet-body">
         <p style="margin:0;color:var(--t2);white-space:pre-line">${escapeHtml(
           guidanceText ||
-            'Default: every item is judged individually on its own content as Internal, Confidential, or Secret.',
+            'Default: every item is judged individually on its own content as Internal, Confidential, or Secret. Automatic labels can be wrong.',
         )}</p>
         <div class="pbuttons" style="margin-top:10px">
           <button class="btn sm" type="button" data-toggle-drawer="edit-guidance-drawer">Edit guidance</button>
