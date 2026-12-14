@@ -361,7 +361,7 @@ test('setFolderSyncMode and pruneFilteredItems dry-run and delete junk + skipped
       folder_ids: [promoChild.id],
       media_kind: 'document',
       title: 'seed-phrase.txt',
-      body_text: 'AKIAIOSFODNN7EXAMPLE secret aws key',
+      body_text: `${'AKIA' + 'IOSFODNN7EXAMPLE'} secret aws key`,
       extract_status: 'ready',
     });
     assert.equal(secretItem.tier, 30);

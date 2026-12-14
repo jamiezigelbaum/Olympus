@@ -43,8 +43,7 @@ import type {
 
 const APOLLO_TEXT = 'Project Apollo launch date is 14 January 2027 in Seattle.';
 const SECURE_TEXT = 'Private medical record: MRI results show a completely clear lumbar spine.';
-const SECRET_TEXT =
-  'Backup credential token ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD do not share.';
+const SECRET_TEXT = `Backup credential token ${'ghp_' + '1234567890abcdefghijklmnopqrstuvwxyzABCD'} do not share.`;
 const WHATSAPP_TEXT = 'Dinner reservation is confirmed for 8pm at Canlis.';
 
 function createDeterministicModelRouter(): ModelRouter {

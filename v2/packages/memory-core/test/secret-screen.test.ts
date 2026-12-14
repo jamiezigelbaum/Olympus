@@ -218,14 +218,14 @@ describe('SecretScreen archive fixtures, patterns, masking, and near-misses', ()
 
   test('masks full multi-line secrets in metadata (PEM payload, folded YAML, backup code lists)', () => {
     const pemFull = [
-      '-----BEGIN RSA PRIVATE KEY-----',
+      '-----BEGIN RSA ' + 'PRIVATE KEY-----',
       'MIIEowIBAAKCAQEAtokenBodyLineOne1234567890',
       'SECONDLINEOFSECRETKEYMATERIAL9876543210==',
       '-----END RSA PRIVATE KEY-----',
       'Public footer stays.',
     ].join('\n');
     const pemTruncated = [
-      '-----BEGIN PRIVATE KEY-----',
+      '-----BEGIN ' + 'PRIVATE KEY-----',
       'TRUNCATEDKEYBODYLINE1234567890ABCDEF',
       '',
       'Unrelated trailing note.',

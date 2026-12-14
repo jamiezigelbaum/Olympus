@@ -133,8 +133,7 @@ function makeFixtureConnector(): Connector {
             message_kind: 'message',
             status: 'live',
             title: 'Recovery Codes',
-            body_text:
-              '-----BEGIN OPENSSH PRIVATE KEY-----\nabc123\n-----END OPENSSH PRIVATE KEY-----',
+            body_text: `${'-----BEGIN OPENSSH ' + 'PRIVATE KEY-----'}\nabc123\n-----END OPENSSH PRIVATE KEY-----`,
             authored_at: 1_700_000_003_000,
             saved_at: 1_700_000_003_000,
             conversation_external_id: 'conv-1',

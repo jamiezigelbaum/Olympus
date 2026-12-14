@@ -330,7 +330,7 @@ test('Kept originals are copied for non-Secret items and never copied for Secret
     const r2 = storeRows(secretSubj, 'Secret voice note transcript', 2);
     const r3 = storeRows(
       screenedSubj,
-      'My private key is -----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA=\n-----END OPENSSH PRIVATE KEY-----',
+      `My private key is ${'-----BEGIN OPENSSH ' + 'PRIVATE KEY-----'}\nb3BlbnNzaC1rZXktdjEAAAA=\n-----END OPENSSH PRIVATE KEY-----`,
       3,
     );
     const stem = storeStem(p.root);

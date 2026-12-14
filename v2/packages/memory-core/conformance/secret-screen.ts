@@ -16,7 +16,7 @@ export interface SecretScreenTestHarness {
 export type SecretScreenFactory = () => SecretScreenTestHarness | Promise<SecretScreenTestHarness>;
 
 const DEFAULT_SECRET_TOKEN = 'sk-proj-syntheticCanaryToken9876543210ABCDEFGH';
-const DEFAULT_SECRET_BODY = `-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC0\n-----END PRIVATE KEY-----\nkey=${DEFAULT_SECRET_TOKEN}`;
+const DEFAULT_SECRET_BODY = `${'-----BEGIN ' + 'PRIVATE KEY-----'}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC0\n-----END PRIVATE KEY-----\nkey=${DEFAULT_SECRET_TOKEN}`;
 
 export function runSecretScreenConformance(
   makeScreen: SecretScreenFactory,

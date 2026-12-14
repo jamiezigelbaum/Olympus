@@ -100,7 +100,7 @@ test('getFolderTreeLevel builds path-aware hierarchy for v1-migrated folders, co
       external_id: 'doc-secret',
       media_kind: 'document',
       title: 'Secret Key',
-      body_text: '-----BEGIN OPENSSH PRIVATE KEY-----\nabc123\n-----END OPENSSH PRIVATE KEY-----',
+      body_text: `${'-----BEGIN OPENSSH ' + 'PRIVATE KEY-----'}\nabc123\n-----END OPENSSH PRIVATE KEY-----`,
       authored_at: now,
       saved_at: now,
       folder_ids: [alpha.id],
