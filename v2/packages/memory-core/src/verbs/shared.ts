@@ -27,6 +27,7 @@ const FILTER_KEYS: readonly (keyof ItemFilter)[] = [
   'author',
   'from_me',
   'parent_item_id',
+  'top_level_only',
   'has_attachment',
   'media_kind',
   'date_field',

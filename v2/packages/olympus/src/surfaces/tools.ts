@@ -332,6 +332,7 @@ function buildItemFilterProperties(
     author: str('Sender/author only.'),
     from_me: bool(),
     parent_item_id: str('Parent item ID (attachments).'),
+    top_level_only: bool('Match only top-level messages/items (excludes child attachment rows).'),
     has_attachment: bool(),
     media_kind: oneOf(
       [strEnum(MEDIA_KINDS), { type: 'array', items: strEnum(MEDIA_KINDS) }],

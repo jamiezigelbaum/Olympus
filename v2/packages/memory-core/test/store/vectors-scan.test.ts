@@ -165,7 +165,10 @@ storeTest(
       parent_item_id: { parent_item_id: parent.item_id },
       has_attachment: { has_attachment: true },
       media_kind: { media_kind: ['document', 'image'] },
-    } satisfies Record<Exclude<keyof ItemFilter, 'date_field' | 'after' | 'before'>, ItemFilter>;
+    } satisfies Record<
+      Exclude<keyof ItemFilter, 'date_field' | 'after' | 'before' | 'top_level_only'>,
+      ItemFilter
+    >;
     await addCandidates('base', included.id, matchingFields, true);
     await addExcluded(excluded.id, 'base', { source: excludedSource });
     for (const [field, filter] of Object.entries(filters)) {
@@ -186,6 +189,14 @@ storeTest(
       await addExcluded(partition.id, field, outside);
       await check(field, field, { account_id: partition.id, ...filter });
     }
+
+    const topLevelPartition = await account(store, 'top-level-only');
+    await addCandidates('top-level', topLevelPartition.id, { parent_item_id: null });
+    await addExcluded(topLevelPartition.id, 'top-level', { parent_item_id: parent.item_id });
+    await check('top_level_only', 'top-level', {
+      account_id: topLevelPartition.id,
+      top_level_only: true,
+    });
   },
 );
 

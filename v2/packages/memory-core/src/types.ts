@@ -555,6 +555,7 @@ export interface ItemFilter {
   author?: string;
   from_me?: boolean;
   parent_item_id?: string;
+  top_level_only?: boolean;
   has_attachment?: boolean;
   media_kind?: MediaKind | MediaKind[];
   date_field?: 'authored_at' | 'saved_at';

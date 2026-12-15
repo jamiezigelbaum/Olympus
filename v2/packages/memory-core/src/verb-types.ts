@@ -252,6 +252,7 @@ export interface ReadResult {
   readonly items: readonly ReadItemPayload[];
   readonly messages?: readonly import('./types.ts').FormattedMessage[];
   readonly next_cursor?: string;
+  readonly page_capped_reason?: 'response_size_budget';
   readonly direct_send?: DirectSendReceipt;
   readonly secure_marker?: string;
   readonly omitted_secure_count: number;

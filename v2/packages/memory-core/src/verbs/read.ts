@@ -128,6 +128,7 @@ async function formatSelectedPage(
   page: SelectedPage,
   deps: VerbsDeps,
   nextCursor?: string | null,
+  budgetCapped = false,
 ): Promise<ReadResult> {
   const maxChars = deps.limits.TOOL_RESULT_VERBATIM_MAX_CHARS;
   if (page.firstTruncated && page.rows.length > 0) {
@@ -138,6 +139,9 @@ async function formatSelectedPage(
       items: [payload],
       messages: [],
       ...(nextCursor ? { next_cursor: nextCursor } : {}),
+      ...(budgetCapped && nextCursor
+        ? { page_capped_reason: 'response_size_budget' as const }
+        : {}),
       omitted_secure_count: first.content_withheld && first.tier > LEVEL_PRIVATE ? 1 : 0,
     };
   }
@@ -152,6 +156,7 @@ async function formatSelectedPage(
     items: [],
     messages,
     ...(nextCursor ? { next_cursor: nextCursor } : {}),
+    ...(budgetCapped && nextCursor ? { page_capped_reason: 'response_size_budget' as const } : {}),
     omitted_secure_count: omittedSecure,
   };
 }
@@ -263,6 +268,7 @@ export async function executeRead(
       const selected: SelectedPage = { rows: [], usedChars: 0, firstTruncated: false };
       let cursor = input.cursor;
       let nextCursor: string | null = null;
+      let budgetCapped = false;
       while (selected.rows.length < limitTarget) {
         const fetchPage = (limit: number) =>
           deps.store.listItems(scope, { filter: prep.filter, sort, limit, cursor });
@@ -275,6 +281,7 @@ export async function executeRead(
         }
         const { kept, stopped } = selectBudgetedRows(page.items, maxChars, selected);
         if (stopped) {
+          budgetCapped = true;
           if (!probe) {
             nextCursor =
               kept === 0
@@ -291,7 +298,7 @@ export async function executeRead(
       }
       if (probe) return buildProbeResult(selected.rows);
       return attachFreshness(
-        await formatSelectedPage(scope, selected, deps, nextCursor),
+        await formatSelectedPage(scope, selected, deps, nextCursor, budgetCapped),
         prep.freshness,
       );
     }
@@ -309,6 +316,7 @@ export async function executeRead(
         const convFilter = { conversation_id: target.conversation_id };
         let cursor = input.cursor;
         let nextCursor: string | null = null;
+        let budgetCapped = false;
         while (selected.rows.length < limitTarget) {
           const fetchPage = (limit: number) =>
             deps.store.listItems(scope, { filter: convFilter, sort, limit, cursor });
@@ -321,6 +329,7 @@ export async function executeRead(
           }
           const { kept, stopped } = selectBudgetedRows(page.items, maxChars, selected);
           if (stopped) {
+            budgetCapped = true;
             if (!probe) {
               nextCursor =
                 kept === 0
@@ -337,7 +346,7 @@ export async function executeRead(
         }
         if (probe) return buildProbeResult(selected.rows);
         return attachFreshness(
-          await formatSelectedPage(scope, selected, deps, nextCursor),
+          await formatSelectedPage(scope, selected, deps, nextCursor, budgetCapped),
           prep?.freshness,
         );
       }

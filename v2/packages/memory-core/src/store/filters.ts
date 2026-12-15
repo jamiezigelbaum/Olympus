@@ -138,28 +138,73 @@ function personDisplayMatchPredicate(colExpr: string, rawQuery: string): SqlPred
   };
 }
 
+const ORDINAL_PAIRS: readonly (readonly [string, string])[] = [
+  ['first', '1st'],
+  ['second', '2nd'],
+  ['third', '3rd'],
+  ['fourth', '4th'],
+  ['fifth', '5th'],
+  ['sixth', '6th'],
+  ['seventh', '7th'],
+  ['eighth', '8th'],
+  ['ninth', '9th'],
+  ['tenth', '10th'],
+  ['eleventh', '11th'],
+  ['twelfth', '12th'],
+  ['thirteenth', '13th'],
+  ['fourteenth', '14th'],
+  ['fifteenth', '15th'],
+  ['sixteenth', '16th'],
+  ['seventeenth', '17th'],
+  ['eighteenth', '18th'],
+  ['nineteenth', '19th'],
+  ['twentieth', '20th'],
+];
+
+const ORDINAL_SWAP: ReadonlyMap<string, string> = new Map(
+  ORDINAL_PAIRS.flatMap(([word, num]) => [
+    [word, num],
+    [num, word],
+  ]),
+);
+
+function swapOrdinalToken(tok: string): string {
+  return ORDINAL_SWAP.get(tok) ?? tok;
+}
+
+function buildConversationQueryVariants(rawQuery: string): readonly string[] {
+  const folded = foldSearchText(rawQuery.trim());
+  if (!folded) return [];
+  const swapped = folded.split(/\s+/).map(swapOrdinalToken).join(' ');
+  return swapped !== folded ? [folded, swapped] : [folded];
+}
+
 export function conversationQueryPredicate(rawQuery: string, alias = 'cq'): SqlPredicate | null {
   const q = rawQuery.trim();
   if (!q) return null;
-  const folded = foldSearchText(q);
-  const like = `%${escapeLike(folded)}%`;
-  const tri = buildTrigramQuery(q);
-  const branches: string[] = [`fold_text(${alias}.title) LIKE ? ESCAPE '\\'`];
-  const params: SqlParam[] = [like];
-  if (tri) {
-    branches.push(
-      `${alias}.id IN (SELECT ne.target_id FROM names_trigram_fts nf JOIN names_fts_entries ne ON ne.rowid = nf.rowid WHERE ne.entity_kind = 'conversation' AND names_trigram_fts MATCH ?)`,
-    );
-    params.push(tri);
-  }
-  const tokens = [
-    ...new Set((folded.match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => t.length >= 2)),
-  ].slice(0, MAX_CONV_QUERY_TOKENS);
-  if (tokens.length >= 2) {
-    branches.push(
-      `(${tokens.map(() => `fold_text(${alias}.title) LIKE ? ESCAPE '\\'`).join(' AND ')})`,
-    );
-    for (const tok of tokens) params.push(`%${escapeLike(tok)}%`);
+  const variants = buildConversationQueryVariants(q);
+  if (variants.length === 0) return null;
+  const branches: string[] = [];
+  const params: SqlParam[] = [];
+  for (const folded of variants) {
+    branches.push(`fold_text(${alias}.title) LIKE ? ESCAPE '\\'`);
+    params.push(`%${escapeLike(folded)}%`);
+    const tri = buildTrigramQuery(folded);
+    if (tri) {
+      branches.push(
+        `${alias}.id IN (SELECT ne.target_id FROM names_trigram_fts nf JOIN names_fts_entries ne ON ne.rowid = nf.rowid WHERE ne.entity_kind = 'conversation' AND names_trigram_fts MATCH ?)`,
+      );
+      params.push(tri);
+    }
+    const tokens = [
+      ...new Set((folded.match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => t.length >= 2)),
+    ].slice(0, MAX_CONV_QUERY_TOKENS);
+    if (tokens.length >= 2) {
+      branches.push(
+        `(${tokens.map(() => `fold_text(${alias}.title) LIKE ? ESCAPE '\\'`).join(' AND ')})`,
+      );
+      for (const tok of tokens) params.push(`%${escapeLike(tok)}%`);
+    }
   }
   return {
     clause: branches.length === 1 ? branches[0]! : `(${branches.join(' OR ')})`,
@@ -232,6 +277,15 @@ function buildContainerFilterSql(
     );
     if (target === 'item') params.push(filter.parent_item_id);
     else params.push(LEVEL_SECRET, filter.parent_item_id);
+  }
+
+  if (filter.top_level_only === true) {
+    clauses.push(
+      target === 'item'
+        ? `${alias}.parent_item_id IS NULL`
+        : `EXISTS (SELECT 1 FROM items pi WHERE pi.account_id = ${alias}.id AND pi.status = 'live' AND pi.tier != ? AND pi.parent_item_id IS NULL)`,
+    );
+    if (target === 'account') params.push(LEVEL_SECRET);
   }
 
   return { clauses, params };
@@ -356,6 +410,7 @@ export function hasItemLevelFilter(f?: ItemFilter): boolean {
       f.author !== undefined ||
       f.from_me !== undefined ||
       f.parent_item_id !== undefined ||
+      f.top_level_only === true ||
       f.has_attachment !== undefined ||
       f.media_kind !== undefined ||
       f.after !== undefined ||

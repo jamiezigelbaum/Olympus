@@ -55,6 +55,7 @@ const BOOL_FLAGS = new Set([
   'junk-only',
   'skipped-folders-only',
   'from-me',
+  'top-level-only',
   'has-attachment',
   'deep-read',
   'include-media',
@@ -161,6 +162,9 @@ export function parseItemFilter(p: ParsedArgs): ItemFilter {
   }
   if (p.bools.has('from-me')) {
     f.from_me = p.bools.get('from-me');
+  }
+  if (p.bools.has('top-level-only')) {
+    f.top_level_only = p.bools.get('top-level-only');
   }
   if (p.bools.has('has-attachment')) {
     f.has_attachment = p.bools.get('has-attachment');

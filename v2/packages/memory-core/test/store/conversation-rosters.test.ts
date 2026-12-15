@@ -7,6 +7,8 @@ import {
   createElevatedReadScope,
   createPrivateReadScope,
 } from '../../src/index.ts';
+import type { ModelRouter } from '../../src/contracts/model-provider.ts';
+import { executeRead } from '../../src/verbs/read.ts';
 import { openStore } from '../../src/store/index.ts';
 import { commitNormalizedBatch } from '../../src/connectors/ingest.ts';
 import { createScriptedSecretScreen } from '../fixtures/secret-screen.ts';
@@ -280,6 +282,110 @@ describe('conversation_participants rosters', () => {
         expect(afterSecretConv.conversations[0]!.participant_count).toBeUndefined();
         expect(afterSecretConv.conversations[0]!.participants).toBeUndefined();
         expect(afterSecretConv.conversations[0]!.roster_complete).toBeUndefined();
+
+        // 6. Ordinal normalization in conversation_query ("Happy Fifth" <-> "Happy 5th") + top_level_only counts
+        await commitNormalizedBatch(
+          {
+            conversations: [
+              {
+                external_id: 'chat-5th',
+                kind: 'group',
+                title: 'Happy 5th(!) Friends',
+              },
+            ],
+            items: [
+              {
+                part: 'messages',
+                external_id: 'root-text',
+                conversation_external_id: 'chat-5th',
+                media_kind: 'text',
+                message_kind: 'message',
+                body_text: 'Text only post',
+                authored_at: 1_700_000_100_000,
+                saved_at: 1_700_000_100_000,
+                status: 'live',
+              },
+              {
+                part: 'messages',
+                external_id: 'root-with-media',
+                conversation_external_id: 'chat-5th',
+                media_kind: 'text',
+                message_kind: 'message',
+                body_text: 'Post with two photos',
+                authored_at: 1_700_000_110_000,
+                saved_at: 1_700_000_110_000,
+                status: 'live',
+              },
+              {
+                part: 'messages',
+                external_id: 'child-photo-1',
+                parent_external_id: 'root-with-media',
+                conversation_external_id: 'chat-5th',
+                media_kind: 'image',
+                message_kind: 'message',
+                body_text: 'photo 1',
+                authored_at: 1_700_000_110_000,
+                saved_at: 1_700_000_110_000,
+                status: 'live',
+              },
+              {
+                part: 'messages',
+                external_id: 'child-photo-2',
+                parent_external_id: 'root-with-media',
+                conversation_external_id: 'chat-5th',
+                media_kind: 'image',
+                message_kind: 'message',
+                body_text: 'photo 2',
+                authored_at: 1_700_000_110_000,
+                saved_at: 1_700_000_110_000,
+                status: 'live',
+              },
+            ],
+            done: true,
+          },
+          {
+            store,
+            limits: DEFAULT_LIMITS,
+            source: 'sample-chat',
+            defaultPart: 'messages',
+            accountId: account.id,
+            mode: 'connector',
+          },
+        );
+        const fifthMatch = await store.listConversations(scope, {
+          filter: { conversation_query: 'Happy Fifth' },
+          limit: 10,
+        });
+        expect(fifthMatch.conversations.map((c) => c.title)).toEqual(['Happy 5th(!) Friends']);
+        const fifthId = fifthMatch.conversations[0]!.conversation_id;
+        const allRowsCount = await store.countItems(scope, { conversation_id: fifthId });
+        expect(allRowsCount.exact_count).toBe(4);
+        const topLevelCount = await store.countItems(scope, {
+          conversation_id: fifthId,
+          top_level_only: true,
+        });
+        expect(topLevelCount.exact_count).toBe(2);
+
+        // 7. executeRead reports page_capped_reason when stopped early by response size budget
+        const budgetCappedRead = await executeRead(
+          scope,
+          {
+            last_n: 10,
+            order: 'oldest_first',
+          },
+          {
+            kind: 'filter',
+            filter: { conversation_id: fifthId, top_level_only: true },
+          },
+          {
+            store,
+            models: {} as ModelRouter,
+            limits: { ...DEFAULT_LIMITS, TOOL_RESULT_VERBATIM_MAX_CHARS: 1000 },
+          },
+        );
+        expect(budgetCappedRead.messages?.length).toBe(1);
+        expect(budgetCappedRead.next_cursor).toBeTruthy();
+        expect(budgetCappedRead.page_capped_reason).toBe('response_size_budget');
       } finally {
         await store.close();
       }
