@@ -2,7 +2,7 @@
 
 # Olympus 2.0
 
-**Your machine, your memory. Keep your confidential things confidential.**
+**Your machine, your memory. Keep your private things private.**
 
 Olympus 2.0 is a local-first memory engine and OpenClaw/MCP plugin that keeps your email, files, notes, and messages on your own computer and enforces per-item privacy gates across every AI app you connect. Runs on macOS (13+) and Linux (Ubuntu 24.04 LTS and Omarchy). Free and open source under the MIT License.
 
@@ -32,9 +32,9 @@ Olympus is made by Jamie Zigelbaum and published by his company, Open Coordinati
 Every email, file, note, and message is judged individually on its own content as **Internal**, **Confidential**, or **Secret**, unless an explicit owner rule applies (`item` > narrowest folder/chat > `account` > `source` > automatic judge). **Automatic labels can be wrong** — you can inspect and change any item, chat, folder, person, or source rule in the dashboard or CLI.
 
 - **Internal:** Eligible for connected AI apps to list, search, read, and answer from with citations.
-- **Confidential:** Protected by your disclosure gate (`Ask me first` by default; also supports `Send it` and `Never send`).
-  - In **Ask me first** (default), untrusted AI apps see only a withheld notice (`"Confidential, needs your approval"`) and cannot read the content until you explicitly approve (via OpenClaw inline approval or the local dashboard approval page) or query through a verified secure-model agent.
-  - In **Send it**, direct owner chats may receive Confidential items with a `"Confidential, sent at your request"` marker, capped at 10 distinct items per turn on raw reads.
+- **Confidential:** Protected by your disclosure gate (**Send it** by default, or **Ask me first**).
+  - In **Send it** (default), direct owner chats may receive Confidential items when you ask, marked `"Confidential, sent at your request"` and capped at 10 distinct items per turn on raw reads. Background jobs, group chats, and untrusted callers cannot read Confidential content.
+  - In **Ask me first**, non-secure AI apps see only a withheld notice (`"Confidential, needs your approval"`) until you explicitly approve (via OpenClaw inline approval or the local dashboard approval page) or query through a verified secure-model agent.
   - Every Confidential disclosure is recorded in a local audit log (`audit.jsonl`) viewable under **Privacy → Activity**.
 - **Secret:** Passwords, API keys, private keys, and recovery codes. Once Olympus recognizes a Secret (via the local deterministic secret screen or an owner Secret rule), its body is cleared (`NULL`), zero chunks/FTS/vectors are stored, and it is never sent or answered from. Olympus keeps only a minimal tombstone/location record with screened metadata so future syncs do not re-index it. **Recognition can miss** secrets that do not match known patterns.
 

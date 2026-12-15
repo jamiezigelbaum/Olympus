@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Fix it on your computer - Olympus help</title>
-  <meta name="description" content="What is only in Olympus on your computer (the Inbox, Keys with anonymous answers, Agents, Build a connector), how to open it, and how to fix what Olympus asks you to fix there.">
+  <meta name="description" content="What is only in Olympus on your computer (Settings, Models, connected apps, Build a connector), how to open it, and how to fix what Olympus asks you to fix there.">
   <meta name="color-scheme" content="light">
   <meta name="referrer" content="no-referrer">
   <link rel="stylesheet" href="/assets/brand.css?v=1.0.0">
@@ -34,26 +34,22 @@
       <h2 id="only-here">What is only on your computer</h2>
       <p>These live only in Olympus on your computer, under <strong>On this computer</strong>. No AI app can show them or change them.</p>
       <ul>
-        <li><strong>Inbox</strong>: the answers to questions your agents asked that need your private things, and to the questions you ask yourself in <strong>Ask a question</strong>, kept on this computer. <a href="/open/private/">Open Inbox</a>.</li>
-        <li><strong>Keys</strong>: your Venice, Readwise and X keys, and the <strong>Anonymous answers</strong> switch.</li>
-        <li><strong>Agents</strong>: remote access, and the agents connected to Olympus, each with <strong>Revoke</strong>.</li>
+        <li><strong>Settings &rarr; Advanced</strong>: your Tinfoil and Venice model keys, spending caps, limits, backups, and custom OAuth apps.</li>
+        <li><strong>Settings</strong>: passkey sign-in, updates, and connected AI apps, each with <strong>Revoke</strong>.</li>
         <li><strong>Build a connector</strong>: for a source Olympus does not have yet.</li>
       </ul>
-      <p>To reach them, <a href="#open-olympus">open Olympus on your computer</a>, then choose <strong>Open</strong> next to the one you want under <strong>On this computer</strong>.</p>
+      <p>To reach them, <a href="#open-olympus">open Olympus on your computer</a> and sign in with your passkey.</p>
 
       <h2 id="open-olympus">Open Olympus on your computer</h2>
-      <p>On the computer running Olympus, go to <a href="/open/dashboard/">olympusplugin.ai/open/dashboard</a> and choose <strong>Open Olympus</strong>; if your browser asks whether to open Olympus, choose <strong>Open</strong>. In ChatGPT, <strong>Connect</strong> and <strong>Fix this on your computer</strong> in the Olympus dashboard do the same for you. If nothing opens (on a phone, or with an older Olympus), open a terminal on your computer and run:</p>
-      <pre><code>olympus dashboard</code></pre>
-      <p>It opens the Olympus dashboard in your computer's browser. The link works once, for 15 minutes; run the command again for a new one. If the terminal says Olympus is not running, see <a href="/help/mac-offline/">Your AI says your computer is offline</a>.</p>
+      <p>On the computer running Olympus, go to <a href="/open/dashboard/">olympusplugin.ai/open/dashboard</a> and choose <strong>Open Olympus</strong>; if your browser asks whether to open Olympus, choose <strong>Open</strong>. In ChatGPT, <strong>Connect</strong> and <strong>Fix this on your computer</strong> in the Olympus dashboard do the same for you. If nothing opens (on a phone, or with an older Olympus), open this address in your computer's browser:</p>
+      <pre><code>http://localhost:41900</code></pre>
+      <p>Sign in with your passkey. If the page doesn't load, see <a href="/help/mac-offline/">Your AI says your computer is offline</a>.</p>
 
       <h3 id="headless">On a Linux computer without a screen</h3>
-      <p>If Olympus runs on an Omarchy computer you reach over SSH, only your own account there can open Olympus or approve an AI app. From the computer you sit at, open a secure tunnel to it (<code>olympus doctor</code> on that computer prints the exact path for your user; it looks like this):</p>
-      <pre><code>ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8010:/run/user/1000/olympus/worker.sock you@your-computer</code></pre>
-      <p>Then, on that computer, run <code>olympus dashboard --no-open</code> and open the link it prints on the computer you sit at.</p>
-      <p>Approving ChatGPT, Claude or Grok works the same way: the approval page opens through the tunnel.</p>
-      <p>Signing in to Gmail or Google Drive works through the tunnel too: keep it open, open the sign-in link on the computer you sit at, and Google returns you to Olympus through it. Without the tunnel, the last page after you allow access does not load. Its address still finishes the sign-in: copy the whole address from the address bar and, on the computer running Olympus, run (keeping the quotes):</p>
-      <pre><code>olympus connect finish 'http://127.0.0.1:8010/oauth/callback/gmail?…'</code></pre>
-      <p>Do it within 10 minutes of choosing <strong>Connect</strong>; after that, choose <strong>Connect</strong> again.</p>
+      <p>If Olympus runs on a Linux computer you reach over SSH, only your own account there can open Olympus or approve an AI app. From the computer you sit at, open a secure tunnel to it (or run <code>olympus tunnel you@your-computer</code> on that computer to print the exact command):</p>
+      <pre><code>ssh -N -L 41900:127.0.0.1:41900 you@your-computer</code></pre>
+      <p>Then open <code>http://localhost:41900</code> in your browser and sign in with your passkey.</p>
+      <p>Approving ChatGPT, Claude or Grok and signing in to Gmail or Google Drive work through the same tunnel: keep it open while Google returns you to Olympus.</p>
 
       <h2 id="google">Connect Gmail or Google Drive</h2>
       <p>Google sign-in happens on the computer where Olympus runs, so your Google account connects straight to it. In ChatGPT, <strong>Connect</strong> gives you a link: open it on that computer and it continues to Google. On a phone the link says to open it on your computer instead; Gmail and Google Drive cannot be connected from a phone. If Olympus runs on a computer you reach over SSH, see <a href="#headless">On a Linux computer without a screen</a>.</p>
@@ -71,9 +67,7 @@
         <li>Open <a href="https://console.cloud.google.com/auth/overview">Google Auth Platform</a>, choose <strong>Get started</strong>, name the app Olympus, give your own email for support and contact, and choose <strong>External</strong>.</li>
         <li>Under <strong>Audience</strong>, choose <strong>Publish app</strong>. If you leave it in Testing, Google ends the connection every 7 days.</li>
         <li>Under <strong>Clients</strong>, choose <strong>Create client</strong>, pick <strong>Desktop app</strong>, name it Olympus, and keep the <strong>Client ID</strong> and <strong>Client secret</strong> it shows. Google needs both when it hands the connection to Olympus.</li>
-        <li>On the computer running Olympus, open a terminal and run, with your Client ID:
-          <pre><code>olympus connect gmail --client-id YOUR-CLIENT-ID --client-secret-stdin --detach</code></pre>
-          It waits for the secret: paste your Client secret, press Return, then press Control-D. The secret stays on your computer. Then sign in and allow access on the Google page it opens (or open the <code>authorizationUrl</code> it prints). Use <code>google-drive</code> instead of <code>gmail</code> for Drive. <code>olympus connect status gmail</code> says <strong>connected</strong> when it worked.</li>
+        <li>In Olympus on your computer, open <strong>Settings &rarr; Advanced</strong> to save your custom Google Client ID and Client secret, then connect Gmail or Google Drive under <strong>Sources</strong> (or run <code>olympus sign-in gmail</code> / <code>olympus sign-in gdrive</code>).</li>
       </ol>
       <p>Google still shows its unverified-app warning for your own app, now naming you as the developer. Continue the same way.</p>
 
@@ -91,31 +85,22 @@
       <h2 id="reconnect">Reconnect a source</h2>
       <p>When X bookmarks or Readwise stop syncing because their sign-in or token expired, <a href="#open-olympus">open Olympus on your computer</a>, find the source under <strong>Sources</strong> and reconnect it (for Readwise, paste a new token). Gmail, Google Drive and Dropbox reconnect the same way. In ChatGPT, Dropbox also reconnects with <strong>Reconnect</strong> in the Olympus dashboard; for Gmail and Google Drive, <strong>Reconnect</strong> there gives you a link to open on your computer.</p>
 
-      <h2 id="private">Read your private answers, or turn on anonymous answers</h2>
-      <p>Private answers are in the <strong>Inbox</strong> on your computer: <a href="/open/private/">open Inbox</a>, or <a href="#open-olympus">open Olympus on your computer</a> and choose <strong>Open</strong> next to <strong>Inbox</strong> under <strong>On this computer</strong>. Anonymous answers are on <strong>Keys</strong>, under <strong>On this computer</strong>.</p>
-      <ul>
-        <li><strong>Private answers.</strong> When an AI app other than ChatGPT asks something only your private things can answer, and Olympus does not hand it an answer, Olympus records the question, answers it on this computer with the model built into Olympus, and tells the app the answer is in Olympus, with a link that opens it on this computer. ChatGPT shows private answers in its own private answer panel; Olympus answers a ChatGPT question in the Inbox only if the panel does not collect it in time. <strong>Needs you</strong> on your computer counts the answers you have not read. Answers stay until you choose <strong>Delete</strong> or <strong>Delete all</strong> or revoke the app that asked; a question nobody has answered is removed after seven days. Olympus gives no AI app a way to read the Inbox, and an app gets only the link. The Inbox is a file your computer account can open, though, so an app you let read your files or run programs, such as a coding agent, could open it like your other files.</li>
-        <li><strong>Ask a question.</strong> On the same page, choose which model answers. The <strong>Local model</strong> sends nothing off your computer. A <strong>Venice model</strong> receives the passages of your files it needs, and is available only if your privacy settings allow Private items to go to Venice; a Venice key alone does not allow it. A <strong>zkAPI model</strong> receives only your prepared question, and what you ask can still identify you. Every answer lands in the Inbox, with what was sent to Venice or zkAPI.</li>
-        <li><strong>Anonymous answers</strong> are under <strong>Anonymous answers</strong> on <strong>Keys</strong>. They work on a Mac and on Omarchy and Ubuntu 24.04 LTS (x64), and are off until you turn them on there; your agent can then send a question anonymously, through zkAPI and Tor, using your own zkAPI account.</li>
-      </ul>
-      <p>In Olympus versions before 1.1.0 this page was called <strong>Private answers</strong>: it listed waiting questions to answer with <strong>Answer</strong> or <strong>Dismiss</strong>, and <strong>Anonymous answers</strong> sat on the same page. In versions before 1.0.0 there is no such page: <strong>Anonymous answers</strong> has its own row under <strong>On this computer</strong>.</p>
-
       <h2 id="answers">Answers have stopped working</h2>
       <p>This means the answer model you set up on your computer cannot be reached. <a href="#open-olympus">Open Olympus on your computer</a> and look under <strong>Models</strong>:</p>
       <ul>
-        <li>If you use <strong>Venice</strong>, check that your account has credit, and that its key is still valid: keys are on <strong>Keys</strong>, under <strong>On this computer</strong>. Paste a new key there if needed.</li>
+        <li>If you use <strong>Tinfoil</strong> or <strong>Venice</strong>, check that your account has credit and that its key is still valid under <strong>Settings &rarr; Advanced &rarr; Models</strong>. Paste a new key there if needed.</li>
         <li>If you use a <strong>local model</strong>, make sure the model server it names is running on your computer.</li>
       </ul>
-      <p>Then choose <strong>Check again</strong> (in ChatGPT, in the Olympus dashboard there). Personal answers keep working meanwhile.</p>
+      <p>Then choose <strong>Check again</strong> (in ChatGPT, in the Olympus dashboard there). Internal answers keep working meanwhile.</p>
 
       <h2 id="search">Search has stopped working</h2>
       <p>Your computer uses a custom search (embedding) model that cannot be reached. Make sure the model server it names under <strong>Models</strong> is running on your computer, then choose <strong>Check again</strong>. Changing the search model means indexing everything again, so Olympus only does that on your computer, when you ask.</p>
 
       <h2 id="models">Change models</h2>
-      <p>Models are set up on your computer, never in your AI app: <a href="/open/fix/models/">open Keys on your computer</a>, or <a href="#open-olympus">open Olympus on your computer</a> and choose <strong>Open</strong> next to <strong>Keys</strong> under <strong>On this computer</strong>. <strong>Models</strong> is at the top of that page, with the model keys; the built-in models need no setup. <strong>Anonymous answers</strong> is further down the same page (see <a href="#private">Read your private answers, or turn on anonymous answers</a>).</p>
+      <p>Models are set up on your computer, never in your AI app: <a href="#open-olympus">open Olympus on your computer</a> and go to <strong>Settings &rarr; Advanced &rarr; Models</strong>. The built-in local models need no setup.</p>
 
       <h2>Still stuck?</h2>
-      <p><a href="/support/">Contact support</a> and include the output of <code>olympus engine status</code>. Check it first: it contains file paths on your computer, but no message content.</p>
+      <p><a href="/support/">Contact support</a> and include the output of <code>olympus status</code>. Check it first: it contains file paths on your computer, but no message content.</p>
     </div>
   </main>
   <footer class="site-foot">

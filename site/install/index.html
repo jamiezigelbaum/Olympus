@@ -45,15 +45,15 @@
         <li><a href="https://omarchy.org">Omarchy</a> (Arch Linux) on an x86_64 computer. Omarchy already has everything else Olympus needs (a processor with SSE4.2, glibc 2.17 or later, systemd, and curl, tar and unzip).</li>
       </ul>
       <p>First install the tools Olympus uses to read scans, photos and voice notes:</p>
-      <pre><code>sudo pacman -S --needed tesseract tesseract-data-eng poppler libvips libheif ffmpeg</code></pre>
+      <pre><code>sudo pacman -S --needed bubblewrap poppler ffmpeg</code></pre>
       <p>Then, in a terminal:</p>
       <pre><code>curl -fsSL https://olympusplugin.ai/install-linux.sh | sh</code></pre>
 
       <h3 id="ubuntu">On Ubuntu 24.04 LTS</h3>
       <p>On an x86_64 computer, install the prerequisites, then run the installer:</p>
-      <pre><code>sudo apt install curl ca-certificates tar unzip coreutils findutils gawk grep diffutils procps util-linux systemd python3 tesseract-ocr tesseract-ocr-eng poppler-utils libvips-tools libheif1 ffmpeg
+      <pre><code>sudo apt install curl ca-certificates tar unzip coreutils findutils gawk grep diffutils procps util-linux systemd python3 bubblewrap poppler-utils ffmpeg
 curl -fsSL https://olympusplugin.ai/install-linux.sh | sh</code></pre>
-      <p>Other Linux distributions and ARM computers are not supported yet. Anonymous answers on Ubuntu need an administrator step; Olympus prints it when you run <code>olympus zkapi check-confinement</code>. Answers remain unavailable until the checks pass.</p>
+      <p>Other Linux distributions and ARM computers are not supported yet.</p>
 
       <p>It takes a minute or two. When it says <strong>Olympus is installed and running</strong> (on Linux, <strong>Installed for your user without an administrator password</strong>), connect your AI. On Omarchy it also adds <strong>Olympus</strong> to your app launcher (Super+Space), which opens the dashboard. Running the same line again later updates Olympus, or repairs it if it stopped. You can read the installer before you run it: <a href="/install.sh">Mac</a>, <a href="/install-linux.sh">Linux</a>.</p>
       <div class="note">
@@ -75,7 +75,7 @@ curl -fsSL https://olympusplugin.ai/install-linux.sh | sh</code></pre>
       </ul>
 
       <h2 id="sources"><span class="step" aria-hidden="true">3</span>Connect your sources</h2>
-      <p>Open the Olympus dashboard: in ChatGPT, ask <em>Show my Olympus dashboard</em>; on your computer, run <code>olympus dashboard</code>. Choose <strong>Connect</strong> next to Dropbox, Gmail or Google Drive and sign in with the accounts you already have. Pick which folders Olympus reads (<strong>Full</strong>, <strong>Names only</strong> or <strong>Skip</strong>), then <strong>Save and start</strong>. Other sources, such as X bookmarks or Readwise, are <a href="/help/on-your-computer/#connect">connected on your computer</a>.</p>
+      <p>Open the Olympus dashboard: in ChatGPT, ask <em>Show my Olympus dashboard</em>; on your computer, open <code>http://localhost:41900</code> and sign in with your passkey. Choose <strong>Connect</strong> next to Dropbox, Gmail or Google Drive and sign in with the accounts you already have. Pick which folders Olympus reads (<strong>Full</strong>, <strong>Names only</strong> or <strong>Skip</strong>), then <strong>Save and start</strong>. Other sources, such as X bookmarks or Readwise, are <a href="/help/on-your-computer/#connect">connected on your computer</a>.</p>
 
       <h2>What the installer does</h2>
       <ul>
@@ -95,7 +95,7 @@ curl -fsSL https://olympusplugin.ai/install-linux.sh | sh</code></pre>
 
       <h2>Check that it is running</h2>
       <p>In a new Terminal window:</p>
-      <pre><code>olympus engine status</code></pre>
+      <pre><code>olympus status</code></pre>
       <p>Look for <code>"ok": true</code>. If something is missing, the <code>missing</code> list says what to do next. See also <a href="/help/mac-offline/">what to do when your AI says your computer is offline</a>.</p>
 
       <h2 id="where">Where Olympus keeps things</h2>
@@ -106,7 +106,7 @@ curl -fsSL https://olympusplugin.ai/install-linux.sh | sh</code></pre>
             <tr><th scope="col">Folder</th><th scope="col">What is in it</th></tr>
           </thead>
           <tbody>
-            <tr><td><code>~/Library/Application Support/Olympus</code></td><td>The Olympus app, the previous version, and the Bun runtime</td></tr>
+            <tr><td><code>~/Library/Application Support/Olympus2</code></td><td>The Olympus app, the previous version, and the Bun runtime</td></tr>
             <tr><td><code>~/.local/bin/olympus</code></td><td>The <code>olympus</code> command</td></tr>
             <tr><td><code>~/Library/LaunchAgents/ai.olympusplugin.engine.plist</code></td><td>The login item that keeps Olympus running</td></tr>
             <tr><td><code>~/.olympus</code></td><td>Olympus settings and your privacy choices</td></tr>
@@ -123,9 +123,9 @@ curl -fsSL https://olympusplugin.ai/install-linux.sh | sh</code></pre>
             <tr><th scope="col">Folder</th><th scope="col">What is in it</th></tr>
           </thead>
           <tbody>
-            <tr><td><code>~/.local/share/olympus/engine</code></td><td>Olympus, the previous version, and its runtime</td></tr>
+            <tr><td><code>~/.local/share/olympus2</code></td><td>Olympus, the previous version, and its runtime</td></tr>
             <tr><td><code>~/.local/bin/olympus</code></td><td>The <code>olympus</code> command</td></tr>
-            <tr><td><code>~/.config/systemd/user/olympus-engine.service</code></td><td>The user service that keeps Olympus running</td></tr>
+            <tr><td><code>~/.config/systemd/user/olympus-v2.service</code></td><td>The user service that keeps Olympus running</td></tr>
             <tr><td><code>~/.config/olympus</code></td><td>Olympus settings, and its keys in an encrypted file</td></tr>
             <tr><td><code>~/.local/share/openclaw/olympus</code></td><td>Your index, the built-in models, and this computer's connection keys (the folder name is historical; OpenClaw is not needed)</td></tr>
           </tbody>
@@ -137,11 +137,9 @@ curl -fsSL https://olympusplugin.ai/install-linux.sh | sh</code></pre>
       <pre><code>curl -fsSL https://olympusplugin.ai/uninstall.sh | sh</code></pre>
       <p>On Linux:</p>
       <pre><code>curl -fsSL https://olympusplugin.ai/uninstall-linux.sh | sh</code></pre>
-      <p>On a Mac, this stops Olympus, removes its login item, and deletes the app, the runtime, the <code>olympus</code> command and the line the installer added to your shell profile. On Linux, it stops Olympus and removes its service, the app and the <code>olympus</code> command. Both keep your data and settings, and list where they are. To only stop Olympus and remove its login item, keeping the app, run <code>olympus engine uninstall</code> instead.</p>
-      <p>To delete your data too, do this <strong>before</strong> uninstalling. It cannot be undone:</p>
-      <pre><code>olympus engine stop
-olympus data delete --all</code></pre>
-      <p>Add <code>--dry-run</code> to the second line first to see what it will remove. To disconnect an AI app, remove Olympus in that app. See <a href="/privacy/#controls">Your controls</a> in the privacy policy for more.</p>
+      <p>On a Mac, this stops Olympus, removes its login item, and deletes the app, the runtime, the <code>olympus</code> command and the line the installer added to your shell profile. On Linux, it stops Olympus and removes its service, the app and the <code>olympus</code> command. Both keep your data and settings, and list where they are. To only stop Olympus without removing the app, unload its LaunchAgent on a Mac (<code>launchctl unload ~/Library/LaunchAgents/ai.olympusplugin.engine.plist</code>) or stop its user service on Linux (<code>systemctl --user disable --now olympus-v2.service</code>).</p>
+      <p>To delete a single source, run <code>olympus delete --source &lt;source&gt;</code>. To delete all Olympus 2.0 data, stop the Olympus service and remove your data folder (<code>~/Library/Application Support/Olympus2</code> on a Mac, <code>~/.local/share/olympus2</code> on Linux). It cannot be undone.</p>
+      <p> To disconnect an AI app, remove Olympus in that app. See <a href="/privacy/#controls">Your controls</a> in the privacy policy for more.</p>
     </div>
   </main>
   <footer class="site-foot">

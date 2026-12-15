@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Olympus: use ChatGPT, Claude and any AI while your private data stays private</title>
-  <meta name="description" content="Olympus keeps your email, files and messages on your own computer, judges each item Personal, Private or Secret, and works with ChatGPT, Claude, Grok and any MCP app. You decide what each model sees. Free and open source.">
+  <meta name="description" content="Olympus keeps your email, files and messages on your own computer, judges each item Internal, Confidential or Secret, and works with ChatGPT, Claude, Grok and any MCP app. You decide what each model sees. Free and open source.">
   <link rel="canonical" href="https://olympusplugin.ai/">
   <meta name="color-scheme" content="light">
   <meta name="referrer" content="no-referrer">
@@ -48,7 +48,7 @@
         "@id": "https://olympusplugin.ai/#software",
         "name": "Olympus",
         "url": "https://olympusplugin.ai/",
-        "description": "Olympus keeps your email, files and messages on your own computer, judges each item Personal, Private or Secret, and lets ChatGPT, Claude, Grok and any MCP app use what you allow. There is no hosted copy of your things and no account.",
+        "description": "Olympus keeps your email, files and messages on your own computer, judges each item Internal, Confidential or Secret, and lets ChatGPT, Claude, Grok and any MCP app use what you allow. There is no hosted copy of your things and no account.",
         "applicationCategory": "SecurityApplication",
         "operatingSystem": "macOS 13 or later (Apple silicon); Omarchy; Ubuntu 24.04 LTS (x86_64)",
         "license": "https://opensource.org/licenses/MIT",
@@ -111,7 +111,7 @@
     <section class="scene" aria-labelledby="s03-sources-title" data-scene id="how">
       <div class="visually-hidden">
         <h2 id="s03-sources-title">Your whole life, in one place.</h2>
-        <p>Gmail, Google Drive, Dropbox, Telegram, WhatsApp, X bookmarks and Readwise, or build your own. Stored and searched only on your computer: the search index is built there, by a model that runs even on a computer with 8 GB of memory. There is no hosted copy of your things.</p>
+        <p>Gmail, Google Drive, Dropbox, files on your computer, Evernote, Telegram, WhatsApp, Apple Messages, X bookmarks, Readwise and exports from other apps, or build your own. Stored and searched only on your computer: the search index is built there, by a model that runs even on a computer with 8 GB of memory. There is no hosted copy of your things.</p>
       </div>
       <div class="stage" data-film-scene="s03-sources" aria-hidden="true"></div>
     </section>
@@ -119,7 +119,7 @@
     <section class="scene" aria-labelledby="s04-classify-title" data-scene>
       <div class="visually-hidden">
         <h2 id="s04-classify-title">Every item, judged on its own.</h2>
-        <p>Each email, file and message is marked Personal, Private or Secret. Once Olympus recognizes a Secret, like a private key or saved password, it is never sent or answered from. Labels are automatic and can be wrong. New items count as Personal until Olympus has checked them.</p>
+        <p>Each email, file and message is marked Internal, Confidential or Secret. Once Olympus recognizes a Secret, like a private key or saved password, it is never sent or answered from. Labels are automatic and can be wrong. New items count as Confidential until Olympus has checked them.</p>
       </div>
       <div class="stage" data-film-scene="s04-classify" aria-hidden="true"></div>
     </section>
@@ -134,8 +134,8 @@
 
     <section class="scene" aria-labelledby="s05-local-title" data-scene>
       <div class="visually-hidden">
-        <h2 id="s05-local-title">Your computer answers first.</h2>
-        <p>Small models built into Olympus run on your computer, a Mac or a computer running Omarchy or Ubuntu 24.04 LTS: Qwen3.5 for private answers (2B or 4B, depending on memory), EmbeddingGemma 2 for search and photos, Qwen3-ASR for voice notes, and Apple Vision on a Mac or Tesseract on Linux for scans. In ChatGPT, private answers are written on your computer and shown only in a private panel.</p>
+        <h2 id="s05-local-title">Built-in local models.</h2>
+        <p>Small models built into Olympus run on your computer, a Mac or a computer running Omarchy or Ubuntu 24.04 LTS: EmbeddingGemma 2 for search and photos, and Qwen3.5 (2B or 4B, depending on memory) when no secure model is set up.</p>
       </div>
       <div class="stage" data-film-scene="s05-local" aria-hidden="true"></div>
     </section>
@@ -143,25 +143,9 @@
     <section class="scene" aria-labelledby="s06-venice-title" data-scene>
       <div class="visually-hidden">
         <h2 id="s06-venice-title">Venice.ai hides what you ask.</h2>
-        <p>Optional: private models that, under Venice's own terms, keep nothing you send.</p>
+        <p>Optional: private models that, under Venice's own terms, keep nothing you send. Tinfoil runs models on sealed hardware that Olympus checks on each connection.</p>
       </div>
       <div class="stage" data-film-scene="s06-venice" aria-hidden="true"></div>
-    </section>
-
-    <section class="scene" aria-labelledby="s07-zk-title" data-scene>
-      <div class="visually-hidden">
-        <h2 id="s07-zk-title">zkAPI hides who&rsquo;s asking.</h2>
-        <p>Paid anonymously and sent over Tor. No account, no card, no name: just proof the question is paid for. What you ask can still identify you. zkAPI is open source, from OpenAnonymity and the Ethereum Foundation. Anonymous answers work on a Mac and on Omarchy and Ubuntu 24.04 LTS (x64), and are off until you turn them on in Olympus on your computer, on its Keys page (olympusplugin.ai/open/fix/models).</p>
-      </div>
-      <div class="stage" data-film-scene="s07-zk" aria-hidden="true"></div>
-    </section>
-
-    <section class="scene" aria-labelledby="s08-zkq-title" data-scene>
-      <div class="visually-hidden">
-        <h3 id="s08-zkq-title">How an anonymous question leaves your computer.</h3>
-        <p>Unless you choose to send it as written or give it your own instructions, your computer first rewrites the question without your name, your numbers or your accounts. It pays for the question anonymously and, unless you turn Tor off, sends it over three Tor hops, with a fresh key for each question.</p>
-      </div>
-      <div class="stage" data-film-scene="s08-zkq" aria-hidden="true"></div>
     </section>
 
     <!-- The launch film: a live-action moment between scenes -->

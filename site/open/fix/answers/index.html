@@ -29,16 +29,14 @@
       <h2 id="by-hand">If nothing happens</h2>
       <p>On a phone, or on a computer where Olympus is not installed yet or is older, do it by hand:</p>
       <ol class="flow">
-        <li>On the computer running Olympus, open Terminal and run <code>olympus dashboard</code>. Olympus opens in your browser.</li>
-        <li>Under <strong>On this computer</strong>, open <strong>Keys</strong> and check the answer model under <strong>Models</strong>.</li>
+        <li>On the computer running Olympus, open <code>http://localhost:41900</code> in your browser and sign in with your passkey.</li>
+        <li>Open <strong>Settings</strong> &rarr; <strong>Advanced</strong> and check the answer model under <strong>Models</strong>.</li>
       </ol>
 
       <h2 id="on-a-server">If Olympus runs on a server</h2>
       <p>Open it on your computer through a secure tunnel. On your computer, run:</p>
-      <pre><code>ssh -N -L 8010:127.0.0.1:8010 you@your-server</code></pre>
-      <p>Then on the server, run this and open the link it prints in your computer's browser:</p>
-      <pre><code>olympus dashboard --no-open --target fix/answers</code></pre>
-      <p>8010 is the usual port. If the printed link shows another number, use that number on both sides of the tunnel: the link only works on that port. Replace <code>you@your-server</code> with how you sign in to the server.</p>
+      <pre><code>ssh -N -L 41900:127.0.0.1:41900 you@your-server</code></pre>
+      <p>Then open <code>http://localhost:41900</code> in your computer's browser and sign in with your passkey (or run <code>olympus tunnel you@your-server</code> on the server to print the exact command for a custom port). Replace <code>you@your-server</code> with how you sign in to the server.</p>
       <p>If your assistant runs on the server and your computer is paired with it (OpenClaw), you can ask it instead: <strong>Open Olympus on my computer</strong>.</p>
       <p class="meta">More help: <a href="/help/on-your-computer/#answers">Fix it on your computer</a>.</p>
     </div>

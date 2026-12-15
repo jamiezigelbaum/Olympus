@@ -53,7 +53,7 @@
         gsap.set(r, { top: i * LH });
         const slot = r.querySelector(".tier");
         const tag = tier === "secret" ? O.make("span", "s04-secret", slot, "SECRET")
-          : O.make("div", `stamp solid s04-tier ${tier}`, slot, tier.toUpperCase());
+          : O.make("div", `stamp solid s04-tier ${tier}`, slot, tier === "private" ? "CONFIDENTIAL" : "INTERNAL");
         return { r, nm: r.querySelector(".nm"), ld: r.querySelector(".ld"), tag, tier };
       });
 

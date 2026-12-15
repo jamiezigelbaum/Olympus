@@ -3,13 +3,13 @@
 > Olympus keeps your email, files and messages on your own computer and decides, item by item, what each AI may see. ChatGPT, Claude, Grok and any app that speaks MCP can use it, while your private things stay private. Free and open source (MIT), published by Open Coordination Unlimited, Inc.
 
 ## What it does
-- Indexes Gmail, Google Drive, Dropbox, Telegram, WhatsApp, X bookmarks and Readwise on your computer. There is no hosted copy of your things, no account and no subscription.
-- Judges every item as Personal, Private or Secret. Labels are automatic and can be wrong.
-- Personal: connected AI apps can read the parts that answer your question, with citations.
-- Private: only a model on your computer reads it, or Venice's private models if you turn them on. In ChatGPT only you see the answer; other apps get an answer written from it, which can repeat what it says.
+- Indexes Gmail, Google Drive, Dropbox, files on your computer, Evernote, Telegram, WhatsApp, Apple Messages, X bookmarks, Readwise and exports from other apps on your computer. There is no hosted copy of your things, no account and no subscription.
+- Judges every item as Internal, Confidential or Secret. Labels are automatic and can be wrong.
+- Internal: connected AI apps can read the parts that answer your question, with citations.
+- Confidential: a connected AI app gets it when you ask, marked as Confidential, up to 10 items a turn. With Ask me first, only after you approve it on your computer.
 - Secret: passwords, recovery codes and keys. Once Olympus recognizes a Secret, it is never sent or answered from.
 - ChatGPT, Claude and Grok reach your computer through Olympus's relay at mcp.olympusplugin.ai, which forwards requests without storing them. Apps on your computer, such as Claude Code and Codex, connect there directly.
-- Optional anonymous answers: Venice's private models, paid through zkAPI and sent over Tor. Off by default.
+- Optional secure models: Tinfoil on sealed hardware that Olympus checks on each connection, or Venice under its own terms.
 
 ## Runs on
 - Macs with Apple silicon on macOS 13 or later.

@@ -107,8 +107,9 @@ Tell your operator:
 3. **Review privacy defaults** under **Privacy**:
    - Every item is judged individually on its own content as **Internal**,
      **Confidential**, or **Secret** (automatic labels can be wrong).
-   - Default disclosure gate for **Confidential** items is **Ask me first**
-     (can be changed to **Send it** or **Never send** by the operator only).
+   - Disclosure gate for **Confidential** items defaults to **Send it**
+     (direct owner turns receive marked Confidential items up to 10 per turn;
+     the operator can switch to **Ask me first** to approve each disclosure).
    - Once recognized as **Secret**, an item's content is removed and never
      indexed, sent, or answered from (recognition can miss patterns).
 4. **Connect sources** under **Sources** (or via `./bin/olympus sign-in <source>`):

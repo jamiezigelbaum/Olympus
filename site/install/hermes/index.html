@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Connect Hermes to Olympus</title>
-  <meta name="description" content="Add Olympus to Hermes Agent as a local MCP server with four tools.">
+  <meta name="description" content="Add Olympus to Hermes Agent as a local MCP server with five tools.">
   <meta name="color-scheme" content="light">
   <meta name="referrer" content="no-referrer">
   <link rel="stylesheet" href="/assets/brand.css?v=1.0.0">
@@ -28,7 +28,7 @@
     <div class="wrap">
       <p class="crumb"><a href="/install/">All apps</a></p>
       <h1>Connect Hermes</h1>
-      <p class="lede">Hermes Agent runs Olympus as a local MCP server and sees four tools: ask, collect a long answer, check which sources are ready, and ask anonymously. Anonymous answers (Mac, or supported Linux x64) stay off until you turn them on in Olympus on your computer, under <strong>Anonymous answers</strong> on its <a href="/open/fix/models/">Keys</a> page.</p>
+      <p class="lede">Hermes Agent runs Olympus as a local MCP server and sees five tools: list, read, search, answer and manage.</p>
 
       <h2>Before you start</h2>
       <ul>
@@ -38,20 +38,20 @@
       <h2>Connect</h2>
       <ol class="flow">
         <li><strong>Add the server.</strong> Use the absolute path to the <code>olympus</code> command:
-          <pre><code>hermes mcp add olympus --command /absolute/path/to/olympus --args serve
+          <pre><code>hermes mcp add olympus --command /absolute/path/to/olympus --args mcp
 hermes mcp test olympus</code></pre>
         </li>
-        <li><strong>Limit it to four tools.</strong> Make the <code>olympus</code> entry in <code>~/.hermes/config.yaml</code> match:
+        <li><strong>Limit it to five tools.</strong> Make the <code>olympus</code> entry in <code>~/.hermes/config.yaml</code> match:
           <pre><code>mcp_servers:
   olympus:
     command: /absolute/path/to/olympus
-    args: [serve]
+    args: [mcp]
     tools:
-      include: [source_answer, source_answer_result, source_index_status, ask_anonymously]
+      include: [olympus_list, olympus_read, olympus_search, olympus_answer, olympus_manage]
       prompts: false
       resources: false</code></pre>
         </li>
-        <li><strong>Reload.</strong> Restart Hermes or run <code>/reload-mcp</code>. The tools appear as <code>mcp_olympus_source_answer</code>, <code>mcp_olympus_source_answer_result</code>, <code>mcp_olympus_source_index_status</code> and <code>mcp_olympus_ask_anonymously</code>.</li>
+        <li><strong>Reload.</strong> Restart Hermes or run <code>/reload-mcp</code>. The tools appear as <code>mcp_olympus_olympus_list</code>, <code>mcp_olympus_olympus_read</code>, <code>mcp_olympus_olympus_search</code>, <code>mcp_olympus_olympus_answer</code> and <code>mcp_olympus_olympus_manage</code>.</li>
         <li><strong>Add the skill (optional).</strong> Run <code>hermes skills install clawhub/olympus-hermes</code>, or copy the <a href="https://github.com/jamiezigelbaum/Olympus/tree/main/integrations/hermes/ask-sources">ask-sources</a> folder to <code>~/.hermes/skills/ask-sources/</code>, so Hermes knows when to ask.</li>
       </ol>
       <p class="meta">If you installed with the one line, on a Mac or supported Linux, the command is <code>~/.local/bin/olympus</code>. Under OpenClaw, it is <code>bin/olympus</code> inside the plugin folder: run <code>openclaw plugins inspect olympus --json</code> and use <code>plugin.rootDir</code>.</p>

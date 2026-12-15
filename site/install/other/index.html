@@ -36,12 +36,12 @@
       </ul>
 
       <h2>Connect</h2>
-      <p>Add a server named <strong>olympus</strong> whose command is the absolute path to <code>olympus</code>, with the argument <code>serve</code>. In apps that take a JSON config, that looks like:</p>
+      <p>Add a server named <strong>olympus</strong> whose command is the absolute path to <code>olympus</code>, with the argument <code>mcp</code>. In apps that take a JSON config, that looks like:</p>
       <pre><code>{
   "mcpServers": {
     "olympus": {
       "command": "/Users/you/.local/bin/olympus",
-      "args": ["serve"]
+      "args": ["mcp"]
     }
   }
 }</code></pre>
@@ -49,19 +49,19 @@
 
       <h2>Tell it when to ask Olympus</h2>
       <p>Paste this into wherever the app keeps its instructions. Then it asks Olympus on its own whenever your own records might hold the answer.</p>
-      <pre><code>Olympus is my private search over my own email, files, messages, notes, bookmarks and saved reading. You can ask it through its source_answer tool.
+      <pre><code>Olympus is my private search over my own email, files, messages, notes, bookmarks and saved reading. You can browse it with olympus_list, read exact text with olympus_read, search with olympus_search, and ask it with olympus_answer.
 
 Ask Olympus whenever my question might be answered from my own records: what someone told me, what a document or contract says, or when something happened. If you are not sure, ask it anyway. You do not need me to mention Olympus.
 
-Ask one question at a time, in plain words, and wait for each answer before asking the next. Answers can take a few minutes. If Olympus says it is still working and gives you a job_id, call source_answer_result with that job_id, again while it says working, and pass on the answer it returns. Do not ask the same question again.
+Ask one question at a time, in plain words, and wait for each answer before asking the next. If a tool returns status "running" with a call_id, poll the same tool with that call_id until it finishes instead of asking again.
 
 Pass on what Olympus answers with its citations, and say plainly what it could not find. Do not guess past it or fill gaps from memory.
 
-Use source_index_status only to check which of my sources are ready.</code></pre>
+Use olympus_manage only to check status or perform actions I ask for.</code></pre>
 
       <h2>Good to know</h2>
       <ul>
-        <li>Long answers are handed off: the app gets a job id and collects the answer with <code>source_answer_result</code>. The instructions above tell it how.</li>
+        <li>Long answers are handed off: the app gets a <code>call_id</code> and polls the same tool until it finishes. The instructions above tell it how.</li>
         <li>Apps that run in the cloud reach Olympus through the Olympus relay: ChatGPT, Claude, Grok and Grok Bot. Other cloud apps need a tunnel you run yourself.</li>
       </ul>
     </div>

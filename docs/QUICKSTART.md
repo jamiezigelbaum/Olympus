@@ -71,7 +71,7 @@ Default paths and ports (overridable via `OLYMPUS_DATA_DIR` and `OLYMPUS_PORT`):
 2. Open **Sources** to connect Gmail, Google Drive, Dropbox, Local files, Archive imports, X bookmarks, Telegram, WhatsApp, Readwise, Evernote, or Apple Messages (macOS).
    - You can also start OAuth sign-in from the CLI: `./bin/olympus sign-in <source>`.
    - Folder-based sources (such as Dropbox, Google Drive, Gmail labels, and Local files) support per-folder sync modes (`full`, `names_only`, `skip`) in both the dashboard and `./bin/olympus folder-mode`.
-3. Open **Privacy** to review automatic labels (**Internal**, **Confidential**, **Secret** — automatic labels can be wrong), configure your Confidential gate (`Ask me first` by default, `Send it`, or `Never send`), or add explicit owner rules.
+3. Open **Privacy** to review automatic labels (**Internal**, **Confidential**, **Secret** — automatic labels can be wrong), choose your Confidential gate (**Send it** by default, or **Ask me first**), or add explicit owner rules.
 
 ## 6. Connect AI apps
 

@@ -40,21 +40,21 @@
       <pre><code>Add Olympus to Codex as a local MCP server.
 Find the olympus command: use ~/.local/bin/olympus if it exists. Otherwise run
 `openclaw plugins inspect olympus --json` and use &lt;plugin.rootDir&gt;/bin/olympus.
-Then run: codex mcp add olympus -- &lt;absolute path to olympus&gt; serve
+Then run: codex mcp add olympus -- &lt;absolute path to olympus&gt; mcp
 Do not change any other configuration. Afterwards, list the Olympus tools
-to confirm source_answer is there.</code></pre>
+to confirm olympus_answer is there.</code></pre>
 
       <h2>Or add it yourself</h2>
-      <pre><code>codex mcp add olympus -- ~/.local/bin/olympus serve</code></pre>
+      <pre><code>codex mcp add olympus -- ~/.local/bin/olympus mcp</code></pre>
       <p class="meta">If you installed with the one line, on a Mac or supported Linux, the command is <code>~/.local/bin/olympus</code>. Under OpenClaw, it is <code>bin/olympus</code> inside the plugin folder: run <code>openclaw plugins inspect olympus --json</code> and use <code>plugin.rootDir</code>.</p>
 
       <h2>Tell it when to ask Olympus</h2>
       <p>Paste this into your <code>AGENTS.md</code>. Then it asks Olympus on its own whenever your own records might hold the answer.</p>
-      <pre><code>Olympus is my private search over my own email, files, messages, notes, bookmarks and saved reading. You can ask it through its source_answer tool.
+      <pre><code>Olympus is my private search over my own email, files, messages, notes, bookmarks and saved reading. You can search it with olympus_search and ask it with olympus_answer.
 
 Ask Olympus whenever my question might be answered from my own records: what someone told me, what a document or contract says, or when something happened. If you are not sure, ask it anyway. You do not need me to mention Olympus.
 
-Ask one question at a time, in plain words, and wait for each answer before asking the next. Answers can take a few minutes. If Olympus says it is still working and gives you a job_id, call source_answer_result with that job_id, again while it says working, and pass on the answer it returns. Do not ask the same question again.
+Ask one question at a time, in plain words, and wait for each answer before asking the next. If a tool returns status "running" with a call_id, poll the same tool with that call_id until it finishes instead of asking again.
 
 Pass on what Olympus answers with its citations, and say plainly what it could not find. Do not guess past it or fill gaps from memory.
 
