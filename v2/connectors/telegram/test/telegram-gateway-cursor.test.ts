@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 spec = importlib.util.spec_from_file_location("tg_reader", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
 spec.loader.exec_module(mod)
 
 async def run():
