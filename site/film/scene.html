@@ -25,6 +25,8 @@
     * { margin: 0; padding: 0; box-sizing: border-box; }
     /* No desk: the page's own background shows through, so the paper lies on the website itself. */
     html, body { width: 1920px; height: 1080px; overflow: hidden; background: transparent; }
+    /* iOS Safari enlarges small text inside the scaled-down frame, so scene text overlapped on iPhones. */
+    html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
     #stage { position: absolute; inset: 0; }
     /* The film's hand-offs from the Her film's last frame have no place on the page. */
     #s02-choice-her, #s02-choice-veil, #s01-open-her { display: none !important; }
