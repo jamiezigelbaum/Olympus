@@ -145,6 +145,7 @@ export interface StatusAvailableConnector {
   readonly display_name: string;
   readonly auth_kind: string;
   readonly connected_count: number;
+  readonly push_supported?: boolean;
   readonly auth_label?: string;
   readonly auth_help_url?: string;
 }

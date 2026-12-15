@@ -382,6 +382,30 @@ export const DASHBOARD_APP_JS = `(function () {
         setMsg(msgEl, 'Created.', 'ok');
         return;
       }
+      if (d.detail && d.detail.ingest_token) {
+        var pushBox = document.querySelector('[data-push-setup-box]');
+        var pushNote = document.querySelector('[data-push-setup-note]');
+        var pushCmd = document.querySelector('[data-push-setup-cmd]');
+        if (pushBox && pushCmd) {
+          var origin = window.location.origin || d.detail.push_url || 'http://127.0.0.1:41900';
+          var srcName = d.detail.source || op.source || 'source';
+          var acctId = d.detail.account_id || 'default';
+          if (pushNote) {
+            pushNote.textContent =
+              'To push from another computer (keep this token private), run:';
+          }
+          pushCmd.textContent =
+            'olympus push ' +
+            srcName +
+            ' --url ' +
+            origin +
+            ' --account-id ' +
+            acctId +
+            ' --token ' +
+            d.detail.ingest_token;
+          pushBox.hidden = false;
+        }
+      }
       setMsg(msgEl, d.summary || 'Done.', 'ok');
       if (op.op === 'check_update') {
         var updBtn = document.querySelector('[data-update-now-btn]');

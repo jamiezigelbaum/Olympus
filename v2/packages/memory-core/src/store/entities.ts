@@ -11,6 +11,7 @@ import type {
   RecordWorkFailureInput,
   UpsertAccountInput,
   UpsertConversationInput,
+  UpsertConversationParticipantsInput,
   UpsertIdentityInput,
   UpsertPersonInput,
 } from '../contracts/store.ts';
@@ -35,7 +36,11 @@ import {
   type WorkStage,
 } from '../types.ts';
 import { walkKeysetPages, type SqliteDatabase } from './driver.ts';
-import { applyUpsertConversation, resolveConversationByExternalId } from './conversations.ts';
+import {
+  applyUpsertConversation,
+  applyUpsertConversationParticipants,
+  resolveConversationByExternalId,
+} from './conversations.ts';
 import { placeholders, whereEq } from './filters.ts';
 import { createStoreFolders } from './folders.ts';
 import {
@@ -242,6 +247,11 @@ export function createStoreEntities(
 
     async upsertConversation(i: UpsertConversationInput): Promise<Conversation> {
       return written(applyUpsertConversation(db, limits, i));
+    },
+
+    async upsertConversationParticipants(i: UpsertConversationParticipantsInput): Promise<void> {
+      applyUpsertConversationParticipants(db, i);
+      afterWrite?.();
     },
 
     async findConversation(accountId: string, externalId: string): Promise<Conversation | null> {

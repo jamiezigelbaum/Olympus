@@ -83,6 +83,9 @@ async function executeList(
   if (kind === 'conversations') {
     const res = await deps.store.listConversations(scope, {
       filter: effective,
+      ...(input.include_participants !== undefined
+        ? { include_participants: input.include_participants }
+        : {}),
       limit,
       cursor: input.cursor,
     });

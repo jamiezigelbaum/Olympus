@@ -10,6 +10,7 @@ import type {
   MediaKind,
   MessageKind,
   OwnerRuleTargetKind,
+  ParticipantRole,
   SyncMode,
 } from '../types.ts';
 
@@ -115,6 +116,7 @@ export interface NormalizedSenderIdentity {
   readonly name_source: IdentityNameSource;
   readonly is_shared?: boolean;
   readonly link_reason?: string;
+  readonly role?: ParticipantRole;
 }
 
 export interface NormalizedSenderFact {
@@ -132,6 +134,8 @@ export interface NormalizedConversation {
   readonly title: string;
   readonly last_item_at?: number | null;
   readonly participants?: readonly NormalizedSenderIdentity[];
+  readonly roster_complete?: boolean;
+  readonly roster_synced_at?: number | null;
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 

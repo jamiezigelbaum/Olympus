@@ -428,6 +428,9 @@ export function createToolTable(options: ToolTableOptions): readonly OlympusTool
         kind: strEnum(['items', 'conversations', 'folders', 'count']),
         group_by: strEnum(['source', 'folder', 'chat', 'person', 'year']),
         sort: strEnum(['newest_saved', 'newest_authored', 'oldest_authored']),
+        include_participants: bool(
+          'For kind="conversations", include the full member roster (participants, roles, roster_complete). Automatically included when filtering by a single conversation_id.',
+        ),
         limit: int(
           `Max rows (default ${lim('LIST_DEFAULT_LIMIT')}, max ${lim('LIST_MAX_LIMIT')}).`,
           1,

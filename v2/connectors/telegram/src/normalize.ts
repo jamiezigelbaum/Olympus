@@ -166,6 +166,8 @@ export function normalizeSpoolFile(
         last_item_at: last,
         ...(par && { parent_external_id: par }),
         ...(meta && { metadata: meta }),
+        ...(c0.roster_complete !== undefined && { roster_complete: c0.roster_complete }),
+        ...(c0.roster_synced_at !== undefined && { roster_synced_at: c0.roster_synced_at }),
       };
     }
     if (part && !part.is_shared) acc.p.set(`${part.kind}:${part.value_norm}`, part);
@@ -177,6 +179,87 @@ export function normalizeSpoolFile(
     const parsed = parseJson(line);
     const inner = rec(parsed['message']);
     const [env, m]: [Rec, Rec] = inner ? [parsed, inner] : [{}, parsed];
+    if (m['record_kind'] === 'chat_roster' || env['record_kind'] === 'chat_roster') {
+      const rosterChat =
+        pickId(m, 'chat_id', 'chatId', 'conversationId') ?? idStr(env['conversation_id']);
+      if (!rosterChat) {
+        skipped += 1;
+        continue;
+      }
+      const rTitle =
+        ['chat_title', 'chatTitle', 'group_title'].map((k) => rawTitle(m[k])).find(Boolean) ?? '';
+      const rKind = convKind(pick(m, 'chat_type', 'chatType'), rosterChat);
+      const rosterComplete =
+        typeof m['roster_complete'] === 'boolean' ? m['roster_complete'] : undefined;
+      const rosterSyncedAt =
+        typeof m['roster_synced_at'] === 'number' && Number.isFinite(m['roster_synced_at'])
+          ? Math.trunc(m['roster_synced_at'])
+          : (parseMs(env['captured_at']) ?? nowMs);
+      putConv({
+        external_id: rosterChat,
+        kind: rKind,
+        title: rTitle,
+        ...(rosterComplete !== undefined ? { roster_complete: rosterComplete } : {}),
+        roster_synced_at: rosterSyncedAt,
+      });
+      const rawParticipants = Array.isArray(m['participants']) ? m['participants'] : [];
+      for (const rawP of rawParticipants) {
+        const pr = rec(rawP);
+        if (!pr) continue;
+        const pid = pickId(pr, 'id', 'user_id', 'userId');
+        const uname = handle(pick(pr, 'username', 'handle'));
+        const phone = pick(pr, 'phone');
+        const dn =
+          pick(pr, 'display_name', 'displayName', 'name') ??
+          uname ??
+          (pid ? `Telegram user ${pid}` : '');
+        const ns: M.IdentityNameSource = pick(pr, 'display_name', 'displayName', 'name')
+          ? 'profile'
+          : 'raw';
+        const rawRole = pick(pr, 'role');
+        const role: M.ParticipantRole | undefined =
+          rawRole === 'owner' || rawRole === 'admin' || rawRole === 'member' ? rawRole : undefined;
+        const roleO = role ? { role } : {};
+        if (pid) {
+          putConv(
+            { external_id: rosterChat, kind: rKind, title: rTitle },
+            {
+              kind: 'provider_id',
+              value_norm: pid,
+              display_name: dn,
+              name_source: ns,
+              link_reason: 'telegram_group_roster',
+              ...roleO,
+            },
+          );
+        } else if (uname) {
+          putConv(
+            { external_id: rosterChat, kind: rKind, title: rTitle },
+            {
+              kind: 'handle',
+              value_norm: uname,
+              display_name: dn,
+              name_source: ns,
+              link_reason: 'telegram_group_roster',
+              ...roleO,
+            },
+          );
+        } else if (phone) {
+          putConv(
+            { external_id: rosterChat, kind: rKind, title: rTitle },
+            {
+              kind: 'phone',
+              value_norm: phone,
+              display_name: dn || phone,
+              name_source: ns,
+              link_reason: 'telegram_group_roster',
+              ...roleO,
+            },
+          );
+        }
+      }
+      continue;
+    }
     const rawId = pickId(m, 'id', 'message_id');
     const rawChat =
       pickId(m, 'chat_id', 'chatId', 'conversationId') ?? idStr(env['conversation_id']);

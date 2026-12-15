@@ -46,6 +46,10 @@ export interface SourceOperationsDeps {
   readonly signInOpenPath: string;
   readonly nowMs: () => number;
   readonly connectors?: readonly Connector[];
+  readonly issueIngestToken?: (
+    sourceId: string,
+    label: string,
+  ) => Promise<{ readonly token: string; readonly tokenId: string }>;
 }
 
 export interface SourceOperations {
@@ -212,6 +216,48 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
         ? await requireAccount(op.account_id, descriptor.sourceId)
         : undefined;
       return needsTapForConnect(descriptor, existing?.id);
+    }
+
+    if (descriptor.auth.kind === 'none') {
+      const firstPart = descriptor.parts[0];
+      const partId = firstPart?.partId ?? 'default';
+      const account = await deps.store.upsertAccount({
+        source: descriptor.sourceId,
+        part: partId,
+        external_account_id: 'default',
+        display_name: descriptor.displayName,
+        status: 'active',
+      });
+      const isPush = firstPart?.freshness.mode === 'push';
+      if (descriptor.local) {
+        void deps.queue
+          .requestFreshness(
+            { account_id: account.id, source: descriptor.sourceId },
+            { force: true },
+          )
+          .catch(() => {});
+      }
+      if (isPush && deps.issueIngestToken) {
+        const issued = await deps.issueIngestToken(
+          descriptor.sourceId,
+          `${descriptor.displayName} push (${new Date(deps.nowMs()).toISOString().slice(0, 10)})`,
+        );
+        return settledSetup(
+          `Connected ${descriptor.displayName}. If running on this Mac, local sync has started. To push from another Mac, run the command below.`,
+          {
+            detail: {
+              account_id: account.id,
+              source: descriptor.sourceId,
+              part: partId,
+              ingest_token: issued.token,
+              push_url: `http://${deps.host}:${deps.port}`,
+            },
+          },
+        );
+      }
+      return settledSetup(`Connected ${descriptor.displayName}.`, {
+        detail: { account_id: account.id, source: descriptor.sourceId, part: partId },
+      });
     }
 
     if (descriptor.auth.kind !== 'oauth2' && descriptor.auth.kind !== 'custom_session') {

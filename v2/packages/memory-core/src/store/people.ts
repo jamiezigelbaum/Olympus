@@ -254,6 +254,30 @@ export function applyJoinPeople(
     db.prepare('DELETE FROM item_people WHERE person_id = ?', 'join_p_del_ip').run(fromPersonId);
 
     db.prepare(
+      `INSERT INTO conversation_participants(conversation_id, person_id, role, source, updated_at)
+       SELECT conversation_id, ?, role, source, updated_at
+       FROM conversation_participants
+       WHERE person_id = ?
+       ON CONFLICT(conversation_id, person_id) DO UPDATE SET
+         role = CASE
+           WHEN (CASE excluded.role WHEN 'owner' THEN 3 WHEN 'admin' THEN 2 ELSE 1 END)
+              > (CASE conversation_participants.role WHEN 'owner' THEN 3 WHEN 'admin' THEN 2 ELSE 1 END)
+             THEN excluded.role
+           ELSE conversation_participants.role
+         END,
+         source = CASE
+           WHEN conversation_participants.source = 'roster' OR excluded.source = 'roster'
+             THEN 'roster'
+           ELSE 'observed'
+         END,
+         updated_at = MAX(conversation_participants.updated_at, excluded.updated_at)`,
+      'join_p_move_cp',
+    ).run(intoPersonId, fromPersonId);
+    db.prepare('DELETE FROM conversation_participants WHERE person_id = ?', 'join_p_del_cp').run(
+      fromPersonId,
+    );
+
+    db.prepare(
       `INSERT OR IGNORE INTO people_exclusions(person_a_id, person_b_id, created_at)
        SELECT CASE WHEN ? < other_id THEN ? ELSE other_id END,
               CASE WHEN ? < other_id THEN other_id ELSE ? END,

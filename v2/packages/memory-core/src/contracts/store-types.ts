@@ -28,6 +28,8 @@ import type {
   OwnerRuleKind,
   OwnerRuleOrigin,
   OwnerRuleTargetKind,
+  ParticipantRole,
+  ParticipantSource,
   ResolvedSender,
   SearchFacets,
   SearchSort,
@@ -253,8 +255,20 @@ export interface StoreListItemsResult {
 
 export interface StoreListConversationsQuery {
   readonly filter?: ItemFilter;
+  readonly include_participants?: boolean;
   readonly limit: number;
   readonly cursor?: string;
+}
+
+export interface UpsertConversationParticipantsInput {
+  readonly conversation_id: string;
+  readonly participants: readonly {
+    readonly person_id: string;
+    readonly role?: ParticipantRole;
+  }[];
+  readonly source: ParticipantSource;
+  readonly replace_roster?: boolean;
+  readonly updated_at?: number;
 }
 
 export interface StoreListConversationsResult {

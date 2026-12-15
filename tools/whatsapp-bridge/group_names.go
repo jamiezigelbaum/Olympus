@@ -19,6 +19,7 @@ const (
 	groupNamesFileName     = "group-names.json"
 	groupNameErrorCooldown = 5 * time.Minute
 	groupNameMaxBytes      = 256
+	groupRosterMaxMembers  = 500
 )
 
 type groupNamesReceipt struct {
@@ -30,6 +31,7 @@ type groupNamesReceipt struct {
 type groupNameCache struct {
 	mu, persistMu, publishMu sync.Mutex
 	names                    map[string]string
+	rosters                  map[string]*groupRosterSnapshot
 	failed                   map[string]time.Time
 	spoolDir, leaf           string
 	loaded                   bool
@@ -44,11 +46,74 @@ type groupNameCache struct {
 
 func newGroupNameCache(spoolDir string, lookup func(types.JID) (*types.GroupInfo, error), listJoined func() ([]*types.GroupInfo, error)) *groupNameCache {
 	c := &groupNameCache{
-		names: map[string]string{}, failed: map[string]time.Time{},
+		names: map[string]string{}, rosters: map[string]*groupRosterSnapshot{}, failed: map[string]time.Time{},
 		spoolDir: spoolDir, lookup: lookup, listJoined: listJoined, now: time.Now,
 	}
 	c.loadFromDisk()
 	return c
+}
+
+func snapshotGroupRoster(info *types.GroupInfo, syncedAtMS int64) *groupRosterSnapshot {
+	if info == nil || len(info.Participants) == 0 {
+		return nil
+	}
+	complete := len(info.Participants) <= groupRosterMaxMembers
+	limit := len(info.Participants)
+	if limit > groupRosterMaxMembers {
+		limit = groupRosterMaxMembers
+	}
+	parts := make([]groupParticipantRecord, 0, limit)
+	for i := 0; i < limit; i++ {
+		p := info.Participants[i]
+		jid := normalizeChatJID(p.JID.ToNonAD().String())
+		phoneJID := ""
+		if p.PhoneNumber.User != "" {
+			phoneJID = normalizeChatJID(p.PhoneNumber.ToNonAD().String())
+		}
+		lid := ""
+		if p.LID.User != "" {
+			lid = normalizeChatJID(p.LID.ToNonAD().String())
+		}
+		if jid == "" && phoneJID == "" && lid == "" {
+			continue
+		}
+		role := "member"
+		if p.IsSuperAdmin {
+			role = "owner"
+		} else if p.IsAdmin {
+			role = "admin"
+		}
+		parts = append(parts, groupParticipantRecord{
+			JID:         jid,
+			PhoneJID:    phoneJID,
+			LID:         lid,
+			DisplayName: sanitizeGroupName(p.DisplayName),
+			Role:        role,
+		})
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return &groupRosterSnapshot{
+		Participants:   parts,
+		RosterComplete: complete,
+		SyncedAtMS:     syncedAtMS,
+	}
+}
+
+func rostersEqual(a, b *groupRosterSnapshot) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.RosterComplete != b.RosterComplete || len(a.Participants) != len(b.Participants) {
+		return false
+	}
+	for i := range a.Participants {
+		if a.Participants[i] != b.Participants[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func sanitizeGroupName(raw string) string {
@@ -143,14 +208,35 @@ func (c *groupNameCache) publishChat(chat types.JID) {
 	c.publishMu.Lock()
 	defer c.publishMu.Unlock()
 	c.mu.Lock()
-	name, clock, pub := c.names[key], c.now, c.publish
+	name, roster, clock, pub := c.names[key], c.rosters[key], c.now, c.publish
 	c.mu.Unlock()
-	if name != "" && pub != nil {
-		pub(newGroupNameRecord(chat, name, clock))
+	if (name != "" || roster != nil) && pub != nil {
+		pub(newGroupNameRecord(chat, name, roster, clock))
 	}
 }
 func (c *groupNameCache) remember(chat types.JID, rawName string) { c.save(chat, rawName, true) }
 func (c *groupNameCache) fill(chat types.JID, rawName string)     { c.save(chat, rawName, false) }
+func (c *groupNameCache) rememberInfo(info *types.GroupInfo) {
+	if info == nil || info.JID.Server != types.GroupServer || info.JID.User == "" {
+		return
+	}
+	c.remember(info.JID, info.Name)
+	key := normalizeChatJID(info.JID.String())
+	c.mu.Lock()
+	clock := c.now
+	if clock == nil {
+		clock = time.Now
+	}
+	next := snapshotGroupRoster(info, clock().UTC().UnixMilli())
+	changed := next != nil && !rostersEqual(c.rosters[key], next)
+	if changed {
+		c.rosters[key] = next
+	}
+	c.mu.Unlock()
+	if changed {
+		c.publishChat(info.JID)
+	}
+}
 func (c *groupNameCache) save(chat types.JID, rawName string, replace bool) {
 	if chat.Server != types.GroupServer || chat.User == "" {
 		return
@@ -212,7 +298,7 @@ func (c *groupNameCache) seedFromJoined() {
 	}
 	for _, group := range groups {
 		if group != nil {
-			c.remember(group.JID, group.Name)
+			c.rememberInfo(group)
 		}
 	}
 }
@@ -247,7 +333,7 @@ func (c *groupNameCache) nameFor(chat types.JID) string {
 		c.mu.Unlock()
 		return ""
 	}
-	c.remember(chat, info.Name)
+	c.rememberInfo(info)
 	c.mu.Lock()
 	name := c.names[key]
 	c.mu.Unlock()

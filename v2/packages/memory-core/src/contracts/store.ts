@@ -78,6 +78,7 @@ import type {
   StoreVectorResult,
   UpsertAccountInput,
   UpsertConversationInput,
+  UpsertConversationParticipantsInput,
   UpsertFolderInput,
   UpsertIdentityInput,
   UpsertItemInput,
@@ -215,6 +216,7 @@ export interface Store {
   updateAccountHealth(accountId: string, patch: AccountHealthPatch): Promise<Account>;
   renameAccount?(accountId: string, displayName: string): Promise<Account | null>;
   upsertConversation(input: UpsertConversationInput): Promise<Conversation>;
+  upsertConversationParticipants?(input: UpsertConversationParticipantsInput): Promise<void>;
   findConversation(accountId: string, externalId: string): Promise<Conversation | null>;
   upsertFolder(input: UpsertFolderInput): Promise<Folder>;
   findFolder?(accountId: string, externalId: string): Promise<Folder | null>;

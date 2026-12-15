@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+"""Read-only macOS Apple Messages (chat.db) + Contacts reader & pusher for Olympus 2.0.
+
+Two modes:
+  1. Local spool mode (invoked by Olympus engine via ctx.local on macOS):
+       OLYMPUS_APPLE_MESSAGES_STATE_DIR=<dir> olympus-apple-messages-reader --scan
+     Writes atomic JSON batch files into <state_dir>/spool/ for the connector.
+
+  2. Remote/local push mode (run on a Mac to push to local Olympus or a remote server like Sparta):
+       olympus-apple-messages-reader --push --url <engine-url> --token <ingest-token> \\
+         [--account-id <id>] [--state-dir <dir>] [--watch <seconds>]
+
+Zero external dependencies (Python 3 stdlib only). Opens chat.db and AddressBook
+databases strictly read-only (?mode=ro). Never modifies Apple databases.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import glob
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+BATCH_SIZE = 400
+APPLE_EPOCH_MS = 978_307_200_000
+NANO_THRESHOLD = 1_000_000_000_000
+NS_PER_MS = 1_000_000
+MS_PER_SEC = 1_000
+GROUP_CHAT_STYLE = 43
+
+
+def default_chat_db() -> Path:
+    override = os.environ.get("OLYMPUS_APPLE_MESSAGES_CHAT_DB", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / "Library" / "Messages" / "chat.db"
+
+
+def default_contacts_dirs() -> list[Path]:
+    override = os.environ.get("OLYMPUS_APPLE_MESSAGES_CONTACTS_DIR", "").strip()
+    if override:
+        return [Path(override).expanduser()]
+    base = Path.home() / "Library" / "Application Support" / "AddressBook"
+    dirs = [base]
+    sources = base / "Sources"
+    if sources.is_dir():
+        for child in sorted(sources.iterdir()):
+            if child.is_dir():
+                dirs.append(child)
+    return dirs
+
+
+def open_sqlite_ro(path: Path) -> sqlite3.Connection:
+    uri = f"file:{path}?mode=ro"
+    return sqlite3.connect(uri, uri=True, timeout=5.0)
+
+
+def read_mac_contacts() -> list[dict[str, Any]]:
+    """Best-effort read of macOS Contacts (AddressBook-v22.abcddb) for handle->name lookup."""
+    contacts: list[dict[str, Any]] = []
+    seen_dbs: set[str] = set()
+    for d in default_contacts_dirs():
+        for pattern in ("AddressBook-v22.abcddb", "*.abcddb"):
+            for db_path_str in sorted(glob.glob(str(d / pattern))):
+                if db_path_str in seen_dbs:
+                    continue
+                seen_dbs.add(db_path_str)
+                db_path = Path(db_path_str)
+                if not db_path.is_file():
+                    continue
+                try:
+                    conn = open_sqlite_ro(db_path)
+                except Exception:
+                    continue
+                try:
+                    cur = conn.cursor()
+                    rows = cur.execute(
+                        """
+                        SELECT Z_PK, ZFIRSTNAME, ZLASTNAME, ZNICKNAME, ZORGANIZATION
+                        FROM ZABCDRECORD
+                        """
+                    ).fetchall()
+                    by_pk: dict[int, dict[str, Any]] = {}
+                    for pk, first, last, nick, org in rows:
+                        parts = [p.strip() for p in (first or "", last or "") if p and p.strip()]
+                        name = " ".join(parts) or (nick or "").strip() or (org or "").strip()
+                        if name:
+                            by_pk[int(pk)] = {"display_name": name, "phones": [], "emails": []}
+                    if not by_pk:
+                        continue
+                    try:
+                        for owner, num in cur.execute(
+                            "SELECT ZOWNER, ZFULLNUMBER FROM ZABCDPHONENUMBER WHERE ZFULLNUMBER IS NOT NULL"
+                        ).fetchall():
+                            entry = by_pk.get(int(owner)) if owner is not None else None
+                            if entry and isinstance(num, str) and num.strip():
+                                entry["phones"].append(num.strip())
+                    except Exception:
+                        pass
+                    try:
+                        for owner, addr in cur.execute(
+                            "SELECT ZOWNER, ZADDRESSNORMALIZED FROM ZABCDEMAILADDRESS WHERE ZADDRESSNORMALIZED IS NOT NULL"
+                        ).fetchall():
+                            entry = by_pk.get(int(owner)) if owner is not None else None
+                            if entry and isinstance(addr, str) and addr.strip():
+                                entry["emails"].append(addr.strip())
+                    except Exception:
+                        pass
+                    for entry in by_pk.values():
+                        if entry["phones"] or entry["emails"]:
+                            contacts.append(entry)
+                except Exception:
+                    pass
+                finally:
+                    conn.close()
+    return contacts
+
+
+def table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {str(r[1]).lower() for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    except Exception:
+        return set()
+
+
+def read_chats(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    chat_cols = table_columns(conn, "chat")
+    has_style = "style" in chat_cols
+    style_expr = "c.style" if has_style else "0"
+    rows = conn.execute(
+        f"""
+        SELECT c.ROWID, c.guid, c.display_name, {style_expr}
+        FROM chat c
+        WHERE c.guid IS NOT NULL AND c.guid != ''
+        ORDER BY c.ROWID ASC
+        """
+    ).fetchall()
+    parts_by_chat: dict[int, list[str]] = {}
+    try:
+        for chat_id, handle_id in conn.execute(
+            """
+            SELECT chj.chat_id, h.id
+            FROM chat_handle_join chj
+            JOIN handle h ON h.ROWID = chj.handle_id
+            WHERE h.id IS NOT NULL AND h.id != ''
+            ORDER BY chj.chat_id ASC, h.ROWID ASC
+            """
+        ).fetchall():
+            parts_by_chat.setdefault(int(chat_id), []).append(str(handle_id))
+    except Exception:
+        pass
+    out: list[dict[str, Any]] = []
+    for rowid, guid, display_name, style in rows:
+        participants = list(dict.fromkeys(parts_by_chat.get(int(rowid), [])))
+        is_group = (int(style or 0) == GROUP_CHAT_STYLE) or len(participants) > 1 or ";+;" in str(guid)
+        out.append(
+            {
+                "chat_guid": str(guid),
+                "display_name": str(display_name).strip() if display_name else None,
+                "is_group": bool(is_group),
+                "participants": participants,
+            }
+        )
+    return out
+
+
+def read_messages_after(conn: sqlite3.Connection, last_rowid: int, limit: int) -> list[dict[str, Any]]:
+    msg_cols = table_columns(conn, "message")
+    attr_expr = "m.attributedBody" if "attributedbody" in msg_cols else "NULL"
+    reply_expr = "m.thread_originator_guid" if "thread_originator_guid" in msg_cols else "NULL"
+    assoc_expr = "m.associated_message_type" if "associated_message_type" in msg_cols else "0"
+    rows = conn.execute(
+        f"""
+        SELECT
+          m.ROWID,
+          m.guid,
+          c.guid AS chat_guid,
+          m.text,
+          {attr_expr} AS attributed_body,
+          h.id AS handle_id,
+          m.is_from_me,
+          m.date,
+          {reply_expr} AS reply_to_guid,
+          {assoc_expr} AS associated_message_type
+        FROM message m
+        JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+        JOIN chat c ON c.ROWID = cmj.chat_id
+        LEFT JOIN handle h ON h.ROWID = m.handle_id
+        WHERE m.ROWID > ?
+          AND m.guid IS NOT NULL AND m.guid != ''
+          AND c.guid IS NOT NULL AND c.guid != ''
+        ORDER BY m.ROWID ASC
+        LIMIT ?
+        """,
+        (int(last_rowid), int(limit)),
+    ).fetchall()
+
+    msg_ids = [int(r[0]) for r in rows]
+    att_by_msg: dict[int, tuple[str | None, str | None]] = {}
+    if msg_ids:
+        placeholders = ",".join("?" for _ in msg_ids)
+        try:
+            for mid, transfer_name, filename, mime in conn.execute(
+                f"""
+                SELECT maj.message_id, a.transfer_name, a.filename, a.mime_type
+                FROM message_attachment_join maj
+                JOIN attachment a ON a.ROWID = maj.attachment_id
+                WHERE maj.message_id IN ({placeholders})
+                ORDER BY maj.message_id ASC, a.ROWID ASC
+                """,
+                msg_ids,
+            ).fetchall():
+                key = int(mid)
+                if key not in att_by_msg:
+                    fname = transfer_name or (os.path.basename(filename) if filename else None)
+                    att_by_msg[key] = (str(fname) if fname else None, str(mime) if mime else None)
+        except Exception:
+            pass
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        rowid = int(row[0])
+        guid = str(row[1])
+        chat_guid = str(row[2])
+        text = str(row[3]) if row[3] is not None else None
+        attr_blob = row[4]
+        attr_b64 = (
+            base64.b64encode(bytes(attr_blob)).decode("ascii")
+            if isinstance(attr_blob, (bytes, bytearray, memoryview)) and len(attr_blob) > 0
+            else None
+        )
+        handle_val = str(row[5]) if row[5] is not None else None
+        is_from_me = bool(row[6])
+        apple_date = int(row[7] or 0)
+        reply_to = str(row[8]) if row[8] else None
+        assoc_type = int(row[9] or 0)
+        att_name, att_mime = att_by_msg.get(rowid, (None, None))
+        entry: dict[str, Any] = {
+            "rowid": rowid,
+            "guid": guid,
+            "chat_guid": chat_guid,
+            "text": text,
+            "handle": handle_val,
+            "is_from_me": is_from_me,
+            "apple_date": apple_date,
+        }
+        if attr_b64 and not (text and text.strip()):
+            entry["attributed_body_b64"] = attr_b64
+        if reply_to:
+            entry["reply_to_guid"] = reply_to
+        if assoc_type:
+            entry["associated_message_type"] = assoc_type
+        if att_name:
+            entry["attachment_filename"] = att_name
+        if att_mime:
+            entry["attachment_mime"] = att_mime
+        out.append(entry)
+    return out
+
+
+def apple_date_to_unix_ms(raw_date: int) -> int:
+    if not raw_date or raw_date <= 0:
+        return APPLE_EPOCH_MS
+    if raw_date >= NANO_THRESHOLD:
+        return APPLE_EPOCH_MS + (raw_date // NS_PER_MS)
+    return APPLE_EPOCH_MS + (raw_date * MS_PER_SEC)
+
+
+def normalize_handle(raw: str) -> tuple[str, str]:
+    trimmed = raw.strip()
+    if "@" in trimmed:
+        return ("email", trimmed.lower())
+    plus = "+" if trimmed.startswith("+") else ""
+    digits = re.sub(r"\D+", "", trimmed)
+    return ("phone", f"{plus}{digits}" if digits else trimmed.lower())
+
+
+def extract_attributed_body_text(b64: str | None) -> str | None:
+    if not b64:
+        return None
+    try:
+        buf = base64.b64decode(b64)
+    except Exception:
+        return None
+    marker = b"NSString"
+    idx = buf.find(marker)
+    if idx < 0:
+        return None
+    plus_idx = buf.find(0x2B, idx + len(marker))
+    if plus_idx < 0 or plus_idx + 2 > len(buf):
+        return None
+    pos = plus_idx + 1
+    length = buf[pos]
+    pos += 1
+    if length == 0x81 and pos + 2 <= len(buf):
+        length = int.from_bytes(buf[pos : pos + 2], "little")
+        pos += 2
+    elif length == 0x82 and pos + 4 <= len(buf):
+        length = int.from_bytes(buf[pos : pos + 4], "little")
+        pos += 4
+    if length <= 0 or pos + length > len(buf):
+        return None
+    text = buf[pos : pos + length].decode("utf-8", errors="replace").strip()
+    return text or None
+
+
+def build_normalized_batch(
+    chats: list[dict[str, Any]],
+    messages: list[dict[str, Any]],
+    contacts: list[dict[str, Any]],
+    done: bool,
+    synced_at_ms: int,
+) -> dict[str, Any]:
+    by_handle: dict[str, str] = {}
+    for c in contacts:
+        name = str(c.get("display_name", "")).strip()
+        if not name:
+            continue
+        for phone in c.get("phones") or []:
+            _, val = normalize_handle(str(phone))
+            by_handle[val] = name
+        for email in c.get("emails") or []:
+            _, val = normalize_handle(str(email))
+            by_handle[val] = name
+
+    conversations: list[dict[str, Any]] = []
+    for chat in chats:
+        participants: list[dict[str, Any]] = []
+        for raw in chat.get("participants") or []:
+            kind, val = normalize_handle(str(raw))
+            participants.append(
+                {
+                    "kind": kind,
+                    "value_norm": val,
+                    "display_name": by_handle.get(val, str(raw)),
+                    "name_source": "contact" if val in by_handle else "raw",
+                }
+            )
+        fallback_title = ", ".join(p["display_name"] for p in participants if p["display_name"]) or chat["chat_guid"]
+        conversations.append(
+            {
+                "external_id": chat["chat_guid"],
+                "kind": "group" if chat.get("is_group") else "dm",
+                "title": (chat.get("display_name") or "").strip() or fallback_title,
+                "participants": participants[:500],
+                "roster_complete": len(participants) <= 500,
+                "roster_synced_at": synced_at_ms,
+            }
+        )
+
+    max_rowid = 0
+    items: list[dict[str, Any]] = []
+    for msg in messages:
+        rowid = int(msg["rowid"])
+        if rowid > max_rowid:
+            max_rowid = rowid
+        text = (msg.get("text") or "").strip() or extract_attributed_body_text(msg.get("attributed_body_b64"))
+        att_name = msg.get("attachment_filename")
+        att_mime = msg.get("attachment_mime") or ""
+        if not text and not att_name:
+            continue
+        ts = apple_date_to_unix_ms(int(msg.get("apple_date") or 0))
+        assoc = int(msg.get("associated_message_type") or 0)
+        is_reaction = 2000 <= assoc < 4000
+        is_from_me = bool(msg.get("is_from_me"))
+        handle_raw = msg.get("handle")
+        identities: list[dict[str, Any]] = []
+        if not is_from_me and handle_raw:
+            h_kind, h_val = normalize_handle(str(handle_raw))
+            identities.append(
+                {
+                    "kind": h_kind,
+                    "value_norm": h_val,
+                    "display_name": by_handle.get(h_val, str(handle_raw)),
+                    "name_source": "contact" if h_val in by_handle else "raw",
+                }
+            )
+        if att_mime.startswith("image/"):
+            media_kind = "image"
+        elif att_mime.startswith("audio/"):
+            media_kind = "audio"
+        elif att_name:
+            media_kind = "document"
+        else:
+            media_kind = "text"
+        item: dict[str, Any] = {
+            "part": "messages",
+            "external_id": msg["guid"],
+            "conversation_external_id": msg["chat_guid"],
+            "media_kind": media_kind,
+            "message_kind": "reaction" if is_reaction else "message",
+            "title": att_name,
+            "body_text": text if text else f"[Attachment: {att_name}]",
+            "authored_at": ts,
+            "saved_at": ts,
+            "sender": {"is_from_me": is_from_me, "identities": identities},
+            "status": "live",
+        }
+        if msg.get("reply_to_guid"):
+            item["reply_to_external_ids"] = [msg["reply_to_guid"]]
+        items.append(item)
+
+    return {
+        "conversations": conversations,
+        "items": items,
+        "cursor": {"last_rowid": max_rowid} if max_rowid > 0 else {},
+        "done": done,
+    }
+
+
+def load_state(state_path: Path) -> dict[str, Any]:
+    if not state_path.is_file():
+        return {"last_rowid": 0, "roster_synced_at": 0}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {
+                "last_rowid": int(data.get("last_rowid") or 0),
+                "roster_synced_at": int(data.get("roster_synced_at") or 0),
+            }
+    except Exception:
+        pass
+    return {"last_rowid": 0, "roster_synced_at": 0}
+
+
+def save_state(state_path: Path, state: dict[str, Any]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, state_path)
+
+
+def open_chat_db_or_classify(db_path: Path) -> tuple[sqlite3.Connection | None, dict[str, Any] | None]:
+    if not db_path.exists():
+        return None, {
+            "status": "unavailable",
+            "reason": "chat_db_not_found",
+            "message": f"Apple Messages database not found at {db_path}. Run on macOS or push from a Mac.",
+        }
+    try:
+        conn = open_sqlite_ro(db_path)
+        conn.execute("SELECT 1 FROM message LIMIT 1").fetchone()
+        return conn, None
+    except (PermissionError, sqlite3.OperationalError) as exc:
+        msg = str(exc).lower()
+        if "permission" in msg or "unable to open" in msg or "authorization" in msg:
+            return None, {
+                "status": "needs_permission",
+                "reason": "full_disk_access_required",
+                "message": (
+                    "macOS Full Disk Access is required to read ~/Library/Messages/chat.db. "
+                    "Enable it in System Settings -> Privacy & Security -> Full Disk Access."
+                ),
+            }
+        return None, {"status": "error", "reason": "sqlite_error", "message": str(exc)}
+
+
+def run_scan(state_dir: Path) -> int:
+    db_path = default_chat_db()
+    conn, err = open_chat_db_or_classify(db_path)
+    if err is not None or conn is None:
+        sys.stdout.write(json.dumps(err) + "\n")
+        return 0
+    spool_dir = state_dir / "spool"
+    spool_dir.mkdir(parents=True, exist_ok=True)
+    state_path = state_dir / "state.json"
+    state = load_state(state_path)
+    last_rowid = state["last_rowid"]
+    now_ms = int(time.time() * 1000)
+
+    try:
+        contacts = read_mac_contacts()
+        all_chats = read_chats(conn)
+        chat_by_guid = {c["chat_guid"]: c for c in all_chats}
+        batches_written = 0
+        total_messages = 0
+        # Always include full chat rosters on first scan or once per 24h
+        include_all_rosters = (now_ms - state["roster_synced_at"]) >= 86_400_000
+
+        while True:
+            msgs = read_messages_after(conn, last_rowid, BATCH_SIZE)
+            if not msgs and not (include_all_rosters and batches_written == 0 and all_chats):
+                break
+            done = len(msgs) < BATCH_SIZE
+            if include_all_rosters and batches_written == 0:
+                batch_chats = all_chats
+            else:
+                needed_guids = {m["chat_guid"] for m in msgs}
+                batch_chats = [chat_by_guid[g] for g in needed_guids if g in chat_by_guid]
+            payload = {
+                "chats": batch_chats,
+                "messages": msgs,
+                "contacts": contacts if batches_written == 0 else [],
+                "synced_at_ms": now_ms,
+                "done": done,
+            }
+            fname = f"batch-{now_ms}-{batches_written:05d}.json"
+            tmp_path = spool_dir / f".{fname}.tmp"
+            final_path = spool_dir / fname
+            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp_path, final_path)
+            batches_written += 1
+            total_messages += len(msgs)
+            if msgs:
+                last_rowid = max(int(m["rowid"]) for m in msgs)
+            if done:
+                break
+
+        state["last_rowid"] = last_rowid
+        if include_all_rosters and all_chats:
+            state["roster_synced_at"] = now_ms
+        save_state(state_path, state)
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "batches": batches_written,
+                    "messages": total_messages,
+                    "chats": len(all_chats),
+                    "last_rowid": last_rowid,
+                }
+            )
+            + "\n"
+        )
+        return 0
+    finally:
+        conn.close()
+
+
+def post_ingest(url: str, token: str, account_id: str, batch: dict[str, Any]) -> dict[str, Any]:
+    endpoint = url.rstrip("/") + "/v1/ingest"
+    body = json.dumps(
+        {
+            "account_id": account_id,
+            "source": "apple-messages",
+            "part": "messages",
+            "batch": batch,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def run_push_once(url: str, token: str, account_id: str, state_dir: Path) -> int:
+    db_path = default_chat_db()
+    conn, err = open_chat_db_or_classify(db_path)
+    if err is not None or conn is None:
+        sys.stderr.write(json.dumps(err) + "\n")
+        return 1
+    state_path = state_dir / "push-state.json"
+    state = load_state(state_path)
+    last_rowid = state["last_rowid"]
+    now_ms = int(time.time() * 1000)
+
+    try:
+        contacts = read_mac_contacts()
+        all_chats = read_chats(conn)
+        chat_by_guid = {c["chat_guid"]: c for c in all_chats}
+        include_all_rosters = (now_ms - state["roster_synced_at"]) >= 86_400_000
+        pushed_batches = 0
+        pushed_items = 0
+
+        # Push chats in chunks of <= 400 so we never exceed PUSH_BATCH_MAX_ITEMS (500)
+        if include_all_rosters and all_chats:
+            for idx in range(0, len(all_chats), BATCH_SIZE):
+                chunk = all_chats[idx : idx + BATCH_SIZE]
+                batch = build_normalized_batch(chunk, [], contacts, done=False, synced_at_ms=now_ms)
+                res = post_ingest(url, token, account_id, batch)
+                if res.get("rejected", 0) > 0:
+                    sys.stderr.write(f"Ingest rejected roster batch: {json.dumps(res)}\n")
+                    return 1
+                pushed_batches += 1
+            state["roster_synced_at"] = now_ms
+            save_state(state_path, state)
+
+        while True:
+            msgs = read_messages_after(conn, last_rowid, BATCH_SIZE)
+            if not msgs:
+                break
+            done = len(msgs) < BATCH_SIZE
+            needed_guids = {m["chat_guid"] for m in msgs}
+            batch_chats = [chat_by_guid[g] for g in needed_guids if g in chat_by_guid]
+            batch = build_normalized_batch(batch_chats, msgs, contacts, done=done, synced_at_ms=now_ms)
+            res = post_ingest(url, token, account_id, batch)
+            if res.get("rejected", 0) > 0:
+                sys.stderr.write(f"Ingest rejected message batch: {json.dumps(res)}\n")
+                return 1
+            last_rowid = max(int(m["rowid"]) for m in msgs)
+            state["last_rowid"] = last_rowid
+            save_state(state_path, state)
+            pushed_batches += 1
+            pushed_items += len(batch["items"])
+            if done:
+                break
+
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "batches": pushed_batches,
+                    "items_pushed": pushed_items,
+                    "chats": len(all_chats),
+                    "last_rowid": last_rowid,
+                }
+            )
+            + "\n"
+        )
+        return 0
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        sys.stderr.write(f"HTTP {exc.code} pushing to {url}: {body}\n")
+        return 1
+    finally:
+        conn.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Olympus Apple Messages reader & pusher")
+    parser.add_argument("--scan", action="store_true", help="Scan chat.db into local spool directory")
+    parser.add_argument("--push", action="store_true", help="Push chat.db batches to Olympus /v1/ingest")
+    parser.add_argument("--url", default=os.environ.get("OLYMPUS_PUSH_URL", "http://127.0.0.1:41900"))
+    parser.add_argument("--token", default=os.environ.get("OLYMPUS_PUSH_TOKEN", ""))
+    parser.add_argument("--account-id", default=os.environ.get("OLYMPUS_PUSH_ACCOUNT_ID", "default"))
+    parser.add_argument(
+        "--state-dir",
+        default=os.environ.get(
+            "OLYMPUS_APPLE_MESSAGES_STATE_DIR",
+            str(Path.home() / ".local" / "state" / "olympus-apple-messages"),
+        ),
+    )
+    parser.add_argument("--watch", type=int, default=0, help="Repeat push every N seconds")
+    args = parser.parse_args()
+
+    state_dir = Path(args.state_dir).expanduser()
+    if args.push:
+        if not args.token.strip():
+            sys.stderr.write("Missing --token (or OLYMPUS_PUSH_TOKEN) for --push\n")
+            return 2
+        if args.watch > 0:
+            while True:
+                rc = run_push_once(args.url, args.token.strip(), args.account_id, state_dir)
+                if rc != 0:
+                    sys.stderr.flush()
+                time.sleep(max(10, args.watch))
+        return run_push_once(args.url, args.token.strip(), args.account_id, state_dir)
+
+    return run_scan(state_dir)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

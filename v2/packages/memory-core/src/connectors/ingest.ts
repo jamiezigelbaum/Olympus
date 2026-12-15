@@ -259,6 +259,9 @@ export async function commitNormalizedBatch(
         const parentConvId = c.parent_external_id
           ? await resolveConvId(tx, c.parent_external_id)
           : null;
+        const meta: Record<string, unknown> = c.metadata ? { ...c.metadata } : {};
+        if (c.roster_complete !== undefined) meta['roster_complete'] = c.roster_complete;
+        if (c.roster_synced_at !== undefined) meta['roster_synced_at'] = c.roster_synced_at;
         const saved = await tx.upsertConversation({
           id: hashExternalEntityId('conv', accountId, c.external_id),
           account_id: accountId,
@@ -268,11 +271,36 @@ export async function commitNormalizedBatch(
           kind: c.kind,
           title: c.title,
           last_item_at: c.last_item_at,
-          metadata_json: c.metadata ? JSON.stringify(c.metadata) : undefined,
+          metadata_json: Object.keys(meta).length > 0 ? JSON.stringify(meta) : undefined,
         });
         convMap.set(c.external_id, saved.id);
         for (const alias of c.alias_external_ids ?? []) convMap.set(alias, saved.id);
-        for (const p of c.participants ?? []) await resolveIdentityPerson(tx, p, source, true);
+        const resolvedParticipants: {
+          readonly person_id: string;
+          readonly role?: 'owner' | 'admin' | 'member';
+        }[] = [];
+        for (const p of c.participants ?? []) {
+          const res = await resolveIdentityPerson(tx, p, source, true);
+          if (res.personId) {
+            resolvedParticipants.push({
+              person_id: res.personId,
+              ...(p.role !== undefined ? { role: p.role } : {}),
+            });
+          }
+        }
+        const isRoster = c.roster_complete !== undefined || c.roster_synced_at !== undefined;
+        if (
+          tx.upsertConversationParticipants &&
+          (resolvedParticipants.length > 0 || (isRoster && c.roster_complete === true))
+        ) {
+          await tx.upsertConversationParticipants({
+            conversation_id: saved.id,
+            participants: resolvedParticipants,
+            source: isRoster ? 'roster' : 'observed',
+            replace_roster: c.roster_complete === true,
+            ...(typeof c.roster_synced_at === 'number' ? { updated_at: c.roster_synced_at } : {}),
+          });
+        }
       }
 
       for (const f of orderExternal(batch.folders)) {

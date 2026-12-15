@@ -22,6 +22,7 @@ const CONV_KIND = new Set(['dm', 'group', 'channel', 'thread', 'topic']);
 const GROUP_KIND = new Set(['folder', 'label', 'tag', 'notebook']);
 const SYNC_MODE = new Set(['full', 'names_only', 'skip']);
 const NAME_SRC = new Set(['contact', 'profile', 'raw']);
+const PARTICIPANT_ROLE = new Set(['owner', 'admin', 'member']);
 const OPT_STR_FIELDS = [
   'parent_external_id',
   'conversation_external_id',
@@ -73,6 +74,7 @@ function checkIdentity(raw: unknown, id: string, field: string, err: BatchValida
   if (raw.is_shared !== undefined && typeof raw.is_shared !== 'boolean') add('.is_shared invalid');
   if (raw.link_reason !== undefined && typeof raw.link_reason !== 'string')
     add('.link_reason invalid');
+  if (raw.role !== undefined && !inSet(raw.role, PARTICIPANT_ROLE)) add('.role invalid');
 }
 
 function checkIdentityArray(
@@ -273,6 +275,12 @@ export function validateNormalizedBatch(
     }
     if (c.participants !== undefined) {
       checkIdentityArray(c.participants, cid, 'participants', maxItems, err);
+    }
+    if (c.roster_complete !== undefined && typeof c.roster_complete !== 'boolean') {
+      add('conversations.roster_complete must be a boolean');
+    }
+    if (c.roster_synced_at != null && !isInt(c.roster_synced_at)) {
+      add('conversations.roster_synced_at must be an integer or null');
     }
     if (c.metadata !== undefined && !isObj(c.metadata)) {
       add('conversations.metadata must be an object');

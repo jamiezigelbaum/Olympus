@@ -2,11 +2,95 @@
 // (L0 Amendments 18, 32 & 33).
 
 import { randomUUID } from 'node:crypto';
-import type { UpsertConversationInput } from '../contracts/store.ts';
+import type {
+  UpsertConversationInput,
+  UpsertConversationParticipantsInput,
+} from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
 import type { Conversation } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
 import { itemDescendantsCte, mergeTargetRules, recomputeTarget } from './rules.ts';
+
+function mergeMetadataJson(
+  existingJson: string | null | undefined,
+  incomingJson: string | undefined,
+): string | null {
+  if (incomingJson === undefined) return null;
+  try {
+    const incoming = JSON.parse(incomingJson) as unknown;
+    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+      return incomingJson;
+    }
+    const existing = existingJson ? (JSON.parse(existingJson) as unknown) : {};
+    if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
+      return incomingJson;
+    }
+    return JSON.stringify({
+      ...(existing as Record<string, unknown>),
+      ...(incoming as Record<string, unknown>),
+    });
+  } catch {
+    return incomingJson;
+  }
+}
+
+const ROLE_RANK_CASE = `CASE role WHEN 'owner' THEN 3 WHEN 'admin' THEN 2 ELSE 1 END`;
+const EXCL_ROLE_RANK_CASE = `CASE excluded.role WHEN 'owner' THEN 3 WHEN 'admin' THEN 2 ELSE 1 END`;
+
+export function applyUpsertConversationParticipants(
+  db: SqliteDatabase,
+  input: UpsertConversationParticipantsInput,
+): void {
+  const now = input.updated_at ?? Date.now();
+  db.transaction(() => {
+    const dedup = new Map<string, 'owner' | 'admin' | 'member'>();
+    const rank = (r: 'owner' | 'admin' | 'member'): number =>
+      r === 'owner' ? 3 : r === 'admin' ? 2 : 1;
+    for (const p of input.participants) {
+      const role = p.role ?? 'member';
+      const prev = dedup.get(p.person_id);
+      if (!prev || rank(role) > rank(prev)) dedup.set(p.person_id, role);
+    }
+    const upsertStmt = db.prepare(
+      `INSERT INTO conversation_participants(conversation_id, person_id, role, source, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(conversation_id, person_id) DO UPDATE SET
+         role = CASE
+           WHEN excluded.source = 'roster' THEN excluded.role
+           WHEN conversation_participants.source = 'roster' THEN conversation_participants.role
+           WHEN ${EXCL_ROLE_RANK_CASE} > ${ROLE_RANK_CASE.replace(/role/g, 'conversation_participants.role')}
+             THEN excluded.role
+           ELSE conversation_participants.role
+         END,
+         source = CASE
+           WHEN conversation_participants.source = 'roster' OR excluded.source = 'roster'
+             THEN 'roster'
+           ELSE 'observed'
+         END,
+         updated_at = MAX(conversation_participants.updated_at, excluded.updated_at)`,
+      'conv_part_upsert',
+    );
+    for (const [personId, role] of dedup) {
+      upsertStmt.run(input.conversation_id, personId, role, input.source, now);
+    }
+    if (input.source === 'roster' && input.replace_roster === true) {
+      const keepIds = [...dedup.keys()];
+      if (keepIds.length === 0) {
+        db.prepare(
+          "DELETE FROM conversation_participants WHERE conversation_id = ? AND source = 'roster'",
+          'conv_part_prune_all',
+        ).run(input.conversation_id);
+      } else {
+        const placeholders = keepIds.map(() => '?').join(',');
+        db.prepare(
+          `DELETE FROM conversation_participants
+           WHERE conversation_id = ? AND source = 'roster' AND person_id NOT IN (${placeholders})`,
+          'conv_part_prune',
+        ).run(input.conversation_id, ...keepIds);
+      }
+    }
+  })();
+}
 
 export interface ResolvedConversation {
   readonly conversation: Conversation;
@@ -97,6 +181,38 @@ function joinConversationInto(
   mergeTargetRules(db, 'conversation', stay.id, go.id, now);
   moveItemsToConversation(db, stay.id, go.id, now);
 
+  db.prepare(
+    `INSERT INTO conversation_participants(conversation_id, person_id, role, source, updated_at)
+     SELECT ?, person_id, role, source, updated_at
+     FROM conversation_participants
+     WHERE conversation_id = ?
+     ON CONFLICT(conversation_id, person_id) DO UPDATE SET
+       role = CASE
+         WHEN ${EXCL_ROLE_RANK_CASE} > ${ROLE_RANK_CASE.replace(/role/g, 'conversation_participants.role')}
+           THEN excluded.role
+         ELSE conversation_participants.role
+       END,
+       source = CASE
+         WHEN conversation_participants.source = 'roster' OR excluded.source = 'roster'
+           THEN 'roster'
+         ELSE 'observed'
+       END,
+       updated_at = MAX(conversation_participants.updated_at, excluded.updated_at)`,
+    'conv_join_merge_parts',
+  ).run(stay.id, go.id);
+  db.prepare(
+    'DELETE FROM conversation_participants WHERE conversation_id = ?',
+    'conv_join_del_parts',
+  ).run(go.id);
+
+  const mergedMeta = mergeMetadataJson(go.metadata_json, stay.metadata_json);
+  if (mergedMeta !== null && mergedMeta !== stay.metadata_json) {
+    db.prepare('UPDATE conversations SET metadata_json = ? WHERE id = ?', 'conv_join_meta').run(
+      mergedMeta,
+      stay.id,
+    );
+  }
+
   let nextLastItemAt = stay.last_item_at;
   if (go.last_item_at !== null) {
     if (nextLastItemAt === null || go.last_item_at > nextLastItemAt) {
@@ -175,6 +291,10 @@ export function applyUpsertConversation(
       }
     } else if (primary) {
       const hasTitle = input.title.trim().length > 0 ? 1 : 0;
+      const mergedMetadata = mergeMetadataJson(
+        primary.conversation.metadata_json,
+        input.metadata_json,
+      );
       stay = db
         .prepare(
           `UPDATE conversations SET
@@ -194,7 +314,7 @@ export function applyUpsertConversation(
           input.title,
           input.last_item_at !== undefined ? 1 : 0,
           input.last_item_at ?? null,
-          input.metadata_json ?? null,
+          mergedMetadata,
           primary.conversation.id,
         )!;
     } else {

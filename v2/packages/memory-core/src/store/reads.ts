@@ -22,11 +22,14 @@ import {
   assertMintedReadScope,
   type Chunk,
   type ConversationCard,
+  type ConversationParticipant,
   type CountBucket,
   type FolderCard,
   type ItemFilter,
   type Level,
   type ListGroupBy,
+  type ParticipantRole,
+  type ParticipantSource,
   type ListSort,
   type ReadScope,
 } from '../types.ts';
@@ -340,20 +343,140 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       }
       const bounded = Math.max(1, query.limit);
       const pageWhere = pageC.length > 0 ? `WHERE ${pageC.join(' AND ')}` : '';
+      type RawConvRow = ConversationCard & {
+        readonly metadata_json: string;
+        readonly is_secret_conv: number;
+      };
       const rows = db
         .prepare(
           `SELECT c.id AS conversation_id, c.account_id, a.source, c.kind, c.title,
-             c.parent_conversation_id, c.last_item_at,
-             (SELECT COUNT(*) FROM items i WHERE i.conversation_id = c.id AND i.status = 'live' AND i.tier != ?) AS item_count
+             c.parent_conversation_id, c.last_item_at, c.metadata_json,
+             (SELECT COUNT(*) FROM items i WHERE i.conversation_id = c.id AND i.status = 'live' AND i.tier != ?) AS item_count,
+             (SELECT COUNT(*) FROM conversation_participants cp
+              WHERE cp.conversation_id = c.id
+                AND NOT EXISTS (
+                  SELECT 1 FROM owner_rules r
+                  WHERE r.rule_kind = 'tier' AND r.tier = ?
+                    AND r.target_kind = 'person' AND r.target_id = cp.person_id
+                )) AS participant_count,
+             EXISTS (
+               SELECT 1 FROM owner_rules r
+               WHERE r.rule_kind = 'tier' AND r.tier = ?
+                 AND ((r.target_kind = 'conversation' AND r.target_id = c.id)
+                   OR (r.target_kind = 'account' AND r.target_id = c.account_id)
+                   OR (r.target_kind = 'source' AND r.target_id = a.source))
+             ) AS is_secret_conv
            FROM conversations c JOIN accounts a ON a.id = c.account_id
            ${pageWhere}
            ORDER BY COALESCE(c.last_item_at, 0) DESC, c.id ASC LIMIT ?`,
           'read_list_convs',
         )
-        .all<ConversationCard>(bounded + 1, LEVEL_SECRET, ...pageP, bounded + 1);
+        .all<RawConvRow>(
+          bounded + 1,
+          LEVEL_SECRET,
+          LEVEL_SECRET,
+          LEVEL_SECRET,
+          ...pageP,
+          bounded + 1,
+        );
       const page = slicePage(rows, bounded);
+      const wantParticipants =
+        query.include_participants === true || query.filter?.conversation_id !== undefined;
+      const participantsByConv = new Map<string, ConversationParticipant[]>();
+      if (wantParticipants && page.items.length > 0) {
+        const eligibleIds = page.items
+          .filter((r) => Number(r.is_secret_conv) === 0)
+          .map((r) => r.conversation_id);
+        if (eligibleIds.length > 0) {
+          const placeholders = eligibleIds.map(() => '?').join(',');
+          const maxRows = Math.max(1, eligibleIds.length * limits.PUSH_BATCH_MAX_ITEMS);
+          type PartRow = {
+            readonly conversation_id: string;
+            readonly person_id: string;
+            readonly display_name: string;
+            readonly is_owner: number;
+            readonly role: ParticipantRole;
+            readonly source: ParticipantSource;
+          };
+          const partRows = db
+            .prepare(
+              `SELECT cp.conversation_id, cp.person_id, p.display_name, p.is_owner, cp.role, cp.source
+               FROM conversation_participants cp
+               JOIN people p ON p.id = cp.person_id
+               WHERE cp.conversation_id IN (${placeholders})
+                 AND NOT EXISTS (
+                   SELECT 1 FROM owner_rules r
+                   WHERE r.rule_kind = 'tier' AND r.tier = ?
+                     AND r.target_kind = 'person' AND r.target_id = cp.person_id
+                 )
+               ORDER BY cp.conversation_id ASC,
+                        CASE cp.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END ASC,
+                        LOWER(p.display_name) ASC,
+                        cp.person_id ASC
+               LIMIT ?`,
+              'read_list_conv_parts',
+            )
+            .all<PartRow>(maxRows, ...eligibleIds, LEVEL_SECRET, maxRows);
+          for (const pr of partRows) {
+            let arr = participantsByConv.get(pr.conversation_id);
+            if (!arr) {
+              arr = [];
+              participantsByConv.set(pr.conversation_id, arr);
+            }
+            if (arr.length < limits.PUSH_BATCH_MAX_ITEMS) {
+              arr.push({
+                person_id: pr.person_id,
+                display_name: pr.display_name,
+                is_owner: Number(pr.is_owner) === 1,
+                role: pr.role,
+                source: pr.source,
+              });
+            }
+          }
+        }
+      }
+      const conversations: ConversationCard[] = page.items.map((r) => {
+        const isSecret = Number(r.is_secret_conv) === 1;
+        let rosterComplete: boolean | undefined;
+        let rosterSyncedAt: number | null | undefined;
+        if (!isSecret && r.metadata_json && r.metadata_json !== '{}') {
+          try {
+            const parsed = JSON.parse(r.metadata_json) as Record<string, unknown>;
+            if (typeof parsed['roster_complete'] === 'boolean') {
+              rosterComplete = parsed['roster_complete'];
+            }
+            if (typeof parsed['roster_synced_at'] === 'number') {
+              rosterSyncedAt = parsed['roster_synced_at'];
+            } else if (parsed['roster_synced_at'] === null) {
+              rosterSyncedAt = null;
+            }
+          } catch {
+            // ignore malformed metadata_json
+          }
+        }
+        const participantCount = isSecret ? 0 : Number(r.participant_count ?? 0);
+        const card: ConversationCard = {
+          conversation_id: r.conversation_id,
+          account_id: r.account_id,
+          source: r.source,
+          kind: r.kind,
+          title: r.title,
+          parent_conversation_id: r.parent_conversation_id,
+          last_item_at: r.last_item_at,
+          item_count: r.item_count,
+          ...(participantCount > 0 || rosterComplete !== undefined
+            ? { participant_count: participantCount }
+            : {}),
+          ...(rosterComplete !== undefined ? { roster_complete: rosterComplete } : {}),
+          ...(rosterSyncedAt !== undefined ? { roster_synced_at: rosterSyncedAt } : {}),
+          ...(wantParticipants && !isSecret
+            ? { participants: participantsByConv.get(r.conversation_id) ?? [] }
+            : {}),
+        };
+        return card;
+      });
       return {
-        conversations: page.items,
+        conversations,
         total_matching: formatTotalMatching(cnt, limits.TOTAL_MATCHING_CAP),
         next_cursor: page.last
           ? encodeCursor({ t: page.last.last_item_at ?? 0, id: page.last.conversation_id })

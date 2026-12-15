@@ -234,7 +234,19 @@ export function formatListPlain(res: ListResult): string {
     }
   }
   for (const conv of res.conversations ?? []) {
-    lines.push(`  ${conv.conversation_id} | ${conv.source} | ${conv.title} (${conv.item_count})`);
+    const partSuffix =
+      conv.participant_count !== undefined
+        ? `, ${conv.participant_count} member${conv.participant_count === 1 ? '' : 's'}${conv.roster_complete === false ? ' (partial)' : ''}`
+        : '';
+    lines.push(
+      `  ${conv.conversation_id} | ${conv.source} | ${conv.title} (${conv.item_count}${partSuffix})`,
+    );
+    if (conv.participants && conv.participants.length > 0) {
+      const names = conv.participants
+        .map((p) => (p.role !== 'member' ? `${p.display_name} (${p.role})` : p.display_name))
+        .join(', ');
+      lines.push(`    Members: ${names}`);
+    }
   }
   for (const folder of res.folders ?? []) {
     lines.push(`  ${folder.folder_id} | ${folder.source} | ${folder.name} (${folder.item_count})`);

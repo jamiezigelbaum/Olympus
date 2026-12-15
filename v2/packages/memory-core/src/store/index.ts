@@ -112,6 +112,7 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
     updateAccountHealth: guardWrite(entities.updateAccountHealth),
     renameAccount: guardWrite(entities.renameAccount),
     upsertConversation: guardWrite(entities.upsertConversation),
+    upsertConversationParticipants: guardWrite(entities.upsertConversationParticipants),
     upsertFolder: guardWrite(entities.upsertFolder),
     setFolderSyncMode: guardWrite(entities.setFolderSyncMode),
     upsertPerson: guardWrite(entities.upsertPerson),

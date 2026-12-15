@@ -129,9 +129,11 @@ export function buildAppleMessagesBatch(input: {
   readonly chats: readonly AppleChatRow[];
   readonly messages: readonly AppleMessageRow[];
   readonly contacts?: readonly AppleContactRow[];
+  readonly synced_at_ms?: number;
   readonly done: boolean;
 }): Core.NormalizedBatch {
   const { byHandle } = buildContactsIndex(input.contacts ?? []);
+  const syncedAt = input.synced_at_ms ?? Date.now();
 
   const conversations: Core.NormalizedConversation[] = input.chats.map((chat) => {
     const participants: Core.NormalizedSenderIdentity[] = chat.participants.map((raw) => {
@@ -153,6 +155,8 @@ export function buildAppleMessagesBatch(input: {
       kind: chat.is_group ? 'group' : 'dm',
       title: chat.display_name?.trim() || fallbackTitle,
       participants,
+      roster_complete: true,
+      roster_synced_at: syncedAt,
     };
   });
 

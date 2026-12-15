@@ -67,11 +67,17 @@ function renderConnectorPicker(
 
   const interactive = connectors.filter(
     (c) =>
-      c.auth_kind === 'oauth2' || c.auth_kind === 'custom_session' || c.auth_kind === 'api_key',
+      c.auth_kind === 'oauth2' ||
+      c.auth_kind === 'custom_session' ||
+      c.auth_kind === 'api_key' ||
+      c.push_supported === true,
   );
   const localOrImport = connectors.filter(
     (c) =>
-      c.auth_kind !== 'oauth2' && c.auth_kind !== 'custom_session' && c.auth_kind !== 'api_key',
+      c.auth_kind !== 'oauth2' &&
+      c.auth_kind !== 'custom_session' &&
+      c.auth_kind !== 'api_key' &&
+      c.push_supported !== true,
   );
 
   const apiKeyDrawers: string[] = [];
@@ -121,6 +127,10 @@ function renderConnectorPicker(
     <div class="panel" style="margin:0;padding:12px 14px">
       <div class="cgrid">${cardsHtml}</div>
       ${apiKeyDrawers.join('')}
+      <div class="inline-drawer" data-push-setup-box hidden style="margin-top:10px">
+        <p class="pnote" style="margin:0 0 6px" data-push-setup-note></p>
+        <pre data-push-setup-cmd style="margin:0;padding:8px 10px;border-radius:6px;background:var(--bg);border:1px solid var(--border);overflow-x:auto;font-size:12px;user-select:all"></pre>
+      </div>
       <div class="actmsg" style="margin-top:8px" role="status"></div>
     </div>
     ${localNote}

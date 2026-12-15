@@ -4,7 +4,11 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
-import { appleMessagesConnector } from '@olympus/connector-apple-messages';
+import { fileURLToPath } from 'node:url';
+import {
+  appleMessagesConnector,
+  createAppleMessagesHelperTable,
+} from '@olympus/connector-apple-messages';
 import { archiveImportsConnector } from '@olympus/connector-archive-imports';
 import { dropboxConnector } from '@olympus/connector-dropbox';
 import { evernoteConnector } from '@olympus/connector-evernote';
@@ -64,6 +68,7 @@ import {
   type PolicyReader,
   type StatusParts,
 } from '../contracts.ts';
+import { createTokenManager } from './tokens.ts';
 import { createGateModule } from '../gate/index.ts';
 import { ENV_DASHBOARD_BASE_URL, resolveInstall } from '../install-defaults.ts';
 import { createPeopleExecutor, createSortStage, inspectItemPrivacy } from '../privacy/index.ts';
@@ -532,12 +537,25 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
         const binDir = queueDeps.installBinDir ?? join(options.dataDir, 'bin');
         const bundledTgPython = join(binDir, 'telegram-python');
         const telegramPython = existsSync(bundledTgPython) ? bundledTgPython : 'python3';
+        const fallbackLocalFilesBin = fileURLToPath(
+          new URL('../../../../connectors/local-files/bin', import.meta.url),
+        );
+        const localFilesBinDir = existsSync(join(binDir, 'olympus-local-files-scanner'))
+          ? binDir
+          : fallbackLocalFilesBin;
+        const fallbackAppleMessagesBin = fileURLToPath(
+          new URL('../../../../connectors/apple-messages/bin', import.meta.url),
+        );
+        const appleMessagesBinDir = existsSync(join(binDir, 'olympus-apple-messages-reader'))
+          ? binDir
+          : fallbackAppleMessagesBin;
         return createQueue({
           ...queueDeps,
           helpers: {
             ...createWhatsAppHelperTable(binDir),
             ...createTelegramHelperTable(binDir, telegramPython),
-            ...createLocalFilesHelperTable(binDir),
+            ...createLocalFilesHelperTable(localFilesBinDir),
+            ...createAppleMessagesHelperTable(appleMessagesBinDir),
           },
         });
       },
@@ -566,6 +584,7 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
 
     createExecutors: (execDeps) => {
       activePolicy = execDeps.policy;
+      const tokenStore = createTokenManager(execDeps.credentials, execDeps.nowMs);
       const sourceOps = createSourceOperations({
         store: execDeps.store,
         readScope: execDeps.elevatedScope,
@@ -580,6 +599,14 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
         signInOpenPath: ENGINE_V1_ROUTES.signInOpen,
         nowMs: execDeps.nowMs,
         connectors,
+        issueIngestToken: async (sourceId, label) => {
+          const issued = await tokenStore.issue({
+            surface: 'cli',
+            label,
+            grant: { kind: 'ingest', source: sourceId },
+          });
+          return { token: issued.token, tokenId: issued.record.id };
+        },
       });
       const wrapSourceInvalidation = (inner: ManageExecutor): ManageExecutor => ({
         handles: (op) => inner.handles(op),

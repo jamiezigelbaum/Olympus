@@ -66,14 +66,31 @@ const (
 )
 
 // spoolRecord is the wire format of one spool line (contract with v2/connectors/whatsapp/).
+type groupParticipantRecord struct {
+	JID         string `json:"jid,omitempty"`
+	PhoneJID    string `json:"phone_jid,omitempty"`
+	LID         string `json:"lid,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+	Role        string `json:"role,omitempty"`
+}
+
+type groupRosterSnapshot struct {
+	Participants   []groupParticipantRecord
+	RosterComplete bool
+	SyncedAtMS     int64
+}
+
 type spoolRecord struct {
-	RecordVersion             int               `json:"record_version,omitempty"`
-	RecordKind                string            `json:"record_kind,omitempty"`
-	ID                        string            `json:"id"`
-	ChatJID                   string            `json:"chat_jid"`
-	ChatAltJID                string            `json:"chat_alt_jid,omitempty"`
-	ChatAltSource             string            `json:"chat_alt_source,omitempty"`
-	ChatName                  string            `json:"chat_name"`
+	RecordVersion             int                      `json:"record_version,omitempty"`
+	RecordKind                string                   `json:"record_kind,omitempty"`
+	ID                        string                   `json:"id"`
+	ChatJID                   string                   `json:"chat_jid"`
+	ChatAltJID                string                   `json:"chat_alt_jid,omitempty"`
+	ChatAltSource             string                   `json:"chat_alt_source,omitempty"`
+	ChatName                  string                   `json:"chat_name"`
+	Participants              []groupParticipantRecord `json:"participants,omitempty"`
+	RosterComplete            *bool                    `json:"roster_complete,omitempty"`
+	RosterSyncedAt            int64                    `json:"roster_synced_at,omitempty"`
 	SenderJID                 string            `json:"sender_jid"`
 	SenderAltJID              string            `json:"sender_alt_jid,omitempty"`
 	SenderAltSource           string            `json:"sender_alt_source,omitempty"`
@@ -1068,17 +1085,24 @@ func handleEventWithCapture(ctx context.Context, client providerClient, audioSto
 
 var groupNameRecordSeq atomic.Uint64
 
-func newGroupNameRecord(chat types.JID, name string, now func() time.Time) spoolRecord {
+func newGroupNameRecord(chat types.JID, name string, roster *groupRosterSnapshot, now func() time.Time) spoolRecord {
 	if now == nil {
 		now = time.Now
 	}
 	ts := now().UTC()
-	return spoolRecord{
+	rec := spoolRecord{
 		RecordVersion: spoolRecordVersion, RecordKind: recordKindChatName,
 		ID:      fmt.Sprintf("group-name:%s:%d:%d", chat.String(), ts.UnixNano(), groupNameRecordSeq.Add(1)),
 		ChatJID: chat.String(), ChatName: name, Timestamp: ts.Format(time.RFC3339),
 		SavedAt: ts.Format(time.RFC3339Nano), MessageKind: "system",
 	}
+	if roster != nil {
+		complete := roster.RosterComplete
+		rec.Participants = roster.Participants
+		rec.RosterComplete = &complete
+		rec.RosterSyncedAt = roster.SyncedAtMS
+	}
+	return rec
 }
 func reportFatal(fatalEvents chan<- string, reason string) {
 	select {

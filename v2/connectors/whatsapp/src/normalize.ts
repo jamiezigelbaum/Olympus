@@ -196,14 +196,78 @@ export function normalizeRecordFile(bytes: Uint8Array, partId: string) {
     let entry = convMap.get(chat);
     if (evt['record_kind'] === 'chat_name') {
       hasChatName = true;
-      if (rawT !== undefined) {
+      const rawRoster = Array.isArray(evt['participants']) ? evt['participants'] : null;
+      const rosterComplete =
+        typeof evt['roster_complete'] === 'boolean' ? evt['roster_complete'] : undefined;
+      const rosterSyncedAt =
+        typeof evt['roster_synced_at'] === 'number' && Number.isFinite(evt['roster_synced_at'])
+          ? Math.trunc(evt['roster_synced_at'])
+          : undefined;
+      if (rawT !== undefined || rawRoster !== null) {
         if (!entry) {
-          const c0 = { external_id: chat, kind, title: rawT, last_item_at: at };
+          const c0 = { external_id: chat, kind, title: rawT ?? '', last_item_at: at };
           convMap.set(chat, (entry = { c: c0, p: new Map(), a: new Set() }));
         }
         const prevAt = entry.c.last_item_at;
         const last = at !== null && (prevAt == null || at > prevAt) ? at : prevAt;
-        entry.c = { ...entry.c, title: rawT, last_item_at: last };
+        entry.c = {
+          ...entry.c,
+          title: rawT !== undefined && rawT.length > 0 ? rawT : entry.c.title,
+          last_item_at: last,
+          ...(rosterComplete !== undefined ? { roster_complete: rosterComplete } : {}),
+          ...(rosterSyncedAt !== undefined ? { roster_synced_at: rosterSyncedAt } : {}),
+        };
+        if (rawRoster) {
+          for (const rawP of rawRoster) {
+            if (!rawP || typeof rawP !== 'object') continue;
+            const recP = rawP as Record<string, unknown>;
+            const pJids = [
+              normalizeJid(recP['phone_jid']),
+              normalizeJid(recP['jid']),
+              normalizeJid(recP['lid']),
+            ].filter(Boolean);
+            const pnJ = pJids.find(isPn) ?? '';
+            const lidJ = pJids.find(isLid) ?? '';
+            const phone = phoneOf(pnJ);
+            const name = cleanName(recP['display_name']);
+            const rawRole = nonEmpty(recP['role']);
+            const role: M.ParticipantRole | undefined =
+              rawRole === 'owner' || rawRole === 'admin' || rawRole === 'member'
+                ? rawRole
+                : undefined;
+            const roleO = role ? { role } : {};
+            const dn = name ?? phone ?? (lidJ ? unsavedLid(lidJ) : (pJids[0] ?? ''));
+            const ns: M.IdentityNameSource = name ? 'profile' : 'raw';
+            if (phone) {
+              entry.p.set(`phone:${phone}`, {
+                kind: 'phone',
+                value_norm: phone,
+                display_name: dn,
+                name_source: ns,
+                link_reason: 'whatsapp_group_roster',
+                ...roleO,
+              });
+            } else if (lidJ) {
+              entry.p.set(`whatsapp_lid:${lidJ}`, {
+                kind: 'whatsapp_lid',
+                value_norm: lidJ,
+                display_name: dn,
+                name_source: ns,
+                link_reason: 'whatsapp_group_roster',
+                ...roleO,
+              });
+            } else if (pJids[0]) {
+              entry.p.set(`provider_id:${pJids[0]}`, {
+                kind: 'provider_id',
+                value_norm: pJids[0],
+                display_name: dn,
+                name_source: ns,
+                link_reason: 'whatsapp_group_roster',
+                ...roleO,
+              });
+            }
+          }
+        }
       }
       continue;
     }

@@ -1,6 +1,8 @@
 // Local Olympus CLI (`olympus`): setup, status, doctor, list, read, search, answer.
 // Client of /v1 only; uses only its own registered CLI bearer; single wait budget per call (R36).
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -92,9 +94,10 @@ const KNOWN_COMMANDS = new Set([
   'prune',
   'update',
   'tunnel',
+  'push',
 ]);
 const USAGE =
-  'Usage: olympus <setup|sign-in|status|doctor|list|read|search|answer|export|backup|export-all|delete|folder-mode|prune|update|tunnel> [options] [--json]\n';
+  'Usage: olympus <setup|sign-in|status|doctor|list|read|search|answer|export|backup|export-all|delete|folder-mode|prune|update|tunnel|push> [options] [--json]\n';
 const LIMITS_UNAVAILABLE_NOTE = 'Engine is not answering with limits; defaults are not shown.';
 
 const VERB_HELP: Readonly<
@@ -218,6 +221,57 @@ export async function runCli(
       return emit(res, formatSignInPlain);
     }
 
+    if (p.command === 'push') {
+      const source = (p.positionals[0] ?? flagStr(p, 'source') ?? '').trim();
+      if (!source || !/^[a-z0-9-]+$/.test(source)) {
+        return {
+          exitCode: 2,
+          stdout: '',
+          stderr:
+            'Usage: olympus push <source> --url <engine-url> --token <ingest-token> [--account-id <id>] [--state-dir <dir>] [--watch <seconds>]\n',
+        };
+      }
+      const token = (flagStr(p, 'token') ?? '').trim();
+      if (!token) {
+        return { exitCode: 2, stdout: '', stderr: 'push requires --token <ingest-token>\n' };
+      }
+      const helperName = `olympus-${source}-reader`;
+      const bundledBin = join(
+        resolveSurfaceInstall(
+          { dataDir: flagStr(p, 'data-dir'), port: flagInt(p, 'port') },
+          options.installFacts,
+        ).dataDir,
+        'bin',
+        helperName,
+      );
+      const repoBin = fileURLToPath(
+        new URL(`../../../../../connectors/${source}/bin/${helperName}`, import.meta.url),
+      );
+      const helperPath = existsSync(bundledBin) ? bundledBin : existsSync(repoBin) ? repoBin : '';
+      if (!helperPath) {
+        return {
+          exitCode: 2,
+          stdout: '',
+          stderr: `No push reader helper found for source "${source}" (expected ${helperName}).\n`,
+        };
+      }
+      const helperArgs = ['--push', '--token', token];
+      const url = flagStr(p, 'url');
+      if (url) helperArgs.push('--url', url);
+      const accountId = flagStr(p, 'account-id');
+      if (accountId) helperArgs.push('--account-id', accountId);
+      const stateDir = flagStr(p, 'state-dir');
+      if (stateDir) helperArgs.push('--state-dir', stateDir);
+      const watch = flagInt(p, 'watch');
+      if (watch !== undefined) helperArgs.push('--watch', String(watch));
+      const res = spawnSync(helperPath, helperArgs, { encoding: 'utf8' });
+      return {
+        exitCode: res.status ?? 1,
+        stdout: res.stdout ?? '',
+        stderr: res.stderr ?? (res.error ? `${res.error.message}\n` : ''),
+      };
+    }
+
     const client = getClient();
     const turn: TurnFacts = {
       session_id: options.sessionId ?? `cli_${randomUUID()}`,
@@ -277,6 +331,7 @@ export async function runCli(
               kind: optStr('kind') as ListKind | undefined,
               group_by: optStr('group-by') as ListGroupBy | undefined,
               sort: optStr('sort') as ListSort | undefined,
+              ...(p.bools.get('include-participants') ? { include_participants: true } : {}),
               limit: await limitFor('limit', 'LIST_DEFAULT_LIMIT'),
               cursor: optStr('cursor'),
               call_id: callId,

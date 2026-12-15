@@ -70,10 +70,22 @@ export type ListKind = 'items' | 'conversations' | 'folders' | 'count';
 export type ListGroupBy = 'source' | 'folder' | 'chat' | 'person' | 'year';
 export type ListSort = 'newest_saved' | 'newest_authored' | 'oldest_authored';
 
+export type ParticipantRole = 'owner' | 'admin' | 'member';
+export type ParticipantSource = 'roster' | 'observed';
+
+export interface ConversationParticipant {
+  readonly person_id: string;
+  readonly display_name: string;
+  readonly is_owner: boolean;
+  readonly role: ParticipantRole;
+  readonly source: ParticipantSource;
+}
+
 export interface ListInput extends ItemFilter {
   kind?: ListKind;
   group_by?: ListGroupBy;
   sort?: ListSort;
+  include_participants?: boolean;
   limit?: number;
   cursor?: string;
   call_id?: string;
@@ -114,6 +126,10 @@ export interface ConversationCard {
   readonly parent_conversation_id: string | null;
   readonly last_item_at: number | null;
   readonly item_count: number;
+  readonly participant_count?: number;
+  readonly roster_complete?: boolean;
+  readonly roster_synced_at?: number | null;
+  readonly participants?: readonly ConversationParticipant[];
 }
 
 export interface FolderCard {

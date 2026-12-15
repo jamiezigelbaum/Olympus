@@ -39,6 +39,10 @@ const VALUE_FLAGS = new Set([
   'passphrase',
   'ssh-host',
   'local-port',
+  'url',
+  'token',
+  'state-dir',
+  'watch',
 ]);
 
 const BOOL_FLAGS = new Set([
@@ -46,6 +50,7 @@ const BOOL_FLAGS = new Set([
   'help',
   'fix',
   'ingestion',
+  'include-participants',
   'dry-run',
   'junk-only',
   'skipped-folders-only',

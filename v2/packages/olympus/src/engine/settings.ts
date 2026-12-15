@@ -253,6 +253,7 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
               display_name: d.displayName,
               auth_kind: d.auth.kind,
               connected_count: connectedBySource.get(d.sourceId) ?? 0,
+              ...(d.parts.some((p) => p.freshness.mode === 'push') ? { push_supported: true } : {}),
               ...(d.auth.kind === 'api_key'
                 ? {
                     auth_label: d.auth.label,
