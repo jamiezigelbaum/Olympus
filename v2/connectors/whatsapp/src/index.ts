@@ -208,7 +208,7 @@ export function createWhatsAppConnector(): M.Connector {
         const rel = `${HANDOVER}/${file}`;
         const readRes = await local.read(rel);
         if (readRes.outcome !== 'ok') return syncErr(readRes, total, skipped);
-        const norm = N.normalizeRecordFile(readRes.bytes, partId);
+        const norm = N.normalizeRecordFile(readRes.bytes, partId, ctx.limits.PUSH_BATCH_MAX_ITEMS);
         if (!norm)
           return syncErr(
             { outcome: 'item_bad', message: `Invalid WhatsApp record file: ${file}` },

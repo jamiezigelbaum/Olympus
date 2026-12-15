@@ -130,10 +130,12 @@ export function buildAppleMessagesBatch(input: {
   readonly messages: readonly AppleMessageRow[];
   readonly contacts?: readonly AppleContactRow[];
   readonly synced_at_ms?: number;
+  readonly max_participants?: number;
   readonly done: boolean;
 }): Core.NormalizedBatch {
   const { byHandle } = buildContactsIndex(input.contacts ?? []);
   const syncedAt = input.synced_at_ms ?? Date.now();
+  const maxP = input.max_participants;
 
   const conversations: Core.NormalizedConversation[] = input.chats.map((chat) => {
     const participants: Core.NormalizedSenderIdentity[] = chat.participants.map((raw) => {
@@ -150,12 +152,13 @@ export function buildAppleMessagesBatch(input: {
         .map((p) => p.display_name)
         .filter(Boolean)
         .join(', ') || chat.chat_guid;
+    const capped = maxP !== undefined && participants.length > maxP;
     return {
       external_id: chat.chat_guid,
       kind: chat.is_group ? 'group' : 'dm',
       title: chat.display_name?.trim() || fallbackTitle,
-      participants,
-      roster_complete: true,
+      participants: capped ? participants.slice(0, maxP) : participants,
+      roster_complete: !capped,
       roster_synced_at: syncedAt,
     };
   });

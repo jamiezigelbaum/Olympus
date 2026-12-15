@@ -183,6 +183,7 @@ export function createAppleMessagesConnector(): Core.Connector {
               messages: [],
               contacts: i === 0 ? contacts : [],
               synced_at_ms: syncedAtMs,
+              max_participants: maxBatch,
               done: false,
             });
             await ctx.emit(rosterBatch);
@@ -201,6 +202,7 @@ export function createAppleMessagesConnector(): Core.Connector {
               messages: msgSlice,
               contacts: i === 0 ? contacts : [],
               synced_at_ms: syncedAtMs,
+              max_participants: maxBatch,
               done: done && isLast,
             });
             await ctx.emit(batch);

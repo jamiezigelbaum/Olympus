@@ -270,7 +270,13 @@ export function createTelegramConnector(): M.Connector {
         const rel = `${N.HANDOVER}/${file}`;
         const readRes = await local.read(rel);
         if (readRes.outcome !== 'ok') return syncErr(readRes, total, skipped);
-        const norm = N.normalizeSpoolFile(readRes.bytes, partId, ctx.nowMs(), ownerId);
+        const norm = N.normalizeSpoolFile(
+          readRes.bytes,
+          partId,
+          ctx.nowMs(),
+          ownerId,
+          ctx.limits.PUSH_BATCH_MAX_ITEMS,
+        );
         skipped += norm.skipped;
         const items: M.NormalizedItem[] = [];
         for (const it of norm.items) {

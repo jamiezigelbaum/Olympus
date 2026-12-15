@@ -144,6 +144,7 @@ export function normalizeSpoolFile(
   partId: string,
   nowMs: number,
   ownerId?: string,
+  maxParticipants?: number,
 ) {
   type Acc = { c: M.NormalizedConversation; p: Map<string, M.NormalizedSenderIdentity> };
   const cmap = new Map<string, Acc>();
@@ -426,7 +427,15 @@ export function normalizeSpoolFile(
   }
 
   return {
-    conversations: [...cmap.values()].map((e) => ({ ...e.c, participants: [...e.p.values()] })),
+    conversations: [...cmap.values()].map((e) => {
+      const allParts = [...e.p.values()];
+      const capped = maxParticipants !== undefined && allParts.length > maxParticipants;
+      return {
+        ...e.c,
+        participants: capped ? allParts.slice(0, maxParticipants) : allParts,
+        ...(capped ? { roster_complete: false } : {}),
+      };
+    }),
     folders: [...fmap.values()],
     items,
     mediaPaths: [...mediaPaths],

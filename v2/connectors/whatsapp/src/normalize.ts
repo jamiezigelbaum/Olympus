@@ -153,7 +153,7 @@ const parseMs = (v: unknown) => {
   return Number.isFinite(n) ? n : null;
 };
 
-export function normalizeRecordFile(bytes: Uint8Array, partId: string) {
+export function normalizeRecordFile(bytes: Uint8Array, partId: string, maxParticipants?: number) {
   const events = parseRecordFile(bytes);
   if (!events) return null;
   type Acc = {
@@ -334,11 +334,16 @@ export function normalizeRecordFile(bytes: Uint8Array, partId: string) {
     });
   }
 
-  const toConv = (e: Acc): M.NormalizedConversation => ({
-    ...e.c,
-    ...(e.a.size > 0 ? { alias_external_ids: [...e.a].sort() } : {}),
-    participants: [...e.p.values()],
-  });
+  const toConv = (e: Acc): M.NormalizedConversation => {
+    const allParts = [...e.p.values()];
+    const capped = maxParticipants !== undefined && allParts.length > maxParticipants;
+    return {
+      ...e.c,
+      ...(e.a.size > 0 ? { alias_external_ids: [...e.a].sort() } : {}),
+      participants: capped ? allParts.slice(0, maxParticipants) : allParts,
+      ...(capped ? { roster_complete: false } : {}),
+    };
+  };
   const conversations = [...convMap.values()].map(toConv);
   return { conversations, items, mediaPaths: [...mediaPaths], skipped, hasChatName };
 }
