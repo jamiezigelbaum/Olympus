@@ -642,7 +642,7 @@ finish() {
     say "Your 1.x data at $V1_ROOT was kept in place and was not deleted."
   fi
   say ""
-  say "To connect ChatGPT, Claude or other agents, open the dashboard's Agents page."
+  say "To connect ChatGPT, Claude or other agents, see https://olympusplugin.ai/install"
   say "You can see model download progress and check status anytime with: olympus status"
   say "To uninstall: $UNINSTALL_COMMAND"
 }
