@@ -391,7 +391,7 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
           .map((r) => r.conversation_id);
         if (eligibleIds.length > 0) {
           const placeholders = eligibleIds.map(() => '?').join(',');
-          const inlineCap = limits.LIST_MAX_LIMIT;
+          const inlineCap = Math.min(50, limits.LIST_MAX_LIMIT); // number-ok: keeps inline roster compact; page larger groups via kind="participants"
           const maxRows = Math.max(1, eligibleIds.length * inlineCap);
           type PartRow = {
             readonly conversation_id: string;

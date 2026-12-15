@@ -103,7 +103,8 @@ async function executeList(
   }
 
   if (kind === 'participants') {
-    const partLimit = input.limit !== undefined ? limit : deps.limits.LIST_MAX_LIMIT;
+    const defaultPartLimit = Math.min(50, deps.limits.LIST_MAX_LIMIT); // number-ok: keeps default roster page under ~9 KB
+    const partLimit = input.limit !== undefined ? limit : defaultPartLimit;
     const res = deps.store.listParticipants
       ? await deps.store.listParticipants(scope, {
           filter: effective,
