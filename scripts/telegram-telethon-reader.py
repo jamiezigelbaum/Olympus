@@ -491,6 +491,11 @@ async def sync_single_group_roster(
             phone = getattr(u, "phone", None)
             if isinstance(phone, str) and phone.strip():
                 entry["phone"] = f"+{phone.strip().lstrip('+')}"
+            p_obj = getattr(u, "participant", None)
+            p_date = getattr(p_obj, "date", None) if p_obj is not None else None
+            if isinstance(p_date, dt.datetime):
+                ts = p_date if p_date.tzinfo is not None else p_date.replace(tzinfo=dt.timezone.utc)
+                entry["joined_at"] = int(ts.timestamp() * 1000)
             participants_out.append(entry)
             if len(participants_out) >= ROSTER_MAX_MEMBERS:
                 break

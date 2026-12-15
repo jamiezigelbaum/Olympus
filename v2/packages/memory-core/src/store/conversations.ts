@@ -43,17 +43,28 @@ export function applyUpsertConversationParticipants(
 ): void {
   const now = input.updated_at ?? Date.now();
   db.transaction(() => {
-    const dedup = new Map<string, 'owner' | 'admin' | 'member'>();
+    const dedup = new Map<
+      string,
+      { role: 'owner' | 'admin' | 'member'; joined_at: number | null }
+    >();
     const rank = (r: 'owner' | 'admin' | 'member'): number =>
       r === 'owner' ? 3 : r === 'admin' ? 2 : 1;
     for (const p of input.participants) {
       const role = p.role ?? 'member';
+      const joinedAt = typeof p.joined_at === 'number' ? p.joined_at : null;
       const prev = dedup.get(p.person_id);
-      if (!prev || rank(role) > rank(prev)) dedup.set(p.person_id, role);
+      if (!prev) {
+        dedup.set(p.person_id, { role, joined_at: joinedAt });
+      } else {
+        if (rank(role) > rank(prev.role)) prev.role = role;
+        if (joinedAt !== null && (prev.joined_at === null || joinedAt < prev.joined_at)) {
+          prev.joined_at = joinedAt;
+        }
+      }
     }
     const upsertStmt = db.prepare(
-      `INSERT INTO conversation_participants(conversation_id, person_id, role, source, updated_at)
-       VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO conversation_participants(conversation_id, person_id, role, source, updated_at, joined_at)
+       VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(conversation_id, person_id) DO UPDATE SET
          role = CASE
            WHEN excluded.source = 'roster' THEN excluded.role
@@ -67,11 +78,26 @@ export function applyUpsertConversationParticipants(
              THEN 'roster'
            ELSE 'observed'
          END,
-         updated_at = MAX(conversation_participants.updated_at, excluded.updated_at)`,
+         updated_at = MAX(conversation_participants.updated_at, excluded.updated_at),
+         joined_at = COALESCE(
+           CASE
+             WHEN conversation_participants.joined_at IS NOT NULL AND excluded.joined_at IS NOT NULL
+               THEN MIN(conversation_participants.joined_at, excluded.joined_at)
+             ELSE COALESCE(excluded.joined_at, conversation_participants.joined_at)
+           END,
+           conversation_participants.joined_at
+         )`,
       'conv_part_upsert',
     );
-    for (const [personId, role] of dedup) {
-      upsertStmt.run(input.conversation_id, personId, role, input.source, now);
+    for (const [personId, entry] of dedup) {
+      upsertStmt.run(
+        input.conversation_id,
+        personId,
+        entry.role,
+        input.source,
+        now,
+        entry.joined_at,
+      );
     }
     if (input.source === 'roster' && input.replace_roster === true) {
       const keepIds = [...dedup.keys()];
@@ -182,8 +208,8 @@ function joinConversationInto(
   moveItemsToConversation(db, stay.id, go.id, now);
 
   db.prepare(
-    `INSERT INTO conversation_participants(conversation_id, person_id, role, source, updated_at)
-     SELECT ?, person_id, role, source, updated_at
+    `INSERT INTO conversation_participants(conversation_id, person_id, role, source, updated_at, joined_at)
+     SELECT ?, person_id, role, source, updated_at, joined_at
      FROM conversation_participants
      WHERE conversation_id = ?
      ON CONFLICT(conversation_id, person_id) DO UPDATE SET
@@ -197,7 +223,12 @@ function joinConversationInto(
            THEN 'roster'
          ELSE 'observed'
        END,
-       updated_at = MAX(conversation_participants.updated_at, excluded.updated_at)`,
+       updated_at = MAX(conversation_participants.updated_at, excluded.updated_at),
+       joined_at = CASE
+         WHEN conversation_participants.joined_at IS NOT NULL AND excluded.joined_at IS NOT NULL
+           THEN MIN(conversation_participants.joined_at, excluded.joined_at)
+         ELSE COALESCE(conversation_participants.joined_at, excluded.joined_at)
+       END`,
     'conv_join_merge_parts',
   ).run(stay.id, go.id);
   db.prepare(

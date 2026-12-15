@@ -117,6 +117,7 @@ export interface NormalizedSenderIdentity {
   readonly is_shared?: boolean;
   readonly link_reason?: string;
   readonly role?: ParticipantRole;
+  readonly joined_at?: number | null;
 }
 
 export interface NormalizedSenderFact {

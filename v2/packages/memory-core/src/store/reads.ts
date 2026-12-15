@@ -14,6 +14,8 @@ import type {
   StoreListFoldersResult,
   StoreListItemsQuery,
   StoreListItemsResult,
+  StoreListParticipantsQuery,
+  StoreListParticipantsResult,
 } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
 import {
@@ -389,7 +391,8 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
           .map((r) => r.conversation_id);
         if (eligibleIds.length > 0) {
           const placeholders = eligibleIds.map(() => '?').join(',');
-          const maxRows = Math.max(1, eligibleIds.length * limits.PUSH_BATCH_MAX_ITEMS);
+          const inlineCap = limits.LIST_MAX_LIMIT;
+          const maxRows = Math.max(1, eligibleIds.length * inlineCap);
           type PartRow = {
             readonly conversation_id: string;
             readonly person_id: string;
@@ -397,10 +400,11 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
             readonly is_owner: number;
             readonly role: ParticipantRole;
             readonly source: ParticipantSource;
+            readonly joined_at: number | null;
           };
           const partRows = db
             .prepare(
-              `SELECT cp.conversation_id, cp.person_id, p.display_name, p.is_owner, cp.role, cp.source
+              `SELECT cp.conversation_id, cp.person_id, p.display_name, p.is_owner, cp.role, cp.source, cp.joined_at
                FROM conversation_participants cp
                JOIN people p ON p.id = cp.person_id
                WHERE cp.conversation_id IN (${placeholders})
@@ -423,13 +427,14 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
               arr = [];
               participantsByConv.set(pr.conversation_id, arr);
             }
-            if (arr.length < limits.PUSH_BATCH_MAX_ITEMS) {
+            if (arr.length < inlineCap) {
               arr.push({
                 person_id: pr.person_id,
                 display_name: pr.display_name,
                 is_owner: Number(pr.is_owner) === 1,
                 role: pr.role,
                 source: pr.source,
+                ...(pr.joined_at !== null ? { joined_at: pr.joined_at } : {}),
               });
             }
           }
@@ -455,6 +460,10 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
           }
         }
         const participantCount = isSecret ? 0 : Number(r.participant_count ?? 0);
+        const inlineParts =
+          wantParticipants && !isSecret
+            ? (participantsByConv.get(r.conversation_id) ?? [])
+            : undefined;
         const card: ConversationCard = {
           conversation_id: r.conversation_id,
           account_id: r.account_id,
@@ -469,8 +478,9 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
             : {}),
           ...(rosterComplete !== undefined ? { roster_complete: rosterComplete } : {}),
           ...(rosterSyncedAt !== undefined ? { roster_synced_at: rosterSyncedAt } : {}),
-          ...(wantParticipants && !isSecret
-            ? { participants: participantsByConv.get(r.conversation_id) ?? [] }
+          ...(inlineParts !== undefined ? { participants: inlineParts } : {}),
+          ...(inlineParts !== undefined && participantCount > inlineParts.length
+            ? { participants_truncated: true }
             : {}),
         };
         return card;
@@ -481,6 +491,131 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
         next_cursor: page.last
           ? encodeCursor({ t: page.last.last_item_at ?? 0, id: page.last.conversation_id })
           : null,
+      };
+    },
+
+    async listParticipants(
+      scope: ReadScope,
+      query: StoreListParticipantsQuery,
+    ): Promise<StoreListParticipantsResult> {
+      assertMintedReadScope(scope);
+      assertWithinLimit(query.limit, 'LIST_MAX_LIMIT', limits, true);
+      const f = query.filter;
+      const convC: string[] = [];
+      const convP: SqlParam[] = [];
+      pushInFilter(convC, convP, 'a.source', f?.source);
+      if (f?.account_id !== undefined) {
+        convC.push('c.account_id = ?');
+        convP.push(f.account_id);
+      }
+      if (f?.conversation_id !== undefined) {
+        convC.push('c.id = ?');
+        convP.push(f.conversation_id);
+      }
+      if (f?.conversation_query !== undefined) {
+        const pred = conversationQueryPredicate(f.conversation_query, 'c');
+        if (pred) {
+          convC.push(pred.clause);
+          convP.push(...pred.params);
+        }
+      }
+      convC.push(
+        `NOT EXISTS (
+          SELECT 1 FROM owner_rules r
+          WHERE r.rule_kind = 'tier' AND r.tier = ?
+            AND ((r.target_kind = 'conversation' AND r.target_id = c.id)
+              OR (r.target_kind = 'account' AND r.target_id = c.account_id)
+              OR (r.target_kind = 'source' AND r.target_id = a.source))
+        )`,
+      );
+      convP.push(LEVEL_SECRET);
+      const convWhere = `WHERE ${convC.join(' AND ')}`;
+      const baseJoin = `FROM conversation_participants cp
+        JOIN conversations c ON c.id = cp.conversation_id
+        JOIN accounts a ON a.id = c.account_id
+        JOIN people p ON p.id = cp.person_id
+        ${convWhere}
+          AND NOT EXISTS (
+            SELECT 1 FROM owner_rules r
+            WHERE r.rule_kind = 'tier' AND r.tier = ?
+              AND r.target_kind = 'person' AND r.target_id = cp.person_id
+          )`;
+      const baseParams: SqlParam[] = [...convP, LEVEL_SECRET];
+      const cnt = countCapped(
+        db,
+        limits,
+        `SELECT 1 ${baseJoin}`,
+        'read_list_parts_cnt',
+        baseParams,
+      );
+
+      let offset = 0;
+      if (query.cursor) {
+        const cur = decodeCursor<{ o?: number }>(query.cursor);
+        if (typeof cur.o !== 'number' || !Number.isInteger(cur.o) || cur.o < 0) {
+          throw new Error('Invalid participants cursor');
+        }
+        offset = cur.o;
+      }
+      const bounded = Math.max(1, query.limit);
+      type PartRow = {
+        readonly person_id: string;
+        readonly display_name: string;
+        readonly is_owner: number;
+        readonly role: ParticipantRole;
+        readonly source: ParticipantSource;
+        readonly joined_at: number | null;
+      };
+      const rows = db
+        .prepare(
+          `SELECT cp.person_id, p.display_name, p.is_owner, cp.role, cp.source, cp.joined_at
+           ${baseJoin}
+           ORDER BY CASE cp.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END ASC,
+                    LOWER(p.display_name) ASC,
+                    cp.person_id ASC
+           LIMIT ? OFFSET ?`,
+          'read_list_parts_page',
+        )
+        .all<PartRow>(bounded + 1, ...baseParams, bounded + 1, offset);
+      const page = slicePage(rows, bounded);
+      let rosterComplete: boolean | undefined;
+      let rosterSyncedAt: number | null | undefined;
+      if (f?.conversation_id !== undefined) {
+        const metaRow = db
+          .prepare(
+            `SELECT c.metadata_json FROM conversations c JOIN accounts a ON a.id = c.account_id ${convWhere} LIMIT 1`,
+            'read_list_parts_meta',
+          )
+          .get<{ metadata_json: string }>(...convP);
+        if (metaRow?.metadata_json && metaRow.metadata_json !== '{}') {
+          try {
+            const parsed = JSON.parse(metaRow.metadata_json) as Record<string, unknown>;
+            if (typeof parsed['roster_complete'] === 'boolean') {
+              rosterComplete = parsed['roster_complete'];
+            }
+            if (typeof parsed['roster_synced_at'] === 'number') {
+              rosterSyncedAt = parsed['roster_synced_at'];
+            } else if (parsed['roster_synced_at'] === null) {
+              rosterSyncedAt = null;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return {
+        participants: page.items.map((pr) => ({
+          person_id: pr.person_id,
+          display_name: pr.display_name,
+          is_owner: Number(pr.is_owner) === 1,
+          role: pr.role,
+          source: pr.source,
+          ...(pr.joined_at !== null ? { joined_at: pr.joined_at } : {}),
+        })),
+        ...(rosterComplete !== undefined ? { roster_complete: rosterComplete } : {}),
+        ...(rosterSyncedAt !== undefined ? { roster_synced_at: rosterSyncedAt } : {}),
+        total_matching: formatTotalMatching(cnt, limits.TOTAL_MATCHING_CAP),
+        next_cursor: page.last ? encodeCursor({ o: offset + page.items.length }) : null,
       };
     },
 

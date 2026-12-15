@@ -220,7 +220,14 @@ export function normalizeSpoolFile(
         const rawRole = pick(pr, 'role');
         const role: M.ParticipantRole | undefined =
           rawRole === 'owner' || rawRole === 'admin' || rawRole === 'member' ? rawRole : undefined;
-        const roleO = role ? { role } : {};
+        const joinedAt =
+          typeof pr['joined_at'] === 'number' && Number.isFinite(pr['joined_at'])
+            ? Math.trunc(pr['joined_at'])
+            : undefined;
+        const roleO = {
+          ...(role ? { role } : {}),
+          ...(joinedAt !== undefined ? { joined_at: joinedAt } : {}),
+        };
         if (pid) {
           putConv(
             { external_id: rosterChat, kind: rKind, title: rTitle },

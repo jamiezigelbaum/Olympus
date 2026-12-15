@@ -70,6 +70,8 @@ import type {
   StoreListFoldersResult,
   StoreListItemsQuery,
   StoreListItemsResult,
+  StoreListParticipantsQuery,
+  StoreListParticipantsResult,
   StoreSearchCount,
   StoreSearchCountQuery,
   StoreTitleQuery,
@@ -156,6 +158,10 @@ export interface Store {
     scope: ReadScope,
     query: StoreListConversationsQuery,
   ): Promise<StoreListConversationsResult>;
+  listParticipants?(
+    scope: ReadScope,
+    query: StoreListParticipantsQuery,
+  ): Promise<StoreListParticipantsResult>;
   listFolders(scope: ReadScope, query: StoreListFoldersQuery): Promise<StoreListFoldersResult>;
   countItems(
     scope: ReadScope,

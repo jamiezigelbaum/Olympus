@@ -46,6 +46,7 @@ describe('conversation_participants rosters', () => {
                     display_name: 'Alice Admin',
                     name_source: 'profile',
                     role: 'admin',
+                    joined_at: 1_650_000_000_000,
                   },
                   {
                     kind: 'provider_id',
@@ -53,6 +54,7 @@ describe('conversation_participants rosters', () => {
                     display_name: 'Bob Active',
                     name_source: 'profile',
                     role: 'member',
+                    joined_at: 1_680_000_000_000,
                   },
                   {
                     kind: 'provider_id',
@@ -60,6 +62,7 @@ describe('conversation_participants rosters', () => {
                     display_name: 'Cara Silent',
                     name_source: 'profile',
                     role: 'member',
+                    joined_at: 1_699_000_000_000,
                   },
                 ],
               },
@@ -91,12 +94,38 @@ describe('conversation_participants rosters', () => {
           limit: 10,
         });
         expect(
-          single.conversations[0]!.participants?.map((p) => [p.display_name, p.role, p.source]),
+          single.conversations[0]!.participants?.map((p) => [
+            p.display_name,
+            p.role,
+            p.source,
+            p.joined_at,
+          ]),
         ).toEqual([
-          ['Alice Admin', 'admin', 'roster'],
-          ['Bob Active', 'member', 'roster'],
-          ['Cara Silent', 'member', 'roster'],
+          ['Alice Admin', 'admin', 'roster', 1_650_000_000_000],
+          ['Bob Active', 'member', 'roster', 1_680_000_000_000],
+          ['Cara Silent', 'member', 'roster', 1_699_000_000_000],
         ]);
+
+        // Paginated listParticipants returns pages cleanly with cursor and joined_at
+        const page1 = await store.listParticipants!(scope, {
+          filter: { conversation_id: convId },
+          limit: 2,
+        });
+        expect(page1.participants.map((p) => p.display_name)).toEqual([
+          'Alice Admin',
+          'Bob Active',
+        ]);
+        expect(page1.roster_complete).toBe(true);
+        expect(page1.next_cursor).not.toBeNull();
+        const page2 = await store.listParticipants!(scope, {
+          filter: { conversation_id: convId },
+          limit: 2,
+          cursor: page1.next_cursor!,
+        });
+        expect(page2.participants.map((p) => [p.display_name, p.joined_at])).toEqual([
+          ['Cara Silent', 1_699_000_000_000],
+        ]);
+        expect(page2.next_cursor).toBeNull();
 
         // 2. Subsequent regular message sync with only observed sender must NOT overwrite roster_complete or demote roles
         await commitNormalizedBatch(

@@ -254,8 +254,8 @@ export function applyJoinPeople(
     db.prepare('DELETE FROM item_people WHERE person_id = ?', 'join_p_del_ip').run(fromPersonId);
 
     db.prepare(
-      `INSERT INTO conversation_participants(conversation_id, person_id, role, source, updated_at)
-       SELECT conversation_id, ?, role, source, updated_at
+      `INSERT INTO conversation_participants(conversation_id, person_id, role, source, updated_at, joined_at)
+       SELECT conversation_id, ?, role, source, updated_at, joined_at
        FROM conversation_participants
        WHERE person_id = ?
        ON CONFLICT(conversation_id, person_id) DO UPDATE SET
@@ -270,7 +270,12 @@ export function applyJoinPeople(
              THEN 'roster'
            ELSE 'observed'
          END,
-         updated_at = MAX(conversation_participants.updated_at, excluded.updated_at)`,
+         updated_at = MAX(conversation_participants.updated_at, excluded.updated_at),
+         joined_at = CASE
+           WHEN conversation_participants.joined_at IS NOT NULL AND excluded.joined_at IS NOT NULL
+             THEN MIN(conversation_participants.joined_at, excluded.joined_at)
+           ELSE COALESCE(conversation_participants.joined_at, excluded.joined_at)
+         END`,
       'join_p_move_cp',
     ).run(intoPersonId, fromPersonId);
     db.prepare('DELETE FROM conversation_participants WHERE person_id = ?', 'join_p_del_cp').run(

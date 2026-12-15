@@ -241,32 +241,46 @@ export function buildAccountReachFilterSql(filter?: ItemFilter, alias = 'a'): Bu
   return buildContainerFilterSql('account', filter, alias);
 }
 
+const EXACT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function buildItemFilterSql(filter?: ItemFilter, alias = 'i'): BuiltFilter {
   const { clauses, params } = buildContainerFilterSql('item', filter, alias);
   if (!filter) return { clauses, params };
 
   if (filter.person !== undefined) {
-    const p = filter.person;
-    const pFolded = foldSearchText(p.trim());
-    const perName = personDisplayMatchPredicate('per.display_name', p);
-    const pidName = personDisplayMatchPredicate("COALESCE(pid.display_name, '')", p);
-    clauses.push(
-      `${alias}.id IN (` +
-        `WITH matched_p(id) AS MATERIALIZED (` +
-        `SELECT per.id FROM people per WHERE per.id = ? OR ${perName.clause} ` +
-        `UNION ` +
-        `SELECT pid.person_id FROM identities pid JOIN people sp ON sp.id = pid.person_id ` +
-        `WHERE ${pidName.clause} OR fold_text(pid.value_norm) = ?` +
-        `), matched_sid(id) AS MATERIALIZED (` +
-        `SELECT sid.id FROM matched_p mp CROSS JOIN identities sid ON sid.person_id = mp.id` +
-        `) ` +
-        `SELECT ip.item_id FROM matched_p mp CROSS JOIN item_people ip ON ip.person_id = mp.id ` +
-        `UNION ` +
-        `SELECT i2.id FROM matched_sid ms CROSS JOIN items i2 ON i2.sender_identity_id = ms.id ` +
-        `WHERE i2.status = 'live' AND i2.tier != ?` +
-        `)`,
-    );
-    params.push(p, ...perName.params, ...pidName.params, pFolded, LEVEL_SECRET);
+    const p = filter.person.trim();
+    if (EXACT_UUID_RE.test(p)) {
+      clauses.push(
+        `${alias}.id IN (` +
+          `SELECT ip.item_id FROM item_people ip WHERE ip.person_id = ? ` +
+          `UNION ` +
+          `SELECT i2.id FROM identities sid CROSS JOIN items i2 ON i2.sender_identity_id = sid.id ` +
+          `WHERE sid.person_id = ? AND i2.status = 'live' AND i2.tier != ?` +
+          `)`,
+      );
+      params.push(p, p, LEVEL_SECRET);
+    } else {
+      const pFolded = foldSearchText(p);
+      const perName = personDisplayMatchPredicate('per.display_name', filter.person);
+      const pidName = personDisplayMatchPredicate("COALESCE(pid.display_name, '')", filter.person);
+      clauses.push(
+        `${alias}.id IN (` +
+          `WITH matched_p(id) AS MATERIALIZED (` +
+          `SELECT per.id FROM people per WHERE per.id = ? OR ${perName.clause} ` +
+          `UNION ` +
+          `SELECT pid.person_id FROM identities pid JOIN people sp ON sp.id = pid.person_id ` +
+          `WHERE ${pidName.clause} OR fold_text(pid.value_norm) = ?` +
+          `), matched_sid(id) AS MATERIALIZED (` +
+          `SELECT sid.id FROM matched_p mp CROSS JOIN identities sid ON sid.person_id = mp.id` +
+          `) ` +
+          `SELECT ip.item_id FROM matched_p mp CROSS JOIN item_people ip ON ip.person_id = mp.id ` +
+          `UNION ` +
+          `SELECT i2.id FROM matched_sid ms CROSS JOIN items i2 ON i2.sender_identity_id = ms.id ` +
+          `WHERE i2.status = 'live' AND i2.tier != ?` +
+          `)`,
+      );
+      params.push(filter.person, ...perName.params, ...pidName.params, pFolded, LEVEL_SECRET);
+    }
   }
   if (filter.author !== undefined) {
     const a = filter.author;

@@ -43,9 +43,11 @@ export const emptyList = (input: ListInput): VerbOutcome<ListResult> => {
       ? { items: [] }
       : kind === 'conversations'
         ? { conversations: [] }
-        : kind === 'folders'
-          ? { folders: [] }
-          : { counts: [], exact_count: 0 }),
+        : kind === 'participants'
+          ? { participants: [] }
+          : kind === 'folders'
+            ? { folders: [] }
+            : { counts: [], exact_count: 0 }),
     total_matching: 0,
     next_cursor: null,
   };

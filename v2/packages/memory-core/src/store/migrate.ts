@@ -18,6 +18,7 @@ const MIGRATION_FILES = [
   '0008_ingestion_reconcile.sql',
   '0009_item_delete_fk_indexes.sql',
   '0010_conversation_participants.sql',
+  '0011_participant_joined_at.sql',
 ] as const;
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'migrations');
 const STRONG_KINDS_SQL = STRONG_IDENTITY_KINDS.map((k) => `'${k.replace(/'/g, "''")}'`).join(', ');

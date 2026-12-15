@@ -75,6 +75,7 @@ function checkIdentity(raw: unknown, id: string, field: string, err: BatchValida
   if (raw.link_reason !== undefined && typeof raw.link_reason !== 'string')
     add('.link_reason invalid');
   if (raw.role !== undefined && !inSet(raw.role, PARTICIPANT_ROLE)) add('.role invalid');
+  if (raw.joined_at != null && !isInt(raw.joined_at)) add('.joined_at invalid');
 }
 
 function checkIdentityArray(

@@ -245,8 +245,16 @@ export function formatListPlain(res: ListResult): string {
       const names = conv.participants
         .map((p) => (p.role !== 'member' ? `${p.display_name} (${p.role})` : p.display_name))
         .join(', ');
-      lines.push(`    Members: ${names}`);
+      lines.push(`    Members: ${names}${conv.participants_truncated ? ' …' : ''}`);
     }
+  }
+  for (const part of res.participants ?? []) {
+    const roleTag = part.role !== 'member' ? ` [${part.role}]` : '';
+    const joinedTag =
+      typeof part.joined_at === 'number'
+        ? ` joined ${new Date(part.joined_at).toISOString().slice(0, 10)}`
+        : '';
+    lines.push(`  ${part.person_id} | ${part.display_name}${roleTag}${joinedTag}`);
   }
   for (const folder of res.folders ?? []) {
     lines.push(`  ${folder.folder_id} | ${folder.source} | ${folder.name} (${folder.item_count})`);

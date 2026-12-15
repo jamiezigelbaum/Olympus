@@ -49,9 +49,11 @@ async function executeList(
         ? { items: [] }
         : kind === 'conversations'
           ? { conversations: [] }
-          : kind === 'folders'
-            ? { folders: [] }
-            : { counts: [], exact_count: 0 };
+          : kind === 'participants'
+            ? { participants: [] }
+            : kind === 'folders'
+              ? { folders: [] }
+              : { counts: [], exact_count: 0 };
     return attachFreshness(
       { kind, ...empty, total_matching: 0, next_cursor: null, candidates: prep.unresolved },
       prep.freshness,
@@ -93,6 +95,28 @@ async function executeList(
       {
         kind,
         conversations: res.conversations,
+        total_matching: res.total_matching,
+        next_cursor: res.next_cursor,
+      },
+      prep.freshness,
+    );
+  }
+
+  if (kind === 'participants') {
+    const partLimit = input.limit !== undefined ? limit : deps.limits.LIST_MAX_LIMIT;
+    const res = deps.store.listParticipants
+      ? await deps.store.listParticipants(scope, {
+          filter: effective,
+          limit: partLimit,
+          cursor: input.cursor,
+        })
+      : { participants: [], total_matching: 0 as const, next_cursor: null };
+    return attachFreshness(
+      {
+        kind,
+        participants: res.participants,
+        ...(res.roster_complete !== undefined ? { roster_complete: res.roster_complete } : {}),
+        ...(res.roster_synced_at !== undefined ? { roster_synced_at: res.roster_synced_at } : {}),
         total_matching: res.total_matching,
         next_cursor: res.next_cursor,
       },

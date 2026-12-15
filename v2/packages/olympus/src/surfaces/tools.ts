@@ -425,11 +425,11 @@ export function createToolTable(options: ToolTableOptions): readonly OlympusTool
         'Not for full text (olympus_read) or synthesis (olympus_answer).',
       obj<ListInput>({
         ...filterProps,
-        kind: strEnum(['items', 'conversations', 'folders', 'count']),
+        kind: strEnum(['items', 'conversations', 'participants', 'folders', 'count']),
         group_by: strEnum(['source', 'folder', 'chat', 'person', 'year']),
         sort: strEnum(['newest_saved', 'newest_authored', 'oldest_authored']),
         include_participants: bool(
-          'For kind="conversations", include the full member roster (participants, roles, roster_complete). Automatically included when filtering by a single conversation_id.',
+          'For kind="conversations", include up to 100 roster members inline (use kind="participants" with cursor to page larger rosters without truncation).',
         ),
         limit: int(
           `Max rows (default ${lim('LIST_DEFAULT_LIMIT')}, max ${lim('LIST_MAX_LIMIT')}).`,

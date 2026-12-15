@@ -278,6 +278,7 @@ export async function commitNormalizedBatch(
         const resolvedParticipants: {
           readonly person_id: string;
           readonly role?: 'owner' | 'admin' | 'member';
+          readonly joined_at?: number | null;
         }[] = [];
         for (const p of c.participants ?? []) {
           const res = await resolveIdentityPerson(tx, p, source, true);
@@ -285,6 +286,7 @@ export async function commitNormalizedBatch(
             resolvedParticipants.push({
               person_id: res.personId,
               ...(p.role !== undefined ? { role: p.role } : {}),
+              ...(p.joined_at !== undefined ? { joined_at: p.joined_at } : {}),
             });
           }
         }

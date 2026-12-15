@@ -287,6 +287,7 @@ export function runAccountSync(
   descriptor: SourceDescriptor,
   part: SourcePartDescriptor,
   connector: Connector,
+  minAgeMs?: number,
 ): Promise<SourceFreshnessEntry> {
   const admitted = deps.admit(async (signal): Promise<SourceFreshnessEntry> => {
     deps.onSyncStart(account.id);
@@ -323,6 +324,13 @@ export function runAccountSync(
         const current = (await deps.store.getAccount(account.id)) ?? account;
         if (signal.aborted) {
           return makeEntry(current, 'skipped', deps.nowMs());
+        }
+        if (
+          minAgeMs !== undefined &&
+          current.last_success_at !== null &&
+          deps.nowMs() - current.last_success_at < minAgeMs
+        ) {
+          return makeEntry(current, 'fresh', deps.nowMs());
         }
         await deps.helperSupervisor?.reconcileAccount(current, descriptor);
         if (signal.aborted) {
@@ -445,7 +453,14 @@ export async function runFreshnessRequest(
           if (!connector || !descriptor || !part) {
             return makeEntry(account, 'failed', now, 0, 'no_connector');
           }
-          const syncPromise = runAccountSync(deps, account, descriptor, part, connector);
+          const syncPromise = runAccountSync(
+            deps,
+            account,
+            descriptor,
+            part,
+            connector,
+            options?.force ? undefined : minAgeMs,
+          );
           let timer: ReturnType<typeof setTimeout> | undefined;
           let onOptAbort: (() => void) | undefined;
           const wait = new Promise<'timed_out'>((resolve) => {

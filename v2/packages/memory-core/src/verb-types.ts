@@ -66,7 +66,7 @@ export interface AttachmentSummary {
 
 // --- Verb 1: list ---
 
-export type ListKind = 'items' | 'conversations' | 'folders' | 'count';
+export type ListKind = 'items' | 'conversations' | 'folders' | 'count' | 'participants';
 export type ListGroupBy = 'source' | 'folder' | 'chat' | 'person' | 'year';
 export type ListSort = 'newest_saved' | 'newest_authored' | 'oldest_authored';
 
@@ -79,6 +79,7 @@ export interface ConversationParticipant {
   readonly is_owner: boolean;
   readonly role: ParticipantRole;
   readonly source: ParticipantSource;
+  readonly joined_at?: number | null;
 }
 
 export interface ListInput extends ItemFilter {
@@ -130,6 +131,7 @@ export interface ConversationCard {
   readonly roster_complete?: boolean;
   readonly roster_synced_at?: number | null;
   readonly participants?: readonly ConversationParticipant[];
+  readonly participants_truncated?: boolean;
 }
 
 export interface FolderCard {
@@ -155,6 +157,9 @@ export interface ListResult {
   readonly items?: readonly ItemCard[];
   readonly conversations?: readonly ConversationCard[];
   readonly folders?: readonly FolderCard[];
+  readonly participants?: readonly ConversationParticipant[];
+  readonly roster_complete?: boolean;
+  readonly roster_synced_at?: number | null;
   readonly counts?: readonly CountBucket[];
   readonly counts_truncated?: boolean;
   readonly total_matching: TotalMatching;

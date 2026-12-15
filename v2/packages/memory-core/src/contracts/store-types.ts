@@ -10,6 +10,7 @@ import type {
   ChangeActor,
   ConversationCard,
   ConversationKind,
+  ConversationParticipant,
   ExtractErrorCode,
   ExtractStatus,
   FolderCard,
@@ -265,10 +266,25 @@ export interface UpsertConversationParticipantsInput {
   readonly participants: readonly {
     readonly person_id: string;
     readonly role?: ParticipantRole;
+    readonly joined_at?: number | null;
   }[];
   readonly source: ParticipantSource;
   readonly replace_roster?: boolean;
   readonly updated_at?: number;
+}
+
+export interface StoreListParticipantsQuery {
+  readonly filter?: ItemFilter;
+  readonly limit: number;
+  readonly cursor?: string;
+}
+
+export interface StoreListParticipantsResult {
+  readonly participants: readonly ConversationParticipant[];
+  readonly roster_complete?: boolean;
+  readonly roster_synced_at?: number | null;
+  readonly total_matching: TotalMatching;
+  readonly next_cursor: string | null;
 }
 
 export interface StoreListConversationsResult {
