@@ -87,9 +87,10 @@ if ! bun "$SITE_DIR/../scripts/sign-release-manifest.ts" --check; then
   exit 1
 fi
 # The CSP allows inline scripts only by hash. A scene edited without its hash
-# renders as an empty card on the live site (15 Dec 2026).
+# renders as an empty card on the live site (15 Dec 2026). The relay deploy
+# (connect-relay/deploy/deploy.sh), not this script, installs Caddyfile.site.
 if ! (cd "$SITE_DIR/.." && bun test test/site-csp.test.ts); then
-  echo "Refusing to publish: update the script-src hashes in site/deploy/Caddyfile.site and reload Caddy on the host." >&2
+  echo "Refusing to publish: update the script-src hashes in site/deploy/Caddyfile.site; connect-relay/deploy/deploy.sh installs it on the host." >&2
   exit 1
 fi
 
