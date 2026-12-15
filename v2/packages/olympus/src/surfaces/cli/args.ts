@@ -43,6 +43,7 @@ const VALUE_FLAGS = new Set([
   'token',
   'state-dir',
   'watch',
+  'interval',
 ]);
 
 const BOOL_FLAGS = new Set([
@@ -63,6 +64,10 @@ const BOOL_FLAGS = new Set([
   'remove-accounts',
   'check',
   'now',
+  'install',
+  'uninstall',
+  'status',
+  'open-settings',
 ]);
 
 const STRING_FILTERS: readonly [string, keyof ItemFilter][] = [

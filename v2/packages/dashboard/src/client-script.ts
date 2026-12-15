@@ -392,7 +392,7 @@ export const DASHBOARD_APP_JS = `(function () {
           var acctId = d.detail.account_id || 'default';
           if (pushNote) {
             pushNote.textContent =
-              'To push from another computer (keep this token private), run:';
+              'To sync from a Mac or push from another computer (keep this token private), run (add --install on macOS for automatic background sync via Keychain):';
           }
           pushCmd.textContent =
             'olympus push ' +

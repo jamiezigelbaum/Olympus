@@ -23,6 +23,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.error
@@ -632,10 +633,28 @@ def run_push_once(url: str, token: str, account_id: str, state_dir: Path) -> int
         conn.close()
 
 
+def find_swift_sync_app_binary() -> Path | None:
+    candidates = [
+        Path("/Applications/Olympus Messages Sync.app/Contents/MacOS/OlympusMessagesSync"),
+        Path.home() / "Applications" / "Olympus Messages Sync.app" / "Contents" / "MacOS" / "OlympusMessagesSync",
+        Path(__file__).resolve().parents[4] / "tools" / "apple-messages-sync" / "build" / "Olympus Messages Sync.app" / "Contents" / "MacOS" / "OlympusMessagesSync",
+    ]
+    for path in candidates:
+        if path.is_file() and os.access(path, os.X_OK):
+            return path
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Olympus Apple Messages reader & pusher")
     parser.add_argument("--scan", action="store_true", help="Scan chat.db into local spool directory")
     parser.add_argument("--push", action="store_true", help="Push chat.db batches to Olympus /v1/ingest")
+    parser.add_argument("--install", action="store_true", help="Install signed macOS background sync LaunchAgent")
+    parser.add_argument("--uninstall", action="store_true", help="Uninstall macOS background sync LaunchAgent")
+    parser.add_argument("--status", action="store_true", help="Show macOS background sync helper status")
+    parser.add_argument("--open-settings", action="store_true", help="Open macOS Full Disk Access settings if needed")
+    parser.add_argument("--token-stdin", action="store_true", help="Read ingest token from stdin")
+    parser.add_argument("--interval", type=int, default=120, help="Background sync interval in seconds (default 120)")
     parser.add_argument("--url", default=os.environ.get("OLYMPUS_PUSH_URL", "http://127.0.0.1:41900"))
     parser.add_argument("--token", default=os.environ.get("OLYMPUS_PUSH_TOKEN", ""))
     parser.add_argument("--account-id", default=os.environ.get("OLYMPUS_PUSH_ACCOUNT_ID", "default"))
@@ -648,6 +667,37 @@ def main() -> int:
     )
     parser.add_argument("--watch", type=int, default=0, help="Repeat push every N seconds")
     args = parser.parse_args()
+
+    if args.install or args.uninstall or args.status:
+        swift_bin = find_swift_sync_app_binary()
+        if swift_bin is None:
+            sys.stderr.write(
+                "Olympus Messages Sync.app not found in /Applications or ~/Applications. "
+                "Build/install it via tools/apple-messages-sync/scripts/build-app.sh.\n"
+            )
+            return 2
+        if args.status:
+            return subprocess.run([str(swift_bin), "status"], check=False).returncode
+        if args.uninstall:
+            return subprocess.run([str(swift_bin), "uninstall"], check=False).returncode
+        token_val = sys.stdin.read().strip() if args.token_stdin else args.token.strip()
+        if not token_val:
+            sys.stderr.write("Missing --token (or --token-stdin) for --install\n")
+            return 2
+        cmd = [
+            str(swift_bin),
+            "install",
+            "--url",
+            args.url,
+            "--account-id",
+            args.account_id,
+            "--token-stdin",
+            "--interval",
+            str(args.interval),
+        ]
+        if args.open_settings:
+            cmd.append("--open-settings")
+        return subprocess.run(cmd, input=token_val, text=True, check=False).returncode
 
     state_dir = Path(args.state_dir).expanduser()
     if args.push:

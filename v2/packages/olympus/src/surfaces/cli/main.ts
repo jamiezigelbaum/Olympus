@@ -228,11 +228,14 @@ export async function runCli(
           exitCode: 2,
           stdout: '',
           stderr:
-            'Usage: olympus push <source> --url <engine-url> --token <ingest-token> [--account-id <id>] [--state-dir <dir>] [--watch <seconds>]\n',
+            'Usage: olympus push <source> [--install|--uninstall|--status] --url <engine-url> --token <ingest-token> [--account-id <id>] [--interval <seconds>] [--state-dir <dir>] [--watch <seconds>]\n',
         };
       }
+      const isInstall = Boolean(p.bools.get('install'));
+      const isUninstall = Boolean(p.bools.get('uninstall'));
+      const isStatus = Boolean(p.bools.get('status'));
       const token = (flagStr(p, 'token') ?? '').trim();
-      if (!token) {
+      if (!isUninstall && !isStatus && !token) {
         return { exitCode: 2, stdout: '', stderr: 'push requires --token <ingest-token>\n' };
       }
       const helperName = `olympus-${source}-reader`;
@@ -255,7 +258,18 @@ export async function runCli(
           stderr: `No push reader helper found for source "${source}" (expected ${helperName}).\n`,
         };
       }
-      const helperArgs = ['--push', '--token', token];
+      const helperArgs: string[] = [];
+      let stdinInput: string | undefined;
+      if (isInstall) {
+        helperArgs.push('--install', '--token-stdin');
+        stdinInput = token;
+      } else if (isUninstall) {
+        helperArgs.push('--uninstall');
+      } else if (isStatus) {
+        helperArgs.push('--status');
+      } else {
+        helperArgs.push('--push', '--token', token);
+      }
       const url = flagStr(p, 'url');
       if (url) helperArgs.push('--url', url);
       const accountId = flagStr(p, 'account-id');
@@ -264,7 +278,13 @@ export async function runCli(
       if (stateDir) helperArgs.push('--state-dir', stateDir);
       const watch = flagInt(p, 'watch');
       if (watch !== undefined) helperArgs.push('--watch', String(watch));
-      const res = spawnSync(helperPath, helperArgs, { encoding: 'utf8' });
+      const interval = flagInt(p, 'interval');
+      if (interval !== undefined) helperArgs.push('--interval', String(interval));
+      if (p.bools.get('open-settings')) helperArgs.push('--open-settings');
+      const res = spawnSync(helperPath, helperArgs, {
+        encoding: 'utf8',
+        ...(stdinInput !== undefined ? { input: stdinInput } : {}),
+      });
       return {
         exitCode: res.status ?? 1,
         stdout: res.stdout ?? '',
