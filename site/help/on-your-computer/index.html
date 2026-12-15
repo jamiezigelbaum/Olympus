@@ -29,19 +29,19 @@
       <h1>Fix it on your computer</h1>
       <p class="lede">A few things can only be set up on your computer, because they need a key, a pairing or your private things, none of which go through your AI app. When Olympus says to do something on your computer, this page says what and where.</p>
 
-      <p>Running Olympus on a Mac that stays on with no one logged in? See <a href="/help/mac-server/">Run Olympus on an always-on Mac</a>.</p>
+      <p>Running Olympus on a Mac that stays on as a server? See <a href="/help/mac-server/">Run Olympus on an always-on Mac</a>.</p>
 
       <h2 id="only-here">What is only on your computer</h2>
-      <p>These live only in Olympus on your computer, under <strong>On this computer</strong>. No AI app can show them or change them.</p>
+      <p>These live only in Olympus on your computer. No AI app can show them or change them.</p>
       <ul>
-        <li><strong>Settings &rarr; Advanced</strong>: your Tinfoil and Venice model keys, spending caps, limits, backups, and custom OAuth apps.</li>
-        <li><strong>Settings</strong>: passkey sign-in, updates, and connected AI apps, each with <strong>Revoke</strong>.</li>
-        <li><strong>Build a connector</strong>: for a source Olympus does not have yet.</li>
+        <li><strong>Advanced</strong>: models, your Tinfoil and Venice keys, system health, spending, limits, backups and custom OAuth apps.</li>
+        <li><strong>Settings</strong>: passkeys, updates, and a one-time link to open the dashboard in another browser.</li>
+        <li><strong>Your own sources</strong>: for a source Olympus does not have yet, see the <a href="https://github.com/jamiezigelbaum/Olympus/blob/main/v2/docs/USER_CONNECTOR_KIT.md">connector kit</a>.</li>
       </ul>
       <p>To reach them, <a href="#open-olympus">open Olympus on your computer</a> and sign in with your passkey.</p>
 
       <h2 id="open-olympus">Open Olympus on your computer</h2>
-      <p>On the computer running Olympus, go to <a href="/open/dashboard/">olympusplugin.ai/open/dashboard</a> and choose <strong>Open Olympus</strong>; if your browser asks whether to open Olympus, choose <strong>Open</strong>. In ChatGPT, <strong>Connect</strong> and <strong>Fix this on your computer</strong> in the Olympus dashboard do the same for you. If nothing opens (on a phone, or with an older Olympus), open this address in your computer's browser:</p>
+      <p>On the computer running Olympus, open this address in your browser:</p>
       <pre><code>http://localhost:41900</code></pre>
       <p>Sign in with your passkey. If the page doesn't load, see <a href="/help/mac-offline/">Your AI says your computer is offline</a>.</p>
 
@@ -52,9 +52,8 @@
       <p>Approving ChatGPT, Claude or Grok and signing in to Gmail or Google Drive work through the same tunnel: keep it open while Google returns you to Olympus.</p>
 
       <h2 id="google">Connect Gmail or Google Drive</h2>
-      <p>Google sign-in happens on the computer where Olympus runs, so your Google account connects straight to it. In ChatGPT, <strong>Connect</strong> gives you a link: open it on that computer and it continues to Google. On a phone the link says to open it on your computer instead; Gmail and Google Drive cannot be connected from a phone. If Olympus runs on a computer you reach over SSH, see <a href="#headless">On a Linux computer without a screen</a>.</p>
-      <p>If you connected Google with a version of Olympus before 1.0.0, choose <strong>Reconnect Google</strong> in the dashboard after you update: the old sign-in service is retired, so the old connection can no longer renew.</p>
-
+      <p>Google sign-in happens on the computer where Olympus runs, so your Google account connects straight to it. Connect them in Olympus on that computer; they cannot be connected from a phone. If Olympus runs on a computer you reach over SSH, see <a href="#headless">On a Linux computer without a screen</a>.</p>
+      
       <h3 id="google-unverified">Google says it hasn't verified this app</h3>
       <p>When you connect Gmail or Google Drive, Google may show <strong>Google hasn't verified this app</strong>. That is expected: Olympus's Google app has not been through Google's review yet, which is a paid security assessment for any app that reads mail or files. Olympus asks only to read, and only the source you chose: Gmail asks for your mail, Google Drive for your files, each separately. What it reads stays on your computer.</p>
       <p>To continue, choose <strong>Advanced</strong>, then <strong>Go to Olympus (unsafe)</strong>, then allow access on the next page. If you would rather not, choose <strong>Back to safety</strong>; nothing is connected, and you can <a href="#google-own-app">use your own Google app</a> instead.</p>
@@ -67,37 +66,37 @@
         <li>Open <a href="https://console.cloud.google.com/auth/overview">Google Auth Platform</a>, choose <strong>Get started</strong>, name the app Olympus, give your own email for support and contact, and choose <strong>External</strong>.</li>
         <li>Under <strong>Audience</strong>, choose <strong>Publish app</strong>. If you leave it in Testing, Google ends the connection every 7 days.</li>
         <li>Under <strong>Clients</strong>, choose <strong>Create client</strong>, pick <strong>Desktop app</strong>, name it Olympus, and keep the <strong>Client ID</strong> and <strong>Client secret</strong> it shows. Google needs both when it hands the connection to Olympus.</li>
-        <li>In Olympus on your computer, open <strong>Settings &rarr; Advanced</strong> to save your custom Google Client ID and Client secret, then connect Gmail or Google Drive under <strong>Sources</strong> (or run <code>olympus sign-in gmail</code> / <code>olympus sign-in gdrive</code>).</li>
+        <li>In Olympus on your computer, open <strong>Advanced</strong> to save your custom Google Client ID and Client secret, then connect Gmail or Google Drive under <strong>Sources</strong> (or run <code>olympus sign-in gmail</code> / <code>olympus sign-in gdrive</code>).</li>
       </ol>
       <p>Google still shows its unverified-app warning for your own app, now naming you as the developer. Continue the same way.</p>
 
       <h2 id="connect">Connect your sources</h2>
-      <p>Every source can be connected from the Olympus dashboard on your computer. In ChatGPT, Dropbox can also be connected from the Olympus dashboard there, and <strong>Connect</strong> next to Gmail or Google Drive gives you a link to open on your computer (see <a href="#google">Connect Gmail or Google Drive</a>). These are only ever connected on your computer:</p>
+      <p>Every source is connected from the Olympus dashboard on your computer, or by asking your AI app to connect it, which you then approve on your computer. These are only ever connected on your computer:</p>
       <ul>
         <li><strong>X bookmarks</strong> use an X developer app of your own.</li>
         <li><strong>Readwise</strong> uses your Readwise access token, pasted on your computer.</li>
         <li><strong>Telegram</strong> and <strong>WhatsApp</strong> pair with your computer.</li>
         <li><strong>Files on this computer</strong> reads folders you pick, with no sign-in.</li>
       </ul>
-      <p>On a Mac, Files on this computer can't read Desktop, Documents, Downloads or iCloud Drive yet. macOS only opens them to a signed Olympus app, which comes in a later update. The folder picker marks them <strong>Needs permission</strong>. Until then, pick folders elsewhere in your home folder, or drag files onto the Olympus dashboard to import them. On Linux it reads any folder you pick.</p>
-      <p><a href="#open-olympus">Open Olympus on your computer</a>, find the source under <strong>Sources</strong> and choose <strong>Connect</strong>; the page walks you through it. In ChatGPT, then choose <strong>Check again</strong> in the Olympus dashboard there.</p>
+      <p>On a Mac, Files on this computer can't read Desktop, Documents, Downloads or iCloud Drive yet. macOS only opens them to a signed Olympus app, which comes in a later update. Until then, pick folders elsewhere in your home folder. On Linux it reads any folder you pick.</p>
+      <p><a href="#open-olympus">Open Olympus on your computer</a>, find the source under <strong>Sources</strong> and choose <strong>Connect</strong>; the page walks you through it.</p>
 
       <h2 id="reconnect">Reconnect a source</h2>
-      <p>When X bookmarks or Readwise stop syncing because their sign-in or token expired, <a href="#open-olympus">open Olympus on your computer</a>, find the source under <strong>Sources</strong> and reconnect it (for Readwise, paste a new token). Gmail, Google Drive and Dropbox reconnect the same way. In ChatGPT, Dropbox also reconnects with <strong>Reconnect</strong> in the Olympus dashboard; for Gmail and Google Drive, <strong>Reconnect</strong> there gives you a link to open on your computer.</p>
+      <p>When X bookmarks or Readwise stop syncing because their sign-in or token expired, <a href="#open-olympus">open Olympus on your computer</a>, find the source under <strong>Sources</strong> and reconnect it (for Readwise, paste a new token). Gmail, Google Drive and Dropbox reconnect the same way.</p>
 
       <h2 id="answers">Answers have stopped working</h2>
-      <p>This means the answer model you set up on your computer cannot be reached. <a href="#open-olympus">Open Olympus on your computer</a> and look under <strong>Models</strong>:</p>
+      <p>This means the answer model you set up on your computer cannot be reached. <a href="#open-olympus">Open Olympus on your computer</a> and look under <strong>Advanced &rarr; Models</strong>:</p>
       <ul>
-        <li>If you use <strong>Tinfoil</strong> or <strong>Venice</strong>, check that your account has credit and that its key is still valid under <strong>Settings &rarr; Advanced &rarr; Models</strong>. Paste a new key there if needed.</li>
+        <li>If you use <strong>Tinfoil</strong> or <strong>Venice</strong>, check that your account has credit and that its key is still valid under <strong>Advanced &rarr; Model provider keys</strong>. Paste a new key there if needed.</li>
         <li>If you use a <strong>local model</strong>, make sure the model server it names is running on your computer.</li>
       </ul>
-      <p>Then choose <strong>Check again</strong> (in ChatGPT, in the Olympus dashboard there). Internal answers keep working meanwhile.</p>
+      <p>Then ask again. Internal answers keep working meanwhile.</p>
 
       <h2 id="search">Search has stopped working</h2>
-      <p>Your computer uses a custom search (embedding) model that cannot be reached. Make sure the model server it names under <strong>Models</strong> is running on your computer, then choose <strong>Check again</strong>. Changing the search model means indexing everything again, so Olympus only does that on your computer, when you ask.</p>
+      <p>Your computer uses a custom search (embedding) model that cannot be reached. Make sure the model server it names under <strong>Models</strong> is running on your computer, then ask again. Changing the search model means indexing everything again, so Olympus only does that on your computer, when you ask.</p>
 
       <h2 id="models">Change models</h2>
-      <p>Models are set up on your computer, never in your AI app: <a href="#open-olympus">open Olympus on your computer</a> and go to <strong>Settings &rarr; Advanced &rarr; Models</strong>. The built-in local models need no setup.</p>
+      <p>Models are set up on your computer, never in your AI app: <a href="#open-olympus">open Olympus on your computer</a> and go to <strong>Advanced &rarr; Models</strong>. The built-in local models need no setup.</p>
 
       <h2>Still stuck?</h2>
       <p><a href="/support/">Contact support</a> and include the output of <code>olympus status</code>. Check it first: it contains file paths on your computer, but no message content.</p>

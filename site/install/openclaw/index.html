@@ -48,7 +48,6 @@
 
       <h2>Open the dashboard</h2>
       <ul>
-        <li><strong>In OpenClaw's Control UI</strong> (2026.9.2 or later): turn on <strong>Settings</strong>, <strong>Labs</strong>, <strong>Custom plugin UI</strong>, and Olympus appears in the sidebar.</li>
         <li><strong>From the command line:</strong> open <code>http://localhost:41900</code> and sign in with your passkey.</li>
         <li><strong>On a server:</strong> open an SSH tunnel from your own computer (<code>ssh -N -L 41900:127.0.0.1:41900 you@your-server</code>, or run <code>olympus tunnel you@your-server</code> on the server to print the exact command) and open <code>http://localhost:41900</code>.</li>
       </ul>
@@ -56,7 +55,6 @@
       <h2>Good to know</h2>
       <ul>
         <li>To keep one OpenClaw agent away from Olympus, add the Olympus tools to that agent's deny list in <code>agents.list[].tools</code>.</li>
-        <li>Remote access, which lets apps in the cloud reach Olympus, is off under OpenClaw until you turn it on from the dashboard's <strong>Agents</strong> page.</li>
         <li>To remove it: stop the Olympus service to keep your data; remove your Olympus data folder (<code>~/Library/Application Support/Olympus2</code> on a Mac, <code>~/.local/share/olympus2</code> on Linux) to delete it.</li>
       </ul>
     </div>

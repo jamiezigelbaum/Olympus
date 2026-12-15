@@ -45,16 +45,15 @@
       <p>Open a terminal on your computer and run:</p>
       <pre><code>olympus status</code></pre>
       <ul>
-        <li><code>"ok": true</code> means the engine is running and answering on your computer.</li>
-        <li>Under <code>relay</code>, the <code>state</code> shows whether your computer is linked to the Olympus relay.</li>
-        <li>If <code>missing</code> lists anything, follow what it says. For example, "The engine agent is installed but not loaded" means running <code>olympus setup</code> again.</li>
+        <li>A first line such as <code>Olympus 2.0.1: All sources healthy</code> means the engine is running and answering on your computer. If it says <code>Olympus engine is not running or unreachable</code>, see below.</li>
+        <li>If it says items need you, follow the lines under <strong>Needs you</strong>.</li>
       </ul>
       <p>If the engine is installed but stuck, restart its background service (on a Mac: <code>launchctl kickstart -k gui/$(id -u)/ai.olympusplugin.engine</code>; on Linux: <code>systemctl --user restart olympus-v2.service</code>).</p>
       <p>To run a full health and ingestion check:</p>
       <pre><code>olympus doctor --ingestion</code></pre>
 
       <h2>3. Try again in your AI app</h2>
-      <p>Ask your question again. In ChatGPT you can also open the Olympus dashboard in the sidebar: it shows whether your computer is connected and when it was last seen.</p>
+      <p>Ask your question again.</p>
 
       <h2>Still offline?</h2>
       <ul>
