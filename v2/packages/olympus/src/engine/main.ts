@@ -379,9 +379,11 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
         router = await options.createModels(limits, ctx);
       } else {
         const registry = await loadModelsRegistry({ dataDir: ctx.dataDir });
+        const llamaServerBin = process.env.OLYMPUS_LLAMA_SERVER_BIN?.trim() || undefined;
         const supervisor = new LocalRunnerSupervisor({
           limits,
           modelsDir: join(ctx.dataDir, 'models'),
+          ...(llamaServerBin ? { llamaServerBin } : {}),
           now: ctx.nowMs,
         });
         supervisors.push(supervisor);

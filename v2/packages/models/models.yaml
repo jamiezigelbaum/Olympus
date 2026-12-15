@@ -119,6 +119,28 @@ models:
         url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf"
         bytes: 2740937888
         sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
+      runtime_downloads: &llama_server_runtime
+        darwin-arm64:
+          name: llama-b11320-bin-macos-arm64.tar.gz
+          url: "https://github.com/ggml-org/llama.cpp/releases/download/b11320/llama-b11320-bin-macos-arm64.tar.gz"
+          bytes: 11827796
+          sha256: "f6f337fc7d2ff9260f53177cf4fe6bbf6b0f7faa75a49fb224aaf66885a5c956"
+          archive_format: tar.gz
+          extracted_name: llama-server
+        linux-x64:
+          name: llama-b11320-bin-ubuntu-x64.tar.gz
+          url: "https://github.com/ggml-org/llama.cpp/releases/download/b11320/llama-b11320-bin-ubuntu-x64.tar.gz"
+          bytes: 17544875
+          sha256: "ef1856938dc1434138ce53688791eb0d2d64cf46e309a0942a12bba3366c0919"
+          archive_format: tar.gz
+          extracted_name: llama-server
+        linux-arm64:
+          name: llama-b11320-bin-ubuntu-arm64.tar.gz
+          url: "https://github.com/ggml-org/llama.cpp/releases/download/b11320/llama-b11320-bin-ubuntu-arm64.tar.gz"
+          bytes: 13590823
+          sha256: "88589b963d8e2ffd2d4df2f542ed7e301fb636b637c99081f5d58646aee20a9a"
+          archive_format: tar.gz
+          extracted_name: llama-server
 
   local-qwen3-5-2b:
     provider: local
@@ -137,6 +159,45 @@ models:
         url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf"
         bytes: 1280835840
         sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223"
+      runtime_downloads: *llama_server_runtime
+
+  local-bge-reranker-v2-m3:
+    provider: local
+    provider_model_id: bge-reranker-v2-m3-q4_k_m-3093af0
+    trust_kind: local
+    trust_label: "on this computer"
+    context_window: 2048
+    min_ram_gb: 2
+    quirks:
+      runner: llama-server
+      rerank: true
+      platforms:
+        - darwin-arm64
+      max_doc_chars: 2400
+      download:
+        name: bge-reranker-v2-m3-Q4_K_M.gguf
+        url: "https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF/resolve/3093af03b1a635e67b084b1d8c03c5f5e020fd05/bge-reranker-v2-m3-Q4_K_M.gguf"
+        bytes: 438376864
+        sha256: "e186a244ed455b4ab66ec64339ce7427a6ae13f5c0b5e544de96e50f0f8b3673"
+      runtime_downloads: *llama_server_runtime
+
+  local-jina-reranker-v1-turbo-en:
+    provider: local
+    provider_model_id: jina-reranker-v1-turbo-en-q8_0-9396180
+    trust_kind: local
+    trust_label: "on this computer"
+    context_window: 2048
+    min_ram_gb: 1
+    quirks:
+      runner: llama-server
+      rerank: true
+      max_doc_chars: 2400
+      download:
+        name: jina-reranker-v1-turbo-en-Q8_0.gguf
+        url: "https://huggingface.co/gpustack/jina-reranker-v1-turbo-en-GGUF/resolve/93961807ed915fd207f20e76112427dae4abef22/jina-reranker-v1-turbo-en-Q8_0.gguf"
+        bytes: 41719968
+        sha256: "6633027dd42a9490313504ce698dcd8bbd44f8694e58ab555e2d06d8535f4f86"
+      runtime_downloads: *llama_server_runtime
 
   local-embeddinggemma-2:
     provider: local
@@ -222,7 +283,9 @@ jobs:
     - local-qwen3-5-2b
   embed:
     - local-embeddinggemma-2
-  rerank: []
+  rerank:
+    - local-bge-reranker-v2-m3
+    - local-jina-reranker-v1-turbo-en
   transcribe: []
   see:
     - tinfoil-kimi-k3-1-pro
@@ -242,7 +305,7 @@ job_calibration:
     note: "Relevance bar 0.73 and photo margins 0.04/0.025 calibrated on v1 EmbeddingGemma 2."
   rerank:
     status: uncalibrated
-    note: "Reranker runner lands in Milestone 2."
+    note: "Built-in local reranker defaults (bge-reranker-v2-m3 on Apple Silicon Metal; jina-reranker-v1-turbo-en CPU fallback); pending Milestone 2 ask-list calibration."
   transcribe:
     status: uncalibrated
     note: "Whisper runner lands in Milestone 2."

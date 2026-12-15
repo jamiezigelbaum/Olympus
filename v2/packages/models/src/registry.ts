@@ -31,6 +31,7 @@ export const MODEL_CAP_QUIRK_KEYS = [
   'max_audio_seconds',
   'max_image_bytes',
   'max_input_chars',
+  'max_doc_chars',
 ] as const;
 
 export type ModelCapQuirkKey = (typeof MODEL_CAP_QUIRK_KEYS)[number];

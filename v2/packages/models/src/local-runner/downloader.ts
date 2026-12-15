@@ -1,10 +1,12 @@
 // Checksummed artifact downloader: pinned URL, SHA-256, atomic rename, Range resume, progress.
 
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { Limits, ModelSpec } from '@olympus/memory-core';
+import { openOwnedDir } from '@olympus/memory-core/owned-dir';
 import { errMsg, isObj } from '../err-msg.ts';
 import { runnerCancel, runnerFail, unrefTimer } from './process.ts';
 import { extractZipEntry } from './zip.ts';
@@ -18,6 +20,7 @@ export interface PinnedArtifact {
 
 export interface PinnedRuntimeArtifact extends PinnedArtifact {
   readonly archiveEntry?: string;
+  readonly archiveFormat?: 'zip' | 'tar.gz';
   readonly extractedName?: string;
   readonly extractedSha256?: string;
 }
@@ -76,11 +79,19 @@ export function extractPinnedRuntimeArtifact(
   const base = parsePinnedArtifact(raw);
   if (!base || !isObj(raw)) return null;
   const archiveEntry = trimStr(raw.archive_entry);
+  const archiveFormatRaw = trimStr(raw.archive_format);
+  const archiveFormat: 'zip' | 'tar.gz' | undefined =
+    archiveFormatRaw === 'tar.gz' || (!archiveFormatRaw && base.name.endsWith('.tar.gz'))
+      ? 'tar.gz'
+      : archiveFormatRaw === 'zip'
+        ? 'zip'
+        : undefined;
   const extractedName = trimStr(raw.extracted_name);
   const extractedSha256 = trimStr(raw.extracted_sha256);
   return {
     ...base,
     ...(archiveEntry ? { archiveEntry } : {}),
+    ...(archiveFormat ? { archiveFormat } : {}),
     ...(extractedName ? { extractedName } : {}),
     ...(extractedSha256 ? { extractedSha256 } : {}),
   };
@@ -225,10 +236,139 @@ export async function downloadPinnedArtifact(
   }
 }
 
+const MAX_BUNDLE_SEARCH_DEPTH = 2; // number-ok: llama.cpp release tarballs nest binaries at depth 1 (e.g. llama-b11320/llama-server)
+
+async function locateBundleFile(
+  rootDir: string,
+  targetName: string,
+  depth = 0,
+): Promise<string | null> {
+  let entries: string[];
+  try {
+    entries = await readdir(rootDir);
+  } catch {
+    return null;
+  }
+  if (entries.includes(targetName)) {
+    const candidate = join(rootDir, targetName);
+    try {
+      if ((await stat(candidate)).isFile()) return candidate;
+    } catch {
+      // Fall through to subdirectories.
+    }
+  }
+  if (depth >= MAX_BUNDLE_SEARCH_DEPTH) return null;
+  for (const entry of entries) {
+    const child = join(rootDir, entry);
+    try {
+      if (!(await stat(child)).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    const found = await locateBundleFile(child, targetName, depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+function extractTarGzArchive(
+  archivePath: string,
+  targetDir: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new Error('Archive extraction cancelled'));
+  return new Promise<void>((resolve, reject) => {
+    const child = spawn('tar', ['-xzf', archivePath, '-C', targetDir], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < 4_000) stderr += chunk.toString('utf8'); // number-ok: cap diagnostic stderr snippet
+    });
+    let settled = false;
+    const finish = (err?: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve();
+    };
+    const onAbort = (): void => {
+      child.kill('SIGKILL');
+      finish(new Error('Archive extraction cancelled'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish(new Error(`Archive extraction timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    unrefTimer(timer);
+    child.on('error', (err) => finish(err));
+    child.on('close', (code, sig) => {
+      if (code === 0) finish();
+      else finish(new Error(stderr.trim() || `tar exited with ${code ?? sig ?? 'error'}`));
+    });
+  });
+}
+
 export async function downloadPinnedRuntimeArtifact(
   artifact: PinnedRuntimeArtifact,
   options: DownloadOptions,
 ): Promise<string> {
+  if (artifact.archiveFormat === 'tar.gz') {
+    const targetName = artifact.extractedName?.trim();
+    if (!targetName) {
+      throw new Error(`Pinned tar.gz runtime artifact ${artifact.name} is missing extracted_name`);
+    }
+    const runtimeRoot = resolve(options.destDir, 'runtime');
+    const outDir = join(runtimeRoot, artifact.sha256.toLowerCase());
+    const existing = await locateBundleFile(outDir, targetName);
+    if (existing) return existing;
+    const archivePath = await downloadPinnedArtifact(artifact, options);
+    await mkdir(runtimeRoot, { recursive: true });
+    const stageOwned = openOwnedDir({
+      parent: runtimeRoot,
+      name: 'tar-stage',
+      owner: '@olympus/models',
+    });
+    const stageDir = stageOwned.makeLeaf('extract');
+    let moved = false;
+    try {
+      await extractTarGzArchive(
+        archivePath,
+        stageDir,
+        options.limits.MODEL_STREAM_STALL_MS,
+        options.signal,
+      );
+      const stagedTarget = await locateBundleFile(stageDir, targetName);
+      if (!stagedTarget) {
+        throw new Error(`Archive ${artifact.name} does not contain ${targetName}`);
+      }
+      try {
+        await rename(stageDir, outDir);
+        moved = true;
+      } catch (err) {
+        const raced = await locateBundleFile(outDir, targetName);
+        if (raced) return raced;
+        throw err;
+      }
+      const finalTarget = await locateBundleFile(outDir, targetName);
+      if (!finalTarget) {
+        throw new Error(`Extracted ${artifact.name} is missing ${targetName}`);
+      }
+      return finalTarget;
+    } finally {
+      if (!moved) {
+        try {
+          stageOwned.removeLeafTree(stageDir);
+        } catch {
+          // Best-effort cleanup of failed or raced extraction leaf.
+        }
+      }
+    }
+  }
   if (!artifact.archiveEntry) return downloadPinnedArtifact(artifact, options);
   const expectedExtractedSha = artifact.extractedSha256?.trim().toLowerCase();
   if (!expectedExtractedSha) {
@@ -265,6 +405,7 @@ export async function resolveModelAssets(
   opts: {
     readonly limits: Limits;
     readonly modelsDir?: string;
+    readonly platformKey?: string;
     readonly modelPathResolver?: (spec: ModelSpec) => string | null;
     readonly libraryPathResolver?: (spec: ModelSpec) => string | null;
     readonly fetchImpl?: typeof fetch;
@@ -300,7 +441,7 @@ export async function resolveModelAssets(
     artifact && dlOpts
       ? await fetchOne(() => downloadPinnedArtifact(artifact, dlOpts))
       : (opts.modelPathResolver?.(spec) ?? null);
-  const runtime = extractPinnedRuntimeArtifact(spec);
+  const runtime = extractPinnedRuntimeArtifact(spec, opts.platformKey);
   const libraryPath = opts.libraryPathResolver
     ? opts.libraryPathResolver(spec)
     : runtime && dlOpts

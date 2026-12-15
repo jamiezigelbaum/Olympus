@@ -292,6 +292,8 @@ export async function spawnLlamaServer(
   if (signal?.aborted) throw runnerCancel();
   const port = await allocateLoopbackPort();
   const apiKey = randomUUID().replace(/-/g, '');
+  const isRerank = spec.quirks?.rerank === true;
+  const ctxSize = spec.context_window;
   const args = [
     '--host',
     '127.0.0.1',
@@ -301,7 +303,19 @@ export async function spawnLlamaServer(
     modelPath,
     '--api-key',
     apiKey,
-    ...(spec.context_window ? ['--ctx-size', String(spec.context_window)] : []),
+    ...(ctxSize ? ['--ctx-size', String(ctxSize)] : []),
+    ...(isRerank
+      ? [
+          '--reranking',
+          '--pooling',
+          'rank',
+          // Rank pooling cannot split a sequence across micro-batches; match ctxSize so a full pair fits.
+          ...(ctxSize ? ['--batch-size', String(ctxSize), '--ubatch-size', String(ctxSize)] : []),
+          '--no-webui',
+          '--no-slots',
+          '--log-disable',
+        ]
+      : []),
   ];
   const child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
   child.stderr?.resume();

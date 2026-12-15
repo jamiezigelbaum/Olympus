@@ -13,8 +13,8 @@ export interface LocalProviderOptions {
   readonly supportedJobs?: readonly MC.ModelJob[];
 }
 
-const DEFAULT_LOCAL_JOBS: readonly MC.ModelJob[] = ['embed', 'sort', 'answer'];
-const LLAMA_SERVER_JOBS: ReadonlySet<MC.ModelJob> = new Set(['answer', 'sort']);
+const DEFAULT_LOCAL_JOBS: readonly MC.ModelJob[] = ['embed', 'sort', 'answer', 'rerank'];
+const LLAMA_SERVER_JOBS: ReadonlySet<MC.ModelJob> = new Set(['answer', 'sort', 'rerank']);
 
 export const localDescriptor: ProviderDescriptor = {
   providerId: 'local',
@@ -37,8 +37,17 @@ export const localDescriptor: ProviderDescriptor = {
     if (runner === 'embed-stdio' && job !== 'embed') {
       return `Job "${job}" entry "${spec.short_name}": runner "embed-stdio" only supports "embed"`;
     }
-    if (runner === 'llama-server' && !LLAMA_SERVER_JOBS.has(job)) {
-      return `Job "${job}" entry "${spec.short_name}": runner "llama-server" does not support "${job}"`;
+    if (runner === 'llama-server') {
+      if (!LLAMA_SERVER_JOBS.has(job)) {
+        return `Job "${job}" entry "${spec.short_name}": runner "llama-server" does not support "${job}"`;
+      }
+      const isRerankModel = spec.quirks?.rerank === true;
+      if (job === 'rerank' && !isRerankModel) {
+        return `Job "rerank" entry "${spec.short_name}": llama-server rerank models must set quirks.rerank: true`;
+      }
+      if (job !== 'rerank' && isRerankModel) {
+        return `Job "${job}" entry "${spec.short_name}": rerank-only model cannot serve "${job}"`;
+      }
     }
     return admitBaseJob(localDescriptor, spec, job, context);
   },

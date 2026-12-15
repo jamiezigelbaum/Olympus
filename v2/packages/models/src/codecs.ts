@@ -537,25 +537,34 @@ export function buildOpenAIJobPlan<J extends MC.ModelJob>(
 
   if (job === 'rerank') {
     const req = input as MC.RerankJobInput;
+    const maxDocChars = readPositiveIntQuirk(spec, 'max_doc_chars');
+    const queryText = maxDocChars !== undefined ? req.query.slice(0, maxDocChars) : req.query;
+    const preparedDocs =
+      maxDocChars !== undefined
+        ? req.documents.map((d) => ({
+            id: d.id,
+            text: d.text.length > maxDocChars ? d.text.slice(0, maxDocChars) : d.text,
+          }))
+        : req.documents;
     assertMaxInputChars(
-      req.documents.map((d) => d.text),
+      preparedDocs.map((d) => d.text),
       spec,
     );
     const qBatch = readPositiveIntQuirk(spec, 'max_batch_items');
     const cap = Math.min(qBatch ?? limits.RERANK_MAX_CANDIDATES, limits.RERANK_MAX_CANDIDATES);
-    const batches = sliceBatches(req.documents, cap);
+    const batches = sliceBatches(preparedDocs, cap);
     const steps: HttpJobStep[] = batches.map((batch) => ({
       path: '/rerank',
       payload: {
         kind: 'json',
         body: {
           model: spec.provider_model_id,
-          query: req.query,
+          query: queryText,
           documents: batch.map((d) => d.text),
           ...(req.top_n !== undefined ? { top_n: req.top_n } : {}),
         },
       },
-      fallbackInputChars: req.query.length + batch.reduce((s, d) => s + d.text.length, 0) || 1,
+      fallbackInputChars: queryText.length + batch.reduce((s, d) => s + d.text.length, 0) || 1,
       parseJson(data) {
         const res = (
           data as { results?: Array<{ index?: number; relevance_score?: number }> } | null

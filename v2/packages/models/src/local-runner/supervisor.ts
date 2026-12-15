@@ -5,7 +5,11 @@ import { fileURLToPath } from 'node:url';
 import { ModelCallError, type Limits, type ModelSpec } from '@olympus/memory-core';
 import { safeInstanceOf } from '../err-msg.ts';
 import { finishLocalRunnerCause } from '../providers/index.ts';
-import { resolveModelAssets, type DownloadProgressEvent } from './downloader.ts';
+import {
+  extractPinnedRuntimeArtifact,
+  resolveModelAssets,
+  type DownloadProgressEvent,
+} from './downloader.ts';
 import { buildEmbedCommand } from './embed-config.ts';
 import {
   isLocalRunnerFailure,
@@ -49,6 +53,7 @@ export interface LocalRunnerSupervisorOptions {
     | readonly string[]
     | ((spec: ModelSpec, modelPath: string | null) => readonly string[]);
   readonly llamaServerBin?: string;
+  readonly platformKey?: string;
   readonly modelsDir?: string;
   readonly modelPathResolver?: (spec: ModelSpec) => string | null;
   readonly libraryPathResolver?: (spec: ModelSpec) => string | null;
@@ -82,6 +87,7 @@ export class LocalRunnerSupervisor {
   private readonly opts: LocalRunnerSupervisorOptions;
   private readonly limits: Limits;
   private readonly getFreeRamBytes: () => number;
+  private readonly platformKey: string;
   private readonly now: () => number;
   private readonly factories = new Map<string, RunnerFactory>();
   private readonly active = new Map<string, ActiveRunner>();
@@ -96,6 +102,7 @@ export class LocalRunnerSupervisor {
     this.opts = options;
     this.limits = options.limits;
     this.getFreeRamBytes = options.getFreeRamBytes ?? freemem;
+    this.platformKey = options.platformKey ?? `${process.platform}-${process.arch}`;
     this.now = options.now ?? Date.now;
 
     this.factories.set('embed-stdio', (spec, ctx) =>
@@ -109,9 +116,10 @@ export class LocalRunnerSupervisor {
     );
 
     this.factories.set('llama-server', async (spec, ctx) => {
-      if (!options.llamaServerBin || !ctx.modelPath) throw runnerFail('did_not_start');
+      const bin = options.llamaServerBin?.trim() || ctx.libraryPath?.trim() || '';
+      if (!bin || !ctx.modelPath) throw runnerFail('did_not_start');
       return spawnLlamaServer(
-        options.llamaServerBin,
+        bin,
         ctx.modelPath,
         spec,
         ctx.limits.MODEL_CONNECT_TIMEOUT_MS,
@@ -145,6 +153,31 @@ export class LocalRunnerSupervisor {
     const kind = this.runnerKindFor(spec);
     if (!this.factories.has(kind)) {
       return { available: false, reason: `Local runner "${kind}" is not available yet` };
+    }
+    const rawPlatforms = spec.quirks?.platforms;
+    if (Array.isArray(rawPlatforms) && rawPlatforms.length > 0) {
+      const allowed = rawPlatforms.filter(
+        (p): p is string => typeof p === 'string' && p.length > 0,
+      );
+      if (allowed.length > 0 && !allowed.includes(this.platformKey)) {
+        return {
+          available: false,
+          reason: `Model ${spec.short_name} requires ${allowed.join(' or ')} (this machine is ${this.platformKey})`,
+        };
+      }
+    }
+    if (kind === 'llama-server') {
+      const hasBin = Boolean(
+        this.opts.llamaServerBin?.trim() ||
+          this.opts.libraryPathResolver?.(spec) ||
+          extractPinnedRuntimeArtifact(spec, this.platformKey),
+      );
+      if (!hasBin) {
+        return {
+          available: false,
+          reason: `No llama-server binary or pinned runtime archive is available for ${this.platformKey}`,
+        };
+      }
     }
     const minRamGb = spec.min_ram_gb ?? 0;
     const freeGb = minRamGb > 0 ? bytesToGiB(this.getFreeRamBytes()) : 0;
@@ -198,7 +231,11 @@ export class LocalRunnerSupervisor {
 
     const startPromise = (async (): Promise<ActiveRunner> => {
       try {
-        const assets = await resolveModelAssets(spec, this.opts, controller.signal);
+        const assets = await resolveModelAssets(
+          spec,
+          { ...this.opts, platformKey: this.platformKey },
+          controller.signal,
+        );
         if (pending.stopped || this.starting.get(key) !== pending) throw runnerCancel();
         const factory = this.factories.get(this.runnerKindFor(spec));
         if (!factory) throw runnerFail('did_not_start');
