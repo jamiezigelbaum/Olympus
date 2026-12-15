@@ -353,6 +353,7 @@ async def run_gateway(run_once: bool = False) -> None:
                 # the reconcile sweep snapshots its per-scope forward cursors.
                 await asyncio.sleep(0)
                 captured = 0
+                roster_flood_limited = False
                 sweep_scopes = await gateway_sweep_scopes(client, config)
                 for chat_scope in sweep_scopes:
                     cursor = state["forward_cursors"].get(chat_scope)
@@ -386,16 +387,19 @@ async def run_gateway(run_once: bool = False) -> None:
                             prune_event_seen_ids(event_seen_ids, chat_scope, page_newest)
                         state["cycles"] += 1
                         write_json_atomic(config.state_path, state)
+                    if not roster_flood_limited:
+                        roster_status = await sync_single_group_roster(
+                            client,
+                            config,
+                            state,
+                            state_lock,
+                            chat_scope,
+                            event_entities,
+                        )
+                        if roster_status == "flood_wait":
+                            roster_flood_limited = True
 
                 captured += await process_backfill_requests(client, config, state, state_lock)
-                await sync_gateway_group_rosters(
-                    client,
-                    config,
-                    state,
-                    state_lock,
-                    sweep_scopes,
-                    event_entities,
-                )
                 # Media that waited for disk space is filled in once there is room again.
                 captured += await retry_waiting_media(client, config, state_lock)
                 captured += max(
@@ -417,7 +421,6 @@ async def run_gateway(run_once: bool = False) -> None:
 
 ROSTER_SYNC_INTERVAL_SECONDS = 86400
 ROSTER_MAX_MEMBERS = 500
-ROSTER_MAX_GROUPS_PER_CYCLE = 25
 
 
 def participant_role_from_user(user: Any) -> str:
@@ -430,109 +433,104 @@ def participant_role_from_user(user: Any) -> str:
     return "member"
 
 
-async def sync_gateway_group_rosters(
+async def sync_single_group_roster(
     client: Any,
     config: GatewayConfig,
     state: dict[str, Any],
     state_lock: asyncio.Lock,
-    sweep_scopes: list[str],
+    chat_scope: str,
     event_entities: dict[str, Any],
-) -> int:
-    """Sync live group participant rosters into the spool (throttled per chat to once/24h)."""
+) -> str:
+    """Sync one group's live participant roster into the spool (throttled to once/24h)."""
     if not hasattr(client, "get_participants"):
-        return 0
+        return "skip"
     now_s = int(time.time())
-    synced = 0
-    for chat_scope in sweep_scopes:
-        if synced >= ROSTER_MAX_GROUPS_PER_CYCLE:
-            break
-        async with state_lock:
-            roster_map = state.setdefault("roster_synced_at", {})
-            if not isinstance(roster_map, dict):
-                roster_map = {}
-                state["roster_synced_at"] = roster_map
-            prev = roster_map.get(chat_scope)
-            if isinstance(prev, (int, float)) and (now_s - prev) < ROSTER_SYNC_INTERVAL_SECONDS:
-                continue
-        chat_id = chat_id_from_scope(chat_scope)
-        entity = event_entities.get(chat_scope)
-        if entity is None:
-            try:
-                entity = await client.get_entity(chat_id)
-                event_entities[chat_scope] = entity
-            except Exception:
-                continue
-        chat_type = chat_type_from_entity(entity)
-        if chat_type not in ("group", "supergroup", "channel"):
-            continue
-        chat_title = chat_title_from_entity(entity) or ""
-        total_hint = conversation_size_from_entity(entity)
-        participants_out: list[dict[str, Any]] = []
-        roster_complete = False
+    async with state_lock:
+        roster_map = state.setdefault("roster_synced_at", {})
+        if not isinstance(roster_map, dict):
+            roster_map = {}
+            state["roster_synced_at"] = roster_map
+        prev = roster_map.get(chat_scope)
+        if isinstance(prev, (int, float)) and (now_s - prev) < ROSTER_SYNC_INTERVAL_SECONDS:
+            return "fresh"
+    chat_id = chat_id_from_scope(chat_scope)
+    entity = event_entities.get(chat_scope)
+    if entity is None:
         try:
-            users = await client.get_participants(entity, limit=ROSTER_MAX_MEMBERS)
-            total_reported = getattr(users, "total", None)
-            if isinstance(total_reported, int) and total_reported >= 0:
-                total_hint = total_reported
-            for u in users or []:
-                uid = getattr(u, "id", None)
-                if uid is None:
-                    continue
-                entry: dict[str, Any] = {
-                    "id": str(uid),
-                    "role": participant_role_from_user(u),
-                }
-                dname = display_name_from_entity(u)
-                if dname:
-                    entry["display_name"] = dname
-                uname = getattr(u, "username", None)
-                if isinstance(uname, str) and uname.strip():
-                    entry["username"] = uname.strip()
-                phone = getattr(u, "phone", None)
-                if isinstance(phone, str) and phone.strip():
-                    entry["phone"] = f"+{phone.strip().lstrip('+')}"
-                participants_out.append(entry)
-                if len(participants_out) >= ROSTER_MAX_MEMBERS:
-                    break
-            if isinstance(total_hint, int) and total_hint >= 0:
-                roster_complete = (
-                    total_hint <= ROSTER_MAX_MEMBERS and len(participants_out) >= total_hint
-                )
-            else:
-                roster_complete = len(participants_out) < ROSTER_MAX_MEMBERS
-        except Exception as error:
-            if type(error).__name__ == "FloodWaitError":
+            entity = await client.get_entity(chat_id)
+            event_entities[chat_scope] = entity
+        except Exception:
+            return "skip"
+    chat_type = chat_type_from_entity(entity)
+    if chat_type not in ("group", "supergroup"):
+        return "skip"
+    chat_title = chat_title_from_entity(entity) or ""
+    total_hint = conversation_size_from_entity(entity)
+    participants_out: list[dict[str, Any]] = []
+    roster_complete = False
+    try:
+        users = await client.get_participants(entity, limit=ROSTER_MAX_MEMBERS)
+        total_reported = getattr(users, "total", None)
+        if isinstance(total_reported, int) and total_reported >= 0:
+            total_hint = total_reported
+        for u in users or []:
+            uid = getattr(u, "id", None)
+            if uid is None:
+                continue
+            entry: dict[str, Any] = {
+                "id": str(uid),
+                "role": participant_role_from_user(u),
+            }
+            dname = display_name_from_entity(u)
+            if dname:
+                entry["display_name"] = dname
+            uname = getattr(u, "username", None)
+            if isinstance(uname, str) and uname.strip():
+                entry["username"] = uname.strip()
+            phone = getattr(u, "phone", None)
+            if isinstance(phone, str) and phone.strip():
+                entry["phone"] = f"+{phone.strip().lstrip('+')}"
+            participants_out.append(entry)
+            if len(participants_out) >= ROSTER_MAX_MEMBERS:
                 break
-            # Hidden members, admin-only lists, or broadcast channels: record incomplete honestly.
-            roster_complete = False
-            participants_out = []
+        if isinstance(total_hint, int) and total_hint >= 0:
+            roster_complete = (
+                total_hint <= ROSTER_MAX_MEMBERS and len(participants_out) >= total_hint
+            )
+        else:
+            roster_complete = len(participants_out) < ROSTER_MAX_MEMBERS
+    except Exception as error:
+        if type(error).__name__ == "FloodWaitError":
+            return "flood_wait"
+        # Hidden members or admin-only lists: record incomplete honestly.
+        roster_complete = False
+        participants_out = []
 
-        captured_at = gateway_now_iso()
-        now_ms = int(time.time() * 1000)
-        record = {
-            "schema_version": 1,
-            "capture_id": sha256_text(f"roster\x1f{config.account}\x1f{chat_id}\x1f{now_ms}"),
-            "captured_at": captured_at,
-            "provider": "telegram",
-            "account": config.account,
-            "chat_scope": chat_scope,
-            "conversation_id": str(chat_id),
-            "record_kind": "chat_roster",
-            "chat_id": str(chat_id),
-            "chat_title": chat_title,
-            "chat_type": chat_type,
-            "roster_complete": roster_complete,
-            "roster_synced_at": now_ms,
-            "participants": participants_out,
-        }
-        append_spool_records(config.spool_dir, [record], captured_at[:10])
-        async with state_lock:
-            roster_map = state.setdefault("roster_synced_at", {})
-            roster_map[chat_scope] = now_s
-            write_json_atomic(config.state_path, state)
-        synced += 1
-        await asyncio.sleep(0.3)
-    return synced
+    captured_at = gateway_now_iso()
+    now_ms = int(time.time() * 1000)
+    record = {
+        "schema_version": 1,
+        "capture_id": sha256_text(f"roster\x1f{config.account}\x1f{chat_id}\x1f{now_ms}"),
+        "captured_at": captured_at,
+        "provider": "telegram",
+        "account": config.account,
+        "chat_scope": chat_scope,
+        "conversation_id": str(chat_id),
+        "record_kind": "chat_roster",
+        "chat_id": str(chat_id),
+        "chat_title": chat_title,
+        "chat_type": chat_type,
+        "roster_complete": roster_complete,
+        "roster_synced_at": now_ms,
+        "participants": participants_out,
+    }
+    append_spool_records(config.spool_dir, [record], captured_at[:10])
+    async with state_lock:
+        roster_map = state.setdefault("roster_synced_at", {})
+        roster_map[chat_scope] = now_s
+        write_json_atomic(config.state_path, state)
+    await asyncio.sleep(0.25)
+    return "synced"
 
 
 async def resolve_gateway_event_scopes(
