@@ -234,4 +234,81 @@ describe('folder subtree filtering and dated-first authored sort', () => {
       );
     },
   );
+
+  storeTest(
+    'countItems grouped counts expose truncated flag and paginate cleanly via next_cursor',
+    async (store) => {
+      const acct = await store.upsertAccount({
+        source: 'chat-a',
+        external_account_id: 'main',
+        display_name: 'Chat Main',
+      });
+      const convs = await Promise.all(
+        ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon'].map((title, i) =>
+          store.upsertConversation({
+            account_id: acct.id,
+            external_id: `chat-${i}`,
+            kind: 'group',
+            title,
+          }),
+        ),
+      );
+      // Give distinct counts: Alpha=5, Beta=4, Gamma=3, Delta=2, Epsilon=1
+      let seq = 0;
+      for (let ci = 0; ci < convs.length; ci += 1) {
+        const copies = convs.length - ci;
+        for (let k = 0; k < copies; k += 1) {
+          seq += 1;
+          await store.upsertItem({
+            account_id: acct.id,
+            source: 'chat-a',
+            part: 'messages',
+            external_id: `m-${seq}`,
+            conversation_id: convs[ci]!.id,
+            media_kind: 'text',
+            message_kind: 'message',
+            authored_at: 10_000 + seq,
+            saved_at: 10_000 + seq,
+          });
+        }
+      }
+
+      const p1 = await store.countItems(high, { source: 'chat-a' }, 'chat', { limit: 2 });
+      assert.equal(p1.exact_count, 15);
+      assert.equal(p1.truncated, true);
+      assert.ok(p1.next_cursor);
+      assert.deepEqual(
+        p1.buckets.map((b) => [b.label, b.count]),
+        [
+          ['Alpha', 5],
+          ['Beta', 4],
+        ],
+      );
+
+      const p2 = await store.countItems(high, { source: 'chat-a' }, 'chat', {
+        limit: 2,
+        cursor: p1.next_cursor!,
+      });
+      assert.equal(p2.truncated, true);
+      assert.ok(p2.next_cursor);
+      assert.deepEqual(
+        p2.buckets.map((b) => [b.label, b.count]),
+        [
+          ['Gamma', 3],
+          ['Delta', 2],
+        ],
+      );
+
+      const p3 = await store.countItems(high, { source: 'chat-a' }, 'chat', {
+        limit: 2,
+        cursor: p2.next_cursor!,
+      });
+      assert.equal(p3.truncated, false);
+      assert.equal(p3.next_cursor, null);
+      assert.deepEqual(
+        p3.buckets.map((b) => [b.label, b.count]),
+        [['Epsilon', 1]],
+      );
+    },
+  );
 });

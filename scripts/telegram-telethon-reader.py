@@ -33,6 +33,7 @@ MAX_MESSAGES_HARD_CAP = 5000
 TELEGRAM_GATEWAY_ENDPOINT_ID = "telegram_local_telethon_reader"
 INTERNAL_TELEGRAM_CORPUS_ID = "internal.telegram.messages"
 EVENT_SENDER_CACHE_MAX = 1024
+EVENT_SEEN_IDS_MAX_PER_CHAT = 10_000
 EVENT_LANE_COUNTER_KEYS = (
     "events_seen",
     "events_appended",
@@ -298,6 +299,7 @@ async def run_gateway(run_once: bool = False) -> None:
         state_lock = asyncio.Lock()
         sender_cache_lock = asyncio.Lock()
         sender_display_names: OrderedDict[str, str | None] = OrderedDict()
+        event_seen_ids: dict[str, set[int]] = {}
         reaction_entities: dict[str, Any] = {}
         async with gateway_client_session(TelegramClient(session_path, api_id, api_hash), bool(instance_id)) as client:
             event_scopes, event_entities = await resolve_gateway_event_scopes(client, config)
@@ -312,6 +314,7 @@ async def run_gateway(run_once: bool = False) -> None:
                     event_entities,
                     sender_display_names,
                     sender_cache_lock,
+                    event_seen_ids,
                 )
 
             async def capture_reaction(update: Any) -> None:
@@ -366,14 +369,21 @@ async def run_gateway(run_once: bool = False) -> None:
                             page,
                             state["forward_cursors"].get(chat_scope),
                         )
-                        appended = append_gateway_page(config, chat_scope, page, "forward")
+                        page_newest = newest_message_id(page) if page.get("messages") else None
+                        pending_page = exclude_event_seen_messages(
+                            page,
+                            event_seen_ids,
+                            chat_scope,
+                        )
+                        appended = append_gateway_page(config, chat_scope, pending_page, "forward")
                         captured += appended
-                        if appended:
+                        if page_newest is not None:
                             advance_forward_cursor(
                                 state,
                                 chat_scope,
-                                newest_message_id(page),
+                                page_newest,
                             )
+                            prune_event_seen_ids(event_seen_ids, chat_scope, page_newest)
                         state["cycles"] += 1
                         write_json_atomic(config.state_path, state)
 
@@ -429,6 +439,7 @@ async def capture_gateway_event(
     event_entities: dict[str, Any],
     sender_display_names: OrderedDict[str, str | None],
     sender_cache_lock: asyncio.Lock,
+    event_seen_ids: dict[str, set[int]] | None = None,
 ) -> None:
     async with state_lock:
         gateway_event_lane(state)["events_seen"] += 1
@@ -475,7 +486,7 @@ async def capture_gateway_event(
 
         async with state_lock:
             current_id = min_id_from_cursor(state["forward_cursors"].get(chat_scope))
-            if message_id <= current_id:
+            if message_id <= current_id or is_event_seen_id(event_seen_ids, chat_scope, message_id):
                 write_json_atomic(config.state_path, state)
                 return
             appended = append_gateway_page(
@@ -485,7 +496,11 @@ async def capture_gateway_event(
                 "forward",
             )
             if appended:
-                advance_forward_cursor(state, chat_scope, message_id)
+                # Live events are an acceleration lane only; never advance
+                # forward_cursors here so a reconnect, dropped event, or
+                # out-of-order delivery can never skip earlier messages in the
+                # periodic contiguous sweep.
+                record_event_seen_id(event_seen_ids, chat_scope, message_id)
                 gateway_event_lane(state)["events_appended"] += appended
             write_json_atomic(config.state_path, state)
     except Exception:
@@ -707,6 +722,67 @@ def advance_forward_cursor(state: dict[str, Any], chat_scope: str, message_id: i
     current_id = min_id_from_cursor(state["forward_cursors"].get(chat_scope))
     if message_id > current_id:
         state["forward_cursors"][chat_scope] = f"min_id:{message_id}"
+
+
+def is_event_seen_id(
+    event_seen_ids: dict[str, set[int]] | None,
+    chat_scope: str,
+    message_id: int,
+) -> bool:
+    return bool(event_seen_ids is not None and message_id in event_seen_ids.get(chat_scope, ()))
+
+
+def record_event_seen_id(
+    event_seen_ids: dict[str, set[int]] | None,
+    chat_scope: str,
+    message_id: int,
+) -> None:
+    if event_seen_ids is None:
+        return
+    seen = event_seen_ids.setdefault(chat_scope, set())
+    if len(seen) >= EVENT_SEEN_IDS_MAX_PER_CHAT:
+        seen.discard(min(seen))
+    seen.add(message_id)
+
+
+def prune_event_seen_ids(
+    event_seen_ids: dict[str, set[int]] | None,
+    chat_scope: str,
+    complete_through_id: int,
+) -> None:
+    if event_seen_ids is None:
+        return
+    seen = event_seen_ids.get(chat_scope)
+    if not seen:
+        return
+    remaining = {msg_id for msg_id in seen if msg_id > complete_through_id}
+    if remaining:
+        event_seen_ids[chat_scope] = remaining
+    else:
+        event_seen_ids.pop(chat_scope, None)
+
+
+def exclude_event_seen_messages(
+    page: dict[str, Any],
+    event_seen_ids: dict[str, set[int]] | None,
+    chat_scope: str,
+) -> dict[str, Any]:
+    if not event_seen_ids:
+        return page
+    seen = event_seen_ids.get(chat_scope)
+    if not seen:
+        return page
+    messages = page.get("messages", [])
+    if not isinstance(messages, list):
+        raise SafeConfigError("invalid_gateway_message")
+    return {
+        **page,
+        "messages": [
+            message
+            for message in messages
+            if isinstance(message, dict) and normalized_message_id(message) not in seen
+        ],
+    }
 
 
 async def process_backfill_requests(

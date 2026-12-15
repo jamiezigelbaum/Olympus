@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { UpsertOwnerRuleInput } from '@olympus/memory-core';
 import { V1_LEVEL_PLACE_BY_ID } from './v1-levels.ts';
-import { parseJsonStrings } from './v1-records.ts';
+import { canonicalV1ExternalId, parseJsonStrings } from './v1-records.ts';
 import {
   makeMigratedOwnerRule,
   type MigratedOwnerRule,
@@ -116,13 +116,18 @@ export function readV1ManualChoiceRules(
               counts.notUnderstood += 1;
               continue;
             }
+            const canonicalVal = canonicalV1ExternalId(
+              o.provider!,
+              o.conversation_key ?? '',
+              o.provider_item_id!,
+            );
             rules.push(
               makeMigratedOwnerRule({
-                id: `v1-override:${set.spec.v2Source}:${o.account_scope}:${o.provider_item_id}`,
+                id: `v1-override:${set.spec.v2Source}:${o.account_scope}:${canonicalVal}`,
                 src: o.provider!,
                 place: 'tier_override',
                 kind: 'item',
-                val: o.provider_item_id!,
+                val: canonicalVal,
                 tier: mapped.claim,
                 extra: {
                   v1_source: set.spec.v1SourceId,

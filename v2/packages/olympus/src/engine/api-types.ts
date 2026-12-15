@@ -437,6 +437,8 @@ export interface StatusSourceEntry {
   readonly pending_extract: number;
   readonly pending_judge: number;
   readonly parked_failures: number;
+  readonly oldest_authored_at?: number | null;
+  readonly newest_authored_at?: number | null;
   readonly has_conversations?: boolean;
   readonly has_folders?: boolean;
 }

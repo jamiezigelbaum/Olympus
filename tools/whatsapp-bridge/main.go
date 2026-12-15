@@ -35,6 +35,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 	"rsc.io/qr"
 )
 
@@ -108,9 +109,24 @@ type spoolRecord struct {
 	ReactionSenderTimestampMS int64             `json:"reaction_sender_timestamp_ms,omitempty"`
 }
 
+const (
+	fullSyncDaysLimit   uint32 = 3650
+	fullSyncSizeMbLimit uint32 = 10240
+	storageQuotaMb      uint32 = 10240
+)
+
 func configureDeviceIdentity() {
 	name := "Olympus Plugin"
 	store.DeviceProps.Os, store.DeviceProps.PlatformType = &name, waCompanionReg.DeviceProps_DESKTOP.Enum()
+	store.DeviceProps.RequireFullSync = proto.Bool(true)
+	if store.DeviceProps.HistorySyncConfig == nil {
+		store.DeviceProps.HistorySyncConfig = &waCompanionReg.DeviceProps_HistorySyncConfig{}
+	}
+	store.DeviceProps.HistorySyncConfig.FullSyncDaysLimit = proto.Uint32(fullSyncDaysLimit)
+	store.DeviceProps.HistorySyncConfig.FullSyncSizeMbLimit = proto.Uint32(fullSyncSizeMbLimit)
+	store.DeviceProps.HistorySyncConfig.StorageQuotaMb = proto.Uint32(storageQuotaMb)
+	store.DeviceProps.HistorySyncConfig.SupportGroupHistory = proto.Bool(true)
+	store.DeviceProps.HistorySyncConfig.OnDemandReady = proto.Bool(true)
 }
 func main() {
 	if err := run(os.Args[1:], defaultBridgeDeps()); err != nil {

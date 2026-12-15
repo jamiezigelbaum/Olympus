@@ -60,14 +60,21 @@ async function executeList(
   const effective = prep.filter ?? {};
 
   if (kind === 'count') {
-    const res = await deps.store.countItems(scope, effective, input.group_by);
+    const countLimit = input.limit !== undefined ? limit : deps.limits.LIST_MAX_LIMIT;
+    const res = await deps.store.countItems(scope, effective, input.group_by, {
+      limit: countLimit,
+      ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+    });
     return attachFreshness(
       {
         kind,
         counts: res.buckets,
+        ...(input.group_by !== undefined && res.truncated !== undefined
+          ? { counts_truncated: res.truncated }
+          : {}),
         exact_count: res.exact_count,
         total_matching: formatTotalMatching(res.exact_count, cap),
-        next_cursor: null,
+        next_cursor: res.next_cursor ?? null,
       },
       prep.freshness,
     );

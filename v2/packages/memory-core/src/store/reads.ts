@@ -453,7 +453,13 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       scope: ReadScope,
       filter: ItemFilter,
       groupBy?: ListGroupBy,
-    ): Promise<{ readonly exact_count: number; readonly buckets: readonly CountBucket[] }> {
+      options?: { readonly limit?: number; readonly cursor?: string },
+    ): Promise<{
+      readonly exact_count: number;
+      readonly buckets: readonly CountBucket[];
+      readonly truncated?: boolean;
+      readonly next_cursor?: string | null;
+    }> {
       assertMintedReadScope(scope);
       const b = buildItemFilterSql(filter, 'i');
       const w = ["i.status = 'live'", 'i.tier != ?', ...b.clauses].join(' AND ');
@@ -462,31 +468,51 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
         .prepare(`SELECT COUNT(*) AS cnt FROM items i WHERE ${w}`, 'read_count')
         .get<{ cnt: number }>(...p);
       const exact_count = Number(exactRow?.cnt ?? 0);
-      if (!groupBy) return { exact_count, buckets: [] };
-      const bucketLimit = limits.LIST_MAX_LIMIT;
+      if (!groupBy) return { exact_count, buckets: [], truncated: false, next_cursor: null };
+      const pageLimit =
+        options?.limit !== undefined ? Math.max(1, options.limit) : limits.LIST_MAX_LIMIT;
+      assertWithinLimit(pageLimit, 'LIST_MAX_LIMIT', limits, true);
+      let offset = 0;
+      if (options?.cursor) {
+        const cur = decodeCursor<{ g?: string; o?: number }>(options.cursor);
+        if (
+          cur.g !== groupBy ||
+          typeof cur.o !== 'number' ||
+          !Number.isInteger(cur.o) ||
+          cur.o < 0
+        ) {
+          throw new Error('Invalid countItems cursor');
+        }
+        offset = cur.o;
+      }
+      const fetchLimit = pageLimit + 1;
+      let rows: CountBucket[];
       if (groupBy === 'year') {
         const sql =
           `SELECT strftime('%Y', COALESCE(i.authored_at, i.saved_at) / ?, 'unixepoch') AS key, ` +
           `strftime('%Y', COALESCE(i.authored_at, i.saved_at) / ?, 'unixepoch') AS label, ` +
-          `COUNT(*) AS count FROM items i WHERE ${w} GROUP BY key ORDER BY count DESC, key ASC LIMIT ?`;
-        return {
-          exact_count,
-          buckets: db
-            .prepare(sql, 'read_count_yr')
-            .all<CountBucket>(bucketLimit, MS_PER_SECOND, MS_PER_SECOND, ...p, bucketLimit),
+          `COUNT(*) AS count FROM items i WHERE ${w} GROUP BY key ORDER BY count DESC, key ASC LIMIT ? OFFSET ?`;
+        rows = db
+          .prepare(sql, 'read_count_yr')
+          .all<CountBucket>(fetchLimit, MS_PER_SECOND, MS_PER_SECOND, ...p, fetchLimit, offset);
+      } else {
+        const sqlBy: Record<Exclude<ListGroupBy, 'year'>, string> = {
+          source: `SELECT i.source AS key, i.source AS label, COUNT(*) AS count FROM items i WHERE ${w} GROUP BY i.source ORDER BY count DESC, key ASC LIMIT ? OFFSET ?`,
+          folder: `SELECT f.id AS key, f.name AS label, COUNT(*) AS count FROM items i JOIN item_folders ifd ON ifd.item_id = i.id JOIN folders f ON f.id = ifd.folder_id WHERE ${w} GROUP BY f.id, f.name ORDER BY count DESC, key ASC LIMIT ? OFFSET ?`,
+          chat: `SELECT c.id AS key, c.title AS label, COUNT(*) AS count FROM items i JOIN conversations c ON c.id = i.conversation_id WHERE ${w} GROUP BY c.id, c.title ORDER BY count DESC, key ASC LIMIT ? OFFSET ?`,
+          person: `SELECT p.id AS key, p.display_name AS label, COUNT(DISTINCT i.id) AS count FROM items i JOIN item_people ip ON ip.item_id = i.id JOIN people p ON p.id = ip.person_id WHERE ${w} GROUP BY p.id, p.display_name ORDER BY count DESC, key ASC LIMIT ? OFFSET ?`,
         };
+        rows = db
+          .prepare(sqlBy[groupBy], 'read_count_grp')
+          .all<CountBucket>(fetchLimit, ...p, fetchLimit, offset);
       }
-      const sqlBy: Record<Exclude<ListGroupBy, 'year'>, string> = {
-        source: `SELECT i.source AS key, i.source AS label, COUNT(*) AS count FROM items i WHERE ${w} GROUP BY i.source ORDER BY count DESC, key ASC LIMIT ?`,
-        folder: `SELECT f.id AS key, f.name AS label, COUNT(*) AS count FROM items i JOIN item_folders ifd ON ifd.item_id = i.id JOIN folders f ON f.id = ifd.folder_id WHERE ${w} GROUP BY f.id, f.name ORDER BY count DESC, key ASC LIMIT ?`,
-        chat: `SELECT c.id AS key, c.title AS label, COUNT(*) AS count FROM items i JOIN conversations c ON c.id = i.conversation_id WHERE ${w} GROUP BY c.id, c.title ORDER BY count DESC, key ASC LIMIT ?`,
-        person: `SELECT p.id AS key, p.display_name AS label, COUNT(DISTINCT i.id) AS count FROM items i JOIN item_people ip ON ip.item_id = i.id JOIN people p ON p.id = ip.person_id WHERE ${w} GROUP BY p.id, p.display_name ORDER BY count DESC, key ASC LIMIT ?`,
-      };
+      const page = slicePage(rows, pageLimit);
+      const truncated = Boolean(page.last);
       return {
         exact_count,
-        buckets: db
-          .prepare(sqlBy[groupBy], 'read_count_grp')
-          .all<CountBucket>(bucketLimit, ...p, bucketLimit),
+        buckets: page.items,
+        truncated,
+        next_cursor: truncated ? encodeCursor({ g: groupBy, o: offset + page.items.length }) : null,
       };
     },
 

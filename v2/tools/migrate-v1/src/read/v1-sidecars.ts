@@ -6,18 +6,20 @@ import {
   V1_TRUST_TIER_MAP,
   sqlLevelCaseExpr,
 } from './v1-levels.ts';
-import type {
-  IntentFact,
-  Keyed,
-  LedgerFact,
-  OverrideFact,
-  RawChunk,
-  RawRow,
-  SecretLocRow,
-  SnifferFact,
-  StoreCopy,
-  TierCopyFact,
-  WindowFact,
+import {
+  canonicalV1ExternalId,
+  isConversationScopedV1Provider,
+  type IntentFact,
+  type Keyed,
+  type LedgerFact,
+  type OverrideFact,
+  type RawChunk,
+  type RawRow,
+  type SecretLocRow,
+  type SnifferFact,
+  type StoreCopy,
+  type TierCopyFact,
+  type WindowFact,
 } from './v1-records.ts';
 import type { V1TierSet, V1TrustDomainName } from './v1-sources.ts';
 import {
@@ -79,7 +81,9 @@ export interface V1TierSetSession {
   close(): void;
 }
 
-type KeyRow = Pick<Keyed, 'provider' | 'account_scope' | 'provider_item_id'>;
+type KeyRow = Pick<Keyed, 'provider' | 'account_scope' | 'provider_item_id'> & {
+  readonly conv: string;
+};
 type EmbRow = {
   chunk_pk: number;
   item_pk: number;
@@ -111,8 +115,6 @@ const INTENT_PREFIX =
 const SECRET_PREFIX =
   'SELECT COUNT(*) AS cnt, MIN(conversation_key) AS ck, MIN(locator) AS loc, MAX(detected_at) AS det FROM secret_locations WHERE ';
 const CONN_SQL = 'SELECT connector_id FROM sync_runs WHERE sync_run_id = ? LIMIT 1';
-const PARENT_SQL =
-  'SELECT provider_item_id FROM items WHERE local_item_id = ? AND +provider = ? AND +account_scope = ? LIMIT 1';
 const MEDIA_EXPR = sqlLevelCaseExpr(V1_MEDIA_JUDGMENT_MAP, 'mj.verdict');
 const EXTRA_MEDIA_PREFIX =
   `SELECT MAX(CASE WHEN mj.media_sha256 IS NOT NULL THEN ${MEDIA_EXPR.claimSql} END) AS mm, ` +
@@ -165,8 +167,15 @@ const LEDGER_AUTO = `(NOT ${LEDGER_OV} AND NOT ${LEDGER_RULE})`;
 
 type ConvIndex = Map<string, string | string[]>;
 
-function itemMapKey(provider: string, accountScope: string, providerItemId: string): string {
-  return `${provider}\0${accountScope}\0${providerItemId}`;
+function itemMapKey(
+  provider: string,
+  accountScope: string,
+  providerItemId: string,
+  conv?: string,
+): string {
+  return isConversationScopedV1Provider(provider)
+    ? `${provider}\0${accountScope}\0${conv ?? ''}\0${providerItemId}`
+    : `${provider}\0${accountScope}\0${providerItemId}`;
 }
 
 function getConvsFromIndex(map: ConvIndex, key: string): readonly string[] | null {
@@ -225,7 +234,13 @@ function buildKeyClause(
   qual = '',
 ): { readonly sql: string; readonly params: readonly unknown[] } {
   const p = qual ? `${qual}.` : '';
-  if (!convCol || !convs || convs.length === 0 || convs.length > V1_READ_PAGE_SIZE) {
+  const convRef =
+    convCol && qual
+      ? convCol.includes('(')
+        ? convCol.replace(/\bprovider_conversation_id\b/g, `${qual}.provider_conversation_id`)
+        : `${p}${convCol}`
+      : convCol;
+  if (!convRef || !convs || convs.length === 0 || convs.length > V1_READ_PAGE_SIZE) {
     return {
       sql: `${p}provider = ? AND ${p}account_scope = ? AND ${p}provider_item_id = ?`,
       params: kp,
@@ -233,13 +248,13 @@ function buildKeyClause(
   }
   if (convs.length === 1) {
     return {
-      sql: `${p}provider = ? AND ${p}account_scope = ? AND ${p}${convCol} = ? AND ${p}provider_item_id = ?`,
+      sql: `${p}provider = ? AND ${p}account_scope = ? AND ${convRef} = ? AND ${p}provider_item_id = ?`,
       params: [kp[0], kp[1], convs[0]!, kp[2]],
     };
   }
   const phs = Array(convs.length).fill('?').join(',');
   return {
-    sql: `${p}provider = ? AND ${p}account_scope = ? AND ${p}${convCol} IN (${phs}) AND ${p}provider_item_id = ?`,
+    sql: `${p}provider = ? AND ${p}account_scope = ? AND ${convRef} IN (${phs}) AND ${p}provider_item_id = ?`,
     params: [kp[0], kp[1], ...convs, kp[2]],
   };
 }
@@ -247,11 +262,13 @@ function buildKeyClause(
 function* streamRowidItemKeys(
   db: V1ReadOnlyDb,
   from: string,
+  convExpr: string,
   limit: number,
   whereSql = '',
 ): Generator<(KeyRow & { _rowid: number })[], void, void> {
-  const firstSql = `SELECT rowid AS _rowid, provider, account_scope, provider_item_id ${from}${whereSql ? ` WHERE ${whereSql}` : ''} ORDER BY rowid ASC LIMIT ?`;
-  const nextSql = `SELECT rowid AS _rowid, provider, account_scope, provider_item_id ${from} WHERE ${whereSql ? `${whereSql} AND ` : ''}rowid > ? ORDER BY rowid ASC LIMIT ?`;
+  const cols = `rowid AS _rowid, provider, account_scope, COALESCE(${convExpr}, '') AS conv, provider_item_id`;
+  const firstSql = `SELECT ${cols} ${from}${whereSql ? ` WHERE ${whereSql}` : ''} ORDER BY rowid ASC LIMIT ?`;
+  const nextSql = `SELECT ${cols} ${from} WHERE ${whereSql ? `${whereSql} AND ` : ''}rowid > ? ORDER BY rowid ASC LIMIT ?`;
   let last: number | null = null;
   for (;;) {
     const rows: (KeyRow & { _rowid: number })[] =
@@ -305,6 +322,7 @@ function openStoreHandle(
   dbPath: string,
   ctx: V1ReadContext,
   canCarry: boolean,
+  skipConvIndex = false,
 ) {
   const db = openV1ReadOnly(dbPath, ctx);
   const hasItems = hasRows(db, 'items');
@@ -337,7 +355,8 @@ function openStoreHandle(
   const conv = hasNormConv
     ? 'items.normalized_conversation'
     : "COALESCE(items.provider_conversation_id, '')";
-  const convIndex = hasNormConv ? buildConvIndex(db, 'items', 'normalized_conversation') : null;
+  const convIndex =
+    hasNormConv && !skipConvIndex ? buildConvIndex(db, 'items', 'normalized_conversation') : null;
   const itemCols = hasItems
     ? `items.item_pk, ${opt('family')}, items.provider, items.account_scope, ${conv} AS conv, items.provider_item_id, items.title, items.locator_uri, ` +
       `items.mime_type, items.authored_at, items.fetched_at, items.indexed_at, ${opt('content_hash')}, items.trust_tier, items.tombstoned, ${opt('sync_run_id')}, ` +
@@ -503,25 +522,30 @@ export function openV1TierSetSession(
     allDbs.push(db);
     return db;
   };
+  const convScopedSet = isConversationScopedV1Provider(set.spec.v1Provider);
   const stores: OpenStore[] = [];
   let ledgers: {
     db: V1ReadOnlyDb;
     ledgerSqlPrefix: string | null;
+    ledgerHasConv: boolean;
     ledgerIdx: ConvIndex | null;
     copies: boolean;
+    copiesHasConv: boolean;
     copiesIdx: ConvIndex | null;
     ov: boolean;
+    ovHasConv: boolean;
     ovIdx: ConvIndex | null;
     intents: boolean;
+    intentsHasConv: boolean;
     intentsIdx: ConvIndex | null;
   }[] = [];
   let sniffers: SnifferHandle[] = [];
-  let secrets: { db: V1ReadOnlyDb; has: boolean; idx: ConvIndex | null }[] = [];
+  let secrets: { db: V1ReadOnlyDb; has: boolean; hasConv: boolean; idx: ConvIndex | null }[] = [];
 
   try {
     for (const d of DOMAINS) {
       if (!set.stores[d]) continue;
-      const h = openStoreHandle(d, set.stores[d]!, ctx, canCarry);
+      const h = openStoreHandle(d, set.stores[d]!, ctx, canCarry, convScopedSet);
       allDbs.push(h.db);
       stores.push(h);
     }
@@ -531,26 +555,43 @@ export function openV1TierSetSession(
       const hasTc = hasRows(db, 'tier_copies');
       const hasOv = hasRows(db, 'tier_overrides');
       const hasIn = hasRows(db, 'tier_write_intents');
+      const ledgerHasConv = hasTi && columnExists(db, 'tier_items', 'conversation_key');
+      const copiesHasConv = hasTc && columnExists(db, 'tier_copies', 'conversation_key');
+      const ovHasConv = hasOv && columnExists(db, 'tier_overrides', 'conversation_key');
+      const intentsHasConv = hasIn && columnExists(db, 'tier_write_intents', 'conversation_key');
       return {
         db,
         ledgerSqlPrefix: hasTi ? buildLedgerAggSql(db) : null,
-        ledgerIdx: hasTi ? buildConvIndex(db, 'tier_items', 'conversation_key') : null,
+        ledgerHasConv,
+        ledgerIdx:
+          hasTi && !convScopedSet ? buildConvIndex(db, 'tier_items', 'conversation_key') : null,
         copies: hasTc,
-        copiesIdx: hasTc ? buildConvIndex(db, 'tier_copies', 'conversation_key') : null,
+        copiesHasConv,
+        copiesIdx:
+          hasTc && !convScopedSet ? buildConvIndex(db, 'tier_copies', 'conversation_key') : null,
         ov: hasOv,
-        ovIdx: hasOv ? buildConvIndex(db, 'tier_overrides', 'conversation_key') : null,
+        ovHasConv,
+        ovIdx:
+          hasOv && !convScopedSet ? buildConvIndex(db, 'tier_overrides', 'conversation_key') : null,
         intents: hasIn,
-        intentsIdx: hasIn ? buildConvIndex(db, 'tier_write_intents', 'conversation_key') : null,
+        intentsHasConv,
+        intentsIdx:
+          hasIn && !convScopedSet
+            ? buildConvIndex(db, 'tier_write_intents', 'conversation_key')
+            : null,
       };
     });
     sniffers = openSnifferHandles(set.snifferPaths, openDb);
     secrets = set.secretLocationsPaths.map((p) => {
       const db = openDb(p);
       const has = hasRows(db, 'secret_locations');
+      const hasConv = has && columnExists(db, 'secret_locations', 'conversation_key');
       return {
         db,
         has,
-        idx: has ? buildConvIndex(db, 'secret_locations', 'conversation_key') : null,
+        hasConv,
+        idx:
+          has && !convScopedSet ? buildConvIndex(db, 'secret_locations', 'conversation_key') : null,
       };
     });
   } catch (err) {
@@ -562,13 +603,15 @@ export function openV1TierSetSession(
     hasWindowVerdictInSniffers(sniffers, subj, hash, idx);
   const lookupParentExternalId = (provider: string, account: string, parentLocalId: string) => {
     for (const s of activeStores) {
-      const hit = s.db.get<{ provider_item_id: string }>(
-        PARENT_SQL,
+      const hit = s.db.get<{ provider_item_id: string; conv: string | null }>(
+        `SELECT provider_item_id, ${s.convCol} AS conv FROM items WHERE local_item_id = ? AND +provider = ? AND +account_scope = ? LIMIT 1`,
         parentLocalId,
         provider,
         account,
       );
-      if (hit?.provider_item_id) return hit.provider_item_id;
+      if (hit?.provider_item_id) {
+        return canonicalV1ExternalId(provider, hit.conv ?? '', hit.provider_item_id);
+      }
     }
     return null;
   };
@@ -579,30 +622,55 @@ export function openV1TierSetSession(
   const asLvl = (v: unknown): Level | null => (typeof v === 'number' ? (v as Level) : null);
 
   const loadOneItem = (key: KeyRow, originIdx: number): V1LoadedItem => {
+    const convScoped = isConversationScopedV1Provider(key.provider);
     const kp = [key.provider, key.account_scope, key.provider_item_id] as const;
-    const mk = itemMapKey(key.provider, key.account_scope, key.provider_item_id);
+    const mk = itemMapKey(key.provider, key.account_scope, key.provider_item_id, key.conv);
     const ledgerFacts: LedgerFact[] = [];
     const tierCopyFacts: TierCopyFact[] = [];
     const overrideFacts: OverrideFact[] = [];
     const secRows: SecretLocRow[] = [];
     const convSources: ConvKeySource[] = [];
-    const precomputedConvs = hasActiveSniffers ? new Set<string>() : null;
+    const precomputedConvs = hasActiveSniffers
+      ? new Set<string>(convScoped ? [key.conv] : [])
+      : null;
     const addConv = (db: V1ReadOnlyDb, from: string, col = 'conversation_key') => {
-      if (hasActiveSniffers) convSources.push({ db, from, col });
+      if (hasActiveSniffers && !convScoped) convSources.push({ db, from, col });
     };
     const recordConvs = (convs: readonly string[]) => {
-      if (precomputedConvs) for (const c of convs) precomputedConvs.add(c);
+      if (precomputedConvs && !convScoped) for (const c of convs) precomputedConvs.add(c);
+    };
+    const resolveSidecarConvs = (
+      idx: ConvIndex | null,
+      hasConvCol: boolean,
+    ): {
+      readonly skip: boolean;
+      readonly col: string | null;
+      readonly convs: readonly string[] | null;
+    } => {
+      if (convScoped) {
+        return {
+          skip: false,
+          col: hasConvCol ? 'conversation_key' : null,
+          convs: hasConvCol ? [key.conv] : null,
+        };
+      }
+      const convs = idx ? getConvsFromIndex(idx, mk) : null;
+      return {
+        skip: Boolean(idx && convs === null),
+        col: idx ? 'conversation_key' : null,
+        convs,
+      };
     };
     const curDoms = new Set<V1TrustDomainName>();
     let [hasSecret, hasDeletion] = [false, false];
     for (const h of ledgers) {
       if (h.ledgerSqlPrefix) {
-        const convs = h.ledgerIdx ? getConvsFromIndex(h.ledgerIdx, mk) : null;
-        if (!h.ledgerIdx || convs !== null) {
-          const cl = buildKeyClause(h.ledgerIdx ? 'conversation_key' : null, convs, kp);
+        const sc = resolveSidecarConvs(h.ledgerIdx, h.ledgerHasConv);
+        if (!sc.skip) {
+          const cl = buildKeyClause(sc.col, sc.convs, kp);
           const r = h.db.get<SqlRow>(`${h.ledgerSqlPrefix}${cl.sql}`, ...cl.params);
           if (r && Number(r.cnt) > 0) {
-            if (convs) recordConvs(convs);
+            if (sc.convs) recordConvs(sc.convs);
             else addConv(h.db, 'FROM tier_items');
             const fact: Record<string, Level | boolean | null> = {
               anyPending: r.pend === 1,
@@ -617,12 +685,12 @@ export function openV1TierSetSession(
         }
       }
       if (h.copies) {
-        const convs = h.copiesIdx ? getConvsFromIndex(h.copiesIdx, mk) : null;
-        if (!h.copiesIdx || convs !== null) {
-          const cl = buildKeyClause(h.copiesIdx ? 'conversation_key' : null, convs, kp);
+        const sc = resolveSidecarConvs(h.copiesIdx, h.copiesHasConv);
+        if (!sc.skip) {
+          const cl = buildKeyClause(sc.col, sc.convs, kp);
           const c = h.db.get<SqlRow>(`${COPY_AGG_PREFIX}${cl.sql}`, ...cl.params);
           if (c && Number(c.cnt) > 0) {
-            if (convs) recordConvs(convs);
+            if (sc.convs) recordConvs(sc.convs);
             else addConv(h.db, 'FROM tier_copies');
             tierCopyFacts.push({
               curBodyClaim: asLvl(c.cb),
@@ -637,12 +705,12 @@ export function openV1TierSetSession(
         }
       }
       if (h.ov) {
-        const convs = h.ovIdx ? getConvsFromIndex(h.ovIdx, mk) : null;
-        if (!h.ovIdx || convs !== null) {
-          const cl = buildKeyClause(h.ovIdx ? 'conversation_key' : null, convs, kp);
+        const sc = resolveSidecarConvs(h.ovIdx, h.ovHasConv);
+        if (!sc.skip) {
+          const cl = buildKeyClause(sc.col, sc.convs, kp);
           const o = h.db.get<SqlRow>(`${OV_AGG_PREFIX}${cl.sql}`, ...cl.params);
           if (o && Number(o.cnt) > 0) {
-            if (convs) recordConvs(convs);
+            if (sc.convs) recordConvs(sc.convs);
             else addConv(h.db, 'FROM tier_overrides');
             overrideFacts.push({
               maxClaim: asLvl(o.mc),
@@ -653,15 +721,15 @@ export function openV1TierSetSession(
         }
       }
       if (h.intents) {
-        const convs = h.intentsIdx ? getConvsFromIndex(h.intentsIdx, mk) : null;
-        if (!h.intentsIdx || convs !== null) {
-          const cl = buildKeyClause(h.intentsIdx ? 'conversation_key' : null, convs, kp);
+        const sc = resolveSidecarConvs(h.intentsIdx, h.intentsHasConv);
+        if (!sc.skip) {
+          const cl = buildKeyClause(sc.col, sc.convs, kp);
           const f = h.db.get<{ cnt: number; s: number; d: number }>(
             `${INTENT_PREFIX}${cl.sql}`,
             ...cl.params,
           );
           if (f && Number(f.cnt) > 0) {
-            if (convs) recordConvs(convs);
+            if (sc.convs) recordConvs(sc.convs);
             else addConv(h.db, 'FROM tier_write_intents');
           }
           if (f?.s === 1) hasSecret = true;
@@ -671,16 +739,16 @@ export function openV1TierSetSession(
     }
     for (const h of secrets) {
       if (!h.has) continue;
-      const convs = h.idx ? getConvsFromIndex(h.idx, mk) : null;
-      if (h.idx && convs === null) continue;
-      const cl = buildKeyClause(h.idx ? 'conversation_key' : null, convs, kp);
+      const sc = resolveSidecarConvs(h.idx, h.hasConv);
+      if (sc.skip) continue;
+      const cl = buildKeyClause(sc.col, sc.convs, kp);
       const f = h.db.get<SecAgg>(`${SECRET_PREFIX}${cl.sql}`, ...cl.params);
       if (f && Number(f.cnt) > 0) {
-        if (convs) recordConvs(convs);
+        if (sc.convs) recordConvs(sc.convs);
         else addConv(h.db, 'FROM secret_locations');
         secRows.push({
           ...key,
-          conversation_key: f.ck ?? '',
+          conversation_key: f.ck ?? key.conv,
           locator: f.loc ?? null,
           detected_at: f.det ?? '',
         });
@@ -690,9 +758,17 @@ export function openV1TierSetSession(
     const allCopies: StoreCopy[] = [];
     for (let si = originIdx; si < activeStores.length; si += 1) {
       const s = activeStores[si]!;
-      const convs = s.convIndex ? getConvsFromIndex(s.convIndex, mk) : null;
-      if (s.convIndex && convs === null) continue;
-      const clUnqual = buildKeyClause(s.convIndexCol, convs, kp);
+      let convs: readonly string[] | null;
+      let storeConvCol: string | null;
+      if (convScoped) {
+        convs = [key.conv];
+        storeConvCol = s.convIndexCol ?? s.convCol;
+      } else {
+        convs = s.convIndex ? getConvsFromIndex(s.convIndex, mk) : null;
+        if (s.convIndex && convs === null) continue;
+        storeConvCol = s.convIndexCol;
+      }
+      const clUnqual = buildKeyClause(storeConvCol, convs, kp);
       const agg = s.db.get<{ cnt: number; mt: number | null; tb: number | null }>(
         `${ITEM_AGG_PREFIX}${clUnqual.sql}`,
         ...clUnqual.params,
@@ -703,7 +779,7 @@ export function openV1TierSetSession(
         if (convs) recordConvs(convs);
         else addConv(s.db, 'FROM items', s.convCol);
       }
-      const clQual = buildKeyClause(s.convIndexCol, convs, kp, 'items');
+      const clQual = buildKeyClause(storeConvCol, convs, kp, 'items');
       const row = s.db.get<RawRow>(
         multi
           ? `${s.repChunkPrefix}${clQual.sql}${s.repChunkSuffix}`
@@ -760,10 +836,20 @@ export function openV1TierSetSession(
 
   const activeStores = stores.filter((s) => s.hasItems);
   const scanSources = [
-    ...activeStores.map((s) => ({ db: s.db, from: 'FROM items', hasChildren: s.hasChildren })),
+    ...activeStores.map((s) => ({
+      db: s.db,
+      from: 'FROM items',
+      convExpr: s.convCol,
+      hasChildren: s.hasChildren,
+    })),
     ...secrets
       .filter((s) => s.has)
-      .map((s) => ({ db: s.db, from: 'FROM secret_locations', hasChildren: false })),
+      .map((s) => ({
+        db: s.db,
+        from: 'FROM secret_locations',
+        convExpr: s.hasConv ? 'conversation_key' : "''",
+        hasChildren: false,
+      })),
   ];
   const anyChildren = activeStores.some((s) => s.hasChildren);
 
@@ -776,9 +862,9 @@ export function openV1TierSetSession(
       for (let i = 0; i < scanSources.length; i += 1) {
         const src = scanSources[i]!;
         const where = anyChildren && src.hasChildren ? 'parent_local_item_id IS NULL' : '';
-        for (const rows of streamRowidItemKeys(src.db, src.from, limit, where)) {
+        for (const rows of streamRowidItemKeys(src.db, src.from, src.convExpr, limit, where)) {
           for (const r of rows) {
-            const k = itemMapKey(r.provider, r.account_scope, r.provider_item_id);
+            const k = itemMapKey(r.provider, r.account_scope, r.provider_item_id, r.conv);
             if (seenKeys.has(k)) continue;
             seenKeys.add(k);
             yield loadOneItem(r, i);
@@ -793,11 +879,12 @@ export function openV1TierSetSession(
         for (const rows of streamRowidItemKeys(
           s.db,
           'FROM items',
+          s.convCol,
           limit,
           'parent_local_item_id IS NOT NULL',
         )) {
           for (const r of rows) {
-            const k = itemMapKey(r.provider, r.account_scope, r.provider_item_id);
+            const k = itemMapKey(r.provider, r.account_scope, r.provider_item_id, r.conv);
             if (seenKeys.has(k)) continue;
             seenKeys.add(k);
             yield loadOneItem(r, 0);

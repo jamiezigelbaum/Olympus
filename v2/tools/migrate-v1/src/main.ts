@@ -93,6 +93,7 @@ export async function migrateV1(options: MigrationOptions): Promise<MigrationRes
     });
     const snapshot = reader.readDataRoot(options.root, {
       carryVectors: true,
+      ...(options.v1Sources?.length ? { v1Sources: options.v1Sources } : {}),
       onReadPath: options.onV1Open,
     });
 
@@ -142,13 +143,19 @@ export async function migrateV1(options: MigrationOptions): Promise<MigrationRes
 async function runCli(): Promise<void> {
   const argv = procArgv.slice(2);
   const flags = new Map<string, string>();
+  const v1Sources: string[] = [];
   let verifyOnly = false;
   let copySignInsOnly = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
     if (arg === '--verify-only') verifyOnly = true;
     else if (arg === '--copy-sign-ins') copySignInsOnly = true;
-    else if (arg.startsWith('--') && argv[i + 1]) flags.set(arg, resolve(argv[++i]!));
+    else if (arg === '--v1-source' && argv[i + 1]) {
+      for (const s of argv[++i]!.split(',')) {
+        const trimmed = s.trim();
+        if (trimmed) v1Sources.push(trimmed);
+      }
+    } else if (arg.startsWith('--') && argv[i + 1]) flags.set(arg, resolve(argv[++i]!));
   }
   const home = homedir();
   const dataDirFlag = flags.get('--data-dir');
@@ -201,6 +208,7 @@ async function runCli(): Promise<void> {
     backupDir,
     limits,
     verifyOnly,
+    ...(v1Sources.length > 0 ? { v1Sources } : {}),
     modelsFile: flags.get('--models-file'),
     ownerConfigDir: flags.get('--owner-config-dir') ?? null,
     homeDir: home,

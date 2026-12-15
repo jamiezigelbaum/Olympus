@@ -239,7 +239,7 @@ export const MANAGE_OP_FIELDS: ManageOpFieldTable = Object.freeze({
   people: Object.freeze({
     requiresOp: true,
     ops: Object.freeze({
-      list: fieldSpec([], ['limit']),
+      list: fieldSpec([], ['limit', 'person', 'person_id'], [pair('person', 'person_id', false)]),
       rename: fieldSpec(
         ['display_name'],
         ['person', 'person_id', 'display_name'],
@@ -442,14 +442,18 @@ export function createToolTable(options: ToolTableOptions): readonly OlympusTool
       'Read exact verbatim text of items, a span, a chat, or filtered messages without a model, ' +
         'or send exact text to the owner. Use for exact quotes, transcripts, or a named chat, ' +
         'folder, sender, person, or date range without a topic query — never olympus_search. ' +
-        'Use order: "newest_first"|"oldest_first" and last_n (not limit); put source/folder/date ' +
-        'fields inside filter: { ... }. Not for browsing/counts (olympus_list) or synthesis (olympus_answer).',
+        'Provide exactly one of item_ids, span, conversation_id, or filter (never combine ' +
+        'conversation_id with filter — put conversation_id inside filter when combining with ' +
+        'person/date/source). Use order: "newest_first"|"oldest_first" and last_n (not limit). ' +
+        'Not for browsing/counts (olympus_list) or synthesis (olympus_answer).',
       obj<ReadInput>({
         item_ids: strArray(
-          `Item IDs to read verbatim (max ${lim('READ_MAX_ITEMS')}).`,
+          `Item IDs to read verbatim (max ${lim('READ_MAX_ITEMS')}; mutually exclusive with span, conversation_id, filter).`,
           lim('READ_MAX_ITEMS'),
         ),
-        conversation_id: str('Chat ID to read in order.'),
+        conversation_id: str(
+          'Unfiltered chat ID to read in order (mutually exclusive with filter; put conversation_id inside filter to filter a chat).',
+        ),
         last_n: int(
           `Recent messages (default ${lim('READ_DEFAULT_WINDOW_MESSAGES')}, ` +
             `max ${lim('READ_MAX_WINDOW_MESSAGES')}).`,

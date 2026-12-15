@@ -121,6 +121,30 @@ export const v1SubjectKey = (p: string, a: string, c: string, id: string): strin
     .update(JSON.stringify([p, a, c, id]))
     .digest('hex');
 
+/**
+ * Providers whose native `provider_item_id` is scoped per conversation rather than
+ * globally unique across an account (e.g. Telegram message IDs are per-chat).
+ */
+export const isConversationScopedV1Provider = (provider: string): boolean =>
+  provider === 'telegram';
+
+/**
+ * Maps a v1 `(provider, conv, provider_item_id)` to the canonical v2 `external_id`.
+ * Telegram v2 items use `<chat_id>:<msg_id>` (and `<chat_id>:<msg_id>#child:media`
+ * for migrated media children); checking before `#` avoids mistaking `#child:media`
+ * for an existing chat prefix.
+ */
+export function canonicalV1ExternalId(
+  provider: string,
+  conv: string,
+  providerItemId: string,
+): string {
+  if (!isConversationScopedV1Provider(provider) || !conv) return providerItemId;
+  const hashIdx = providerItemId.indexOf('#');
+  const head = hashIdx === -1 ? providerItemId : providerItemId.slice(0, hashIdx);
+  return head.includes(':') ? providerItemId : `${conv}:${providerItemId}`;
+}
+
 export interface MigratedChunk {
   readonly chunk_index: number;
   readonly start_char: number;

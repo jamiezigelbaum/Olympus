@@ -140,6 +140,7 @@ export interface ListResult {
   readonly conversations?: readonly ConversationCard[];
   readonly folders?: readonly FolderCard[];
   readonly counts?: readonly CountBucket[];
+  readonly counts_truncated?: boolean;
   readonly total_matching: TotalMatching;
   readonly exact_count?: number;
   readonly next_cursor: string | null;

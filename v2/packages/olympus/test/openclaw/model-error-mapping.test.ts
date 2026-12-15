@@ -80,4 +80,70 @@ describe('model_error HTTP 502 mapping', () => {
     expect(apiErr.status).toBe(502);
     expect(apiErr.message).toBe('tinfoil-qwen: HTTP 402 — out of credits');
   });
+
+  test('OpenClaw fixedMessages client preserves field-level bad_request detail while keeping fixed refusals for forbidden', async () => {
+    const badReqFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          ok: false,
+          error: {
+            code: 'bad_request',
+            message:
+              'Invalid read input: must provide exactly one of span, item_ids, conversation_id, filter',
+          },
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
+      )) as unknown as typeof fetch;
+
+    let badErr: unknown;
+    try {
+      await transportJson(
+        {
+          baseUrl: 'http://127.0.0.1:18760',
+          fetchFn: badReqFetch,
+          fixedMessages: REFUSAL_MESSAGES,
+          unavailableMessage: ENGINE_UNAVAILABLE_MESSAGE,
+        },
+        'POST',
+        '/v1/verbs/read',
+        { input: {} },
+      );
+    } catch (err) {
+      badErr = err;
+    }
+    expect(badErr instanceof EngineApiError).toBe(true);
+    expect((badErr as EngineApiError).code).toBe('bad_request');
+    expect((badErr as EngineApiError).message).toBe(
+      'Invalid read input: must provide exactly one of span, item_ids, conversation_id, filter',
+    );
+
+    const forbiddenFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          ok: false,
+          error: { code: 'forbidden', message: 'internal detail must not leak' },
+        }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } },
+      )) as unknown as typeof fetch;
+
+    let forbErr: unknown;
+    try {
+      await transportJson(
+        {
+          baseUrl: 'http://127.0.0.1:18760',
+          fetchFn: forbiddenFetch,
+          fixedMessages: REFUSAL_MESSAGES,
+          unavailableMessage: ENGINE_UNAVAILABLE_MESSAGE,
+        },
+        'POST',
+        '/v1/verbs/read',
+        { input: {} },
+      );
+    } catch (err) {
+      forbErr = err;
+    }
+    expect(forbErr instanceof EngineApiError).toBe(true);
+    expect((forbErr as EngineApiError).code).toBe('forbidden');
+    expect((forbErr as EngineApiError).message).toBe(REFUSAL_MESSAGES.forbidden);
+  });
 });

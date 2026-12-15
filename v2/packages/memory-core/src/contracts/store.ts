@@ -160,7 +160,13 @@ export interface Store {
     scope: ReadScope,
     filter: ItemFilter,
     groupBy?: ListGroupBy,
-  ): Promise<{ readonly exact_count: number; readonly buckets: readonly CountBucket[] }>;
+    options?: { readonly limit?: number; readonly cursor?: string },
+  ): Promise<{
+    readonly exact_count: number;
+    readonly buckets: readonly CountBucket[];
+    readonly truncated?: boolean;
+    readonly next_cursor?: string | null;
+  }>;
   getConversationWindow(
     scope: ReadScope,
     conversationId: string,

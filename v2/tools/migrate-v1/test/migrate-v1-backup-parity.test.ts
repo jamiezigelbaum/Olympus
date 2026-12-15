@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { join } from 'node:path';
 import {
   accountOriginalPath,
+  createElevatedReadScope,
   DEFAULT_LIMITS,
   LEVEL_PRIVATE,
   LEVEL_SECRET,
@@ -27,6 +28,7 @@ import {
   writeV1Ledger,
   writeV1OwnerConfig,
   writeV1People,
+  writeV1SecretLocations,
   writeV1Store,
 } from '../../../proving-ground/archive/v1-writer.ts';
 import { expect, test, withTempDir } from '../../../testkit.ts';
@@ -37,7 +39,14 @@ import {
   V1_VECTOR_MODEL_ID,
   V1_VECTOR_PROVIDER,
 } from '../src/write/v1-vector-facts.ts';
-import { BODY, TIMESTAMP, ledgerRow, storeRows, storeStem } from './reader-door-fixtures.ts';
+import {
+  BODY,
+  TIMESTAMP,
+  ledgerRow,
+  locationRow,
+  storeRows,
+  storeStem,
+} from './reader-door-fixtures.ts';
 
 function makePaths(dir: string) {
   const root = join(dir, 'v1');
@@ -826,6 +835,204 @@ test('Sparta regression: whole_account=false in file-source-scopes.json matches 
       expect(ingested.holds.pieces).toBe(true);
       expect(metaOnly.holds.pieces).toBe(false);
       expect(outside.holds.pieces).toBe(false);
+    } finally {
+      await store.close();
+    }
+  }));
+
+test('2.0.1 regression: Telegram migration preserves colliding per-chat message IDs, isolates tiers/secrets across chats, fixes parent links, and uses canonical chat:id external_ids', () =>
+  withTempDir('migrate-v1-telegram-4tuple-', async (tmp) => {
+    const p = makePaths(tmp);
+    const tgDir = join(p.root, 'sources', 'telegram.messages', '1', 'stores');
+    mkdirSync(tgDir, { recursive: true, mode: 0o700 });
+    const acct = 'telegram.acct1';
+    const chatA = '-1001577711241';
+    const chatB = '-1001688680296';
+
+    const makeItem = (
+      itemPk: number,
+      conv: string,
+      id: string,
+      text: string,
+      opts: {
+        parentLocalId?: string;
+        mimeType?: string;
+        trustTier?: string;
+        senderLabel?: string;
+      } = {},
+    ) => {
+      const hash = sha256Hex(text);
+      return {
+        item: {
+          item_pk: itemPk,
+          family: 'chat',
+          local_item_id: `${acct}:${conv}:${id}`,
+          parent_local_item_id: opts.parentLocalId ?? null,
+          provider: 'telegram',
+          account_scope: acct,
+          provider_conversation_id: conv,
+          provider_item_id: id,
+          title: conv === chatA ? 'Chat A' : 'Chat B',
+          mime_type: opts.mimeType ?? 'text/plain',
+          authored_at: TIMESTAMP,
+          fetched_at: TIMESTAMP,
+          indexed_at: TIMESTAMP,
+          content_hash: hash,
+          trust_tier: opts.trustTier ?? V1_TRUST[V1_DOMAINS.internal],
+          tombstoned: 0,
+          sync_run_id: `run-${itemPk}`,
+          sender_id: conv === chatA ? 'user-a' : 'user-b',
+          sender_label: opts.senderLabel ?? (conv === chatA ? 'Alice' : 'Kilgore Trout'),
+          sender_is_owner: 0,
+        },
+        chunk: {
+          chunk_pk: itemPk,
+          item_pk: itemPk,
+          chunk_index: 0,
+          bounded_text: text,
+          content_hash: hash,
+          indexed_at: TIMESTAMP,
+        },
+        syncRun: {
+          sync_run_id: `run-${itemPk}`,
+          corpus_id: `corpus-${itemPk}`,
+          connector_id: 'telegram',
+          status: 'completed',
+          started_at: TIMESTAMP,
+        },
+      };
+    };
+
+    const a98082 = makeItem(1, chatA, '98082', 'Chat A message 98082');
+    const b98082 = makeItem(2, chatB, '98082', 'Chat B message 98082');
+    const b98082Child = makeItem(3, chatB, '98082#child:media', 'Chat B photo caption', {
+      parentLocalId: `${acct}:${chatB}:98082`,
+      mimeType: 'image/jpeg',
+    });
+    const b98083 = makeItem(4, chatB, '98083', 'Chat B Kilgore message 98083');
+    const a98084 = makeItem(5, chatA, '98084', 'Chat A message 98084');
+    const b98084 = makeItem(6, chatB, '98084', 'Chat B message 98084 with override');
+
+    writeV1Store(join(tgDir, `${V1_DOMAINS.internal}.sqlite`), {
+      sync_runs: [
+        a98082.syncRun,
+        b98082.syncRun,
+        b98082Child.syncRun,
+        b98083.syncRun,
+        a98084.syncRun,
+        b98084.syncRun,
+      ],
+      items: [a98082.item, b98082.item, b98082Child.item, b98083.item, a98084.item, b98084.item],
+      chunks: [
+        a98082.chunk,
+        b98082.chunk,
+        b98082Child.chunk,
+        b98083.chunk,
+        a98084.chunk,
+        b98084.chunk,
+      ],
+    });
+
+    // Chat A has a Secret message 98083 (same numeric ID as Chat B's live Internal 98083!).
+    writeV1SecretLocations(join(tgDir, `${V1_DOMAINS.secureLocal}.secret-locations.sqlite`), {
+      secret_locations: [
+        locationRow({ id: '98083', account: acct, provider: 'telegram', conversation: chatA }, 0),
+      ],
+    });
+
+    const tgLedger = (conversation: string, id: string) => ({
+      ...ledgerRow({ id, account: acct, provider: 'telegram', conversation }),
+      family: 'chat',
+      stored_trust_domain: V1_DOMAINS.internal,
+      stored_trust_tier: V1_TRUST[V1_DOMAINS.internal],
+      routed: 1,
+    });
+
+    // Ledger has low tier for Chat B 98083 and a manual Confidential override ONLY for Chat B 98084.
+    writeV1Ledger(join(tgDir, `${V1_DOMAINS.secureLocal}.tier-ledger.sqlite`), {
+      tier_items: [
+        tgLedger(chatA, '98082'),
+        tgLedger(chatB, '98082'),
+        tgLedger(chatB, '98083'),
+        tgLedger(chatA, '98084'),
+        tgLedger(chatB, '98084'),
+      ],
+      tier_overrides: [
+        {
+          provider: 'telegram',
+          account_scope: acct,
+          conversation_key: chatB,
+          provider_item_id: '98084',
+          override_json: JSON.stringify({ kind: 'tier', tier: V1_TIERS.mid }),
+          set_at: TIMESTAMP,
+        },
+      ],
+    });
+
+    const res = await migrateV1({ ...p, limits: DEFAULT_LIMITS });
+    expect(res.exitCode).toBe(0);
+    expect(res.codes).toEqual([]);
+
+    const verify = await migrateV1({ ...p, limits: DEFAULT_LIMITS, verifyOnly: true });
+    expect(verify.exitCode).toBe(0);
+    expect(verify.codes).toEqual([]);
+
+    const store = await openStore(p.dataDir, {
+      limits: DEFAULT_LIMITS,
+      secretScreen: createSecretScreen(),
+    });
+    try {
+      const accts = await store.listAccounts({ source: 'telegram' });
+      expect(accts).toHaveLength(1);
+      const accountId = accts[0]!.id;
+      const extIds = [
+        `${chatA}:98082`,
+        `${chatB}:98082`,
+        `${chatB}:98082#child:media`,
+        `${chatA}:98083`,
+        `${chatB}:98083`,
+        `${chatA}:98084`,
+        `${chatB}:98084`,
+      ];
+      const inspected = await store.inspectImportedItems(
+        extIds.map((external_id) => ({
+          account_id: accountId,
+          source: 'telegram',
+          part: 'messages',
+          external_id,
+        })),
+      );
+      const [iA82, iB82, iB82Child, iA83, iB83, iA84, iB84] = inspected;
+      assert.ok(
+        iA82 && iB82 && iB82Child && iA83 && iB83 && iA84 && iB84,
+        'all 7 colliding Telegram items across both chats must exist under canonical chat:id keys',
+      );
+
+      // Secret isolation across chats sharing numeric ID 98083
+      expect(iA83.tier).toBe(LEVEL_SECRET);
+      expect(iA83.holds.text).toBe(false);
+      expect(iB83.tier).toBe(LEVEL_PRIVATE);
+      expect(iB83.holds.text).toBe(true);
+
+      // Manual tier override isolation across chats sharing numeric ID 98084
+      expect(iA84.tier).toBe(LEVEL_PRIVATE);
+      expect(iB84.tier).toBe(LEVEL_SECURE);
+
+      // Child parent_item_id points to Chat B's 98082 (same conversation), never Chat A's!
+      const scope = createElevatedReadScope({
+        maxLevel: LEVEL_SECURE,
+        callerId: 'test',
+        reason: 'verify telegram parent link',
+      });
+      const [itemB82, itemB82Child, itemB83] = await store.getItems(scope, [
+        iB82.item_id,
+        iB82Child.item_id,
+        iB83.item_id,
+      ]);
+      assert.ok(itemB82 && itemB82Child && itemB83);
+      expect(itemB82Child.parent_item_id).toBe(itemB82.id);
+      expect(itemB82Child.conversation_id).toBe(itemB82.conversation_id);
+      expect(itemB83.body_text).toBe('Chat B Kilgore message 98083');
     } finally {
       await store.close();
     }

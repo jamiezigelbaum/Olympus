@@ -556,22 +556,33 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
                 if (typeof t === 'object' && t && 'unref' in t) t.unref();
               });
             }
-            const [count, cov, convProbe, folderProbe] = await Promise.all([
-              postDeps.store.countItems(postDeps.elevatedScope, {
-                account_id: acct.id,
-              }),
-              postDeps.store.getCoverageStats(postDeps.elevatedScope, {
-                account_id: acct.id,
-              }),
-              postDeps.store.listConversations(postDeps.elevatedScope, {
-                filter: { account_id: acct.id },
-                limit: 1,
-              }),
-              postDeps.store.listFolders(postDeps.elevatedScope, {
-                filter: { account_id: acct.id },
-                limit: 1,
-              }),
-            ]);
+            const [count, cov, convProbe, folderProbe, oldestProbe, newestProbe] =
+              await Promise.all([
+                postDeps.store.countItems(postDeps.elevatedScope, {
+                  account_id: acct.id,
+                }),
+                postDeps.store.getCoverageStats(postDeps.elevatedScope, {
+                  account_id: acct.id,
+                }),
+                postDeps.store.listConversations(postDeps.elevatedScope, {
+                  filter: { account_id: acct.id },
+                  limit: 1,
+                }),
+                postDeps.store.listFolders(postDeps.elevatedScope, {
+                  filter: { account_id: acct.id },
+                  limit: 1,
+                }),
+                postDeps.store.listItems(postDeps.elevatedScope, {
+                  filter: { account_id: acct.id },
+                  sort: 'oldest_authored',
+                  limit: 1,
+                }),
+                postDeps.store.listItems(postDeps.elevatedScope, {
+                  filter: { account_id: acct.id },
+                  sort: 'newest_authored',
+                  limit: 1,
+                }),
+              ]);
             entries.push({
               account_id: acct.id,
               source: acct.source,
@@ -583,6 +594,8 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
               pending_extract: cov.pending_extract_count,
               pending_judge: cov.pending_judge_count,
               parked_failures: cov.parked_failure_count,
+              oldest_authored_at: oldestProbe.items[0]?.authored_at ?? null,
+              newest_authored_at: newestProbe.items[0]?.authored_at ?? null,
               has_conversations: convProbe.conversations.length > 0,
               has_folders: folderProbe.folders.length > 0,
             });
@@ -638,6 +651,8 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
                   pending_extract: prev?.pending_extract ?? 0,
                   pending_judge: prev?.pending_judge ?? 0,
                   parked_failures: prev?.parked_failures ?? 0,
+                  oldest_authored_at: prev?.oldest_authored_at ?? null,
+                  newest_authored_at: prev?.newest_authored_at ?? null,
                 };
               });
               scheduleSourcesRefresh();

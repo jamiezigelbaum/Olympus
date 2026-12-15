@@ -874,7 +874,7 @@ func countUnrecognizedHelperFiles(stateDir string) (int, error) {
 		}
 	}
 	rec(forEachRootEntry(stateRoot, func(name string, info os.FileInfo) error {
-		if !((isRealDir(info) && name == spoolDirName) || (isRegular(info) && isKnownRootFile(name))) {
+		if !((isRealDir(info) && (name == spoolDirName || name == "v1-originals")) || (isRegular(info) && isKnownRootFile(name))) {
 			count++
 		}
 		return nil

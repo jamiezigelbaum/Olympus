@@ -39,6 +39,7 @@ export type MigrationOptions = {
   readonly backupDir: string;
   readonly limits: Limits;
   readonly verifyOnly?: boolean;
+  readonly v1Sources?: readonly string[];
   readonly modelsFile?: string;
   readonly shippedModelsFile?: string;
   readonly ownerConfigDir?: string | null;

@@ -63,6 +63,33 @@ export function createPeopleExecutor(deps: PeopleExecutorDeps): ManageExecutor {
     readonly total: number;
   } | null = null;
 
+  function buildPersonEntry(
+    full: NonNullable<Awaited<ReturnType<Store['getPersonWithIdentities']>>>,
+    itemCount: number,
+  ): PersonListEntry {
+    const sourceSet = new Set<string>();
+    const identities: PersonIdentitySummary[] = [];
+    for (const id of full.identities) {
+      if (id.source) sourceSet.add(id.source);
+      if (identities.length < MAX_IDENTITIES_PER_PERSON) {
+        identities.push({
+          kind: id.kind,
+          value: id.value_norm,
+          display_name: id.display_name,
+          source: id.source,
+        });
+      }
+    }
+    return {
+      person_id: full.person.id,
+      display_name: full.person.display_name,
+      is_owner: full.person.is_owner,
+      item_count: itemCount,
+      sources: [...sourceSet].sort(),
+      identities,
+    };
+  }
+
   async function handleList(op: ManagePeopleOp, tap: TapProof): Promise<ManageExecution> {
     const maxLimit = Math.min(deps.limits.LIST_MAX_LIMIT, deps.limits.STORE_PAGE_ROWS);
     const limit = op.limit ?? Math.min(deps.limits.LIST_DEFAULT_LIMIT, maxLimit);
@@ -70,6 +97,19 @@ export function createPeopleExecutor(deps: PeopleExecutorDeps): ManageExecutor {
       throw new EngineApiError('bad_request', `limit must be an integer between 1 and ${maxLimit}`);
     }
     if (tap === 'check') return { status: 'no_tap_needed' };
+
+    if (typeof op.person_id === 'string' && op.person_id.trim()) {
+      const full = await deps.store.getPersonWithIdentities(op.person_id.trim());
+      if (!full) {
+        return settledPeople('Found 0 person record(s).', { people: [], total_people: 0 });
+      }
+      const counted = await deps.store.countItems(deps.readScope, { person: full.person.id });
+      const entry = buildPersonEntry(full, counted.exact_count);
+      return settledPeople('Found 1 person record(s).', {
+        people: [entry],
+        total_people: 1,
+      });
+    }
 
     const now = Date.now();
     if (listCache && listCache.limit >= limit && now - listCache.at < PEOPLE_LIST_CACHE_TTL_MS) {
@@ -86,27 +126,7 @@ export function createPeopleExecutor(deps: PeopleExecutorDeps): ManageExecutor {
     for (const b of top) {
       const full = await deps.store.getPersonWithIdentities(b.key);
       if (!full) continue;
-      const sourceSet = new Set<string>();
-      const identities: PersonIdentitySummary[] = [];
-      for (const id of full.identities) {
-        if (id.source) sourceSet.add(id.source);
-        if (identities.length < MAX_IDENTITIES_PER_PERSON) {
-          identities.push({
-            kind: id.kind,
-            value: id.value_norm,
-            display_name: id.display_name,
-            source: id.source,
-          });
-        }
-      }
-      people.push({
-        person_id: full.person.id,
-        display_name: full.person.display_name,
-        is_owner: full.person.is_owner,
-        item_count: b.count,
-        sources: [...sourceSet].sort(),
-        identities,
-      });
+      people.push(buildPersonEntry(full, b.count));
     }
     if (people.length > 0) {
       listCache = { at: now, limit, people, total: counted.buckets.length };

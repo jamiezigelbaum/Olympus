@@ -43,6 +43,7 @@ import {
   buildMigratedChunks,
   buildSecretItem,
   buildSenderFact,
+  canonicalV1ExternalId,
   choosePrimaryCopy,
   collectItemLevelRecords,
   inferConvKind,
@@ -328,6 +329,7 @@ function* readTierSetBatches(
         row?.provider_item_id ?? sec!.provider_item_id,
       ];
       const conv = row?.conv ?? sec?.conversation_key ?? '';
+      const canonicalItemId = canonicalV1ExternalId(provider, conv, itemId);
       const locator = row ? row.locator_uri : (sec?.locator ?? null);
       const authoredMs = row ? parseMs(row.authored_at) : null;
       const savedAt = row
@@ -430,7 +432,7 @@ function* readTierSetBatches(
         return {
           item: {
             part,
-            external_id: itemId,
+            external_id: canonicalItemId,
             ...(parentExternalId ? { parent_external_id: parentExternalId } : {}),
             conversation_external_id: conv || null,
             ...(outIds.length ? { folder_external_ids: outIds } : {}),
@@ -465,7 +467,12 @@ function* readTierSetBatches(
       const emitted = (
         {
           secret_tombstone: () => ({
-            item: buildSecretItem({ externalId: itemId, part, authoredAt: authoredMs, savedAt }),
+            item: buildSecretItem({
+              externalId: canonicalItemId,
+              part,
+              authoredAt: authoredMs,
+              savedAt,
+            }),
             folders: [] as MigratedFolder[],
             conv: null as NormalizedConversation | null,
           }),
@@ -502,7 +509,7 @@ function* readTierSetBatches(
         ? [...new Set(allCopies.map((c) => c.domain))]
         : (['secure_local'] as const);
       const settlement: MigratedItemSettlement = {
-        external_id: itemId,
+        external_id: canonicalItemId,
         tier: resolveV1YieldLevel(yieldRow.levelRule, resolved.tier),
         tier_source: resolved.tierSource,
         rejudge_pending: yieldRow.carryRejudge && resolved.rejudgePending,

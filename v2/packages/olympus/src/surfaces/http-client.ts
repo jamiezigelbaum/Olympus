@@ -143,7 +143,11 @@ function throwFixedError(
   if (code === 'engine_unavailable') {
     throw new EngineUnavailableError(undefined, unavailableMessage ?? messages.engine_unavailable);
   }
-  throw new EngineApiError({ code, status, message: messages[code] });
+  // bad_request carries safe field/schema validation messages (no user content);
+  // preserve them so agents can correct invalid tool arguments on the next turn.
+  const rawMessage = typeof errObj?.message === 'string' ? errObj.message.trim() : '';
+  const message = code === 'bad_request' && rawMessage.length > 0 ? rawMessage : messages[code];
+  throw new EngineApiError({ code, status, message });
 }
 
 export async function transportJson<T>(
