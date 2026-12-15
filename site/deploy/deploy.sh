@@ -86,6 +86,12 @@ if ! bun "$SITE_DIR/../scripts/sign-release-manifest.ts" --check; then
   echo "Refusing to publish: sign the installers with bun scripts/sign-release-manifest.ts site/install.sh (and site/install-linux.sh)." >&2
   exit 1
 fi
+# The CSP allows inline scripts only by hash. A scene edited without its hash
+# renders as an empty card on the live site (15 Dec 2026).
+if ! (cd "$SITE_DIR/.." && bun test test/site-csp.test.ts); then
+  echo "Refusing to publish: update the script-src hashes in site/deploy/Caddyfile.site and reload Caddy on the host." >&2
+  exit 1
+fi
 
 SSH_CMD="ssh -i $KEY -o IdentitiesOnly=yes -o BatchMode=yes"
 echo "Publishing $SITE_DIR to $TARGET:$REMOTE_DIR"
