@@ -1,8 +1,6 @@
 # Contributing to Olympus
 
-Development and release packaging use Bun. The CLI and worker service run
-through the Bun shebang or an absolute Bun executable resolved by the managed
-installation; repository scripts must not assume a version-pinned runtime path.
+Olympus 2.0 is built with TypeScript and Bun (`1.4.5`, pinned in `.bun-version` and `v2/.bun-version`).
 
 Olympus is open source under the [MIT License](LICENSE) and is published by
 Open Coordination Unlimited, Inc. Explore everything, run it, break it, and
@@ -13,13 +11,21 @@ tell us how it went.
 1. Fork the repository.
 2. Branch, make your change, sign off each commit (`git commit -s`), and open
    a pull request.
-3. The maintainer reviews and merges. There is no direct push access —
+3. Run the verification checks locally before pushing:
+   ```bash
+   bun run typecheck
+   bun run build:plugin
+   bun run test:connect-relay
+   bun run test:exchange
+   (cd v2 && bun run format:check && bun run typecheck && bun run check:boundaries && bun run test:bun)
+   ```
+4. The maintainer reviews and merges. There is no direct push access —
    every change lands through a PR.
 
 Adding a new source connector? Start with
-[docs/CREATE_CONNECTOR.md](docs/CREATE_CONNECTOR.md): it walks the frozen
-contracts, corpus definition, store mount, scheduler tasks, request budget, and
-tests, with copyable templates in `docs/connector-templates/`.
+[v2/docs/USER_CONNECTOR_KIT.md](v2/docs/USER_CONNECTOR_KIT.md) and the built-in
+connectors under `v2/connectors/`. Every package and connector change must keep
+`cd v2 && bun run check:boundaries` at 0 breaches.
 
 Bug reports and rough edges are as valuable as patches — open an issue
 with what you saw, what you expected, and (if it's the install/onboarding
@@ -31,17 +37,16 @@ flow) what your agent said.
   pre-publication history holds personal data and lives only in the private
   `olympus-archived` repository. Never push `archive/*` tags, `--mirror`,
   `--all` or any old-history branch to this repository, and never make
-  `olympus-archived` public. The details are in the
-  [public flip runbook](docs/ops/PUBLIC_FLIP_RUNBOOK.md).
-- **Keep the plugin bundle tree-shakeable.** `dist/` is committed. In modules
-  reachable from `src/native-plugin.ts`, a class-field initializer
-  (`private x = new Map()`) counts as a side effect for bun's bundler, so it
-  pulls the whole module graph (including `bun:sqlite` stores) into
-  `dist/index.js`. Declare the field optional and initialize it lazily
-  (`(this.x ??= new Map())`). After a rebuild, an unexplained jump of thousands
-  of lines in the `dist/index.js` diff means tree-shaking broke; confirm by
-  rebuilding with the suspect file reverted.
-  `test/plugin-bundle-no-bun-sqlite.test.ts` catches only the `bun:sqlite` case.
+  `olympus-archived` public.
+- **Keep `v2/` boundaries at 0 breaches.** `v2/scripts/check-boundaries.ts`
+  enforces strict package dependency walls, `/v1`-only surface isolation,
+  no-network extraction sandboxing, and named limits. Fix violations in code —
+  never weaken the boundary checker.
+- **Keep the OpenClaw plugin bundle thin.** `bun run build:plugin` bundles
+  `v2/packages/olympus/src/surfaces/openclaw/plugin.ts` into `dist/index.js`
+  and checks parity with root `openclaw.plugin.json` and `skills/olympus/SKILL.md`.
+  The OpenClaw plugin must remain a thin `/v1` HTTP client with zero top-level
+  `await` and zero direct database imports.
 
 ## Contribution terms
 

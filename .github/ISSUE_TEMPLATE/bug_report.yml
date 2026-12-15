@@ -13,6 +13,7 @@ body:
       options:
         - Mac (Apple silicon)
         - Omarchy (Linux)
+        - Ubuntu 24.04 (Linux)
         - Other
     validations:
       required: true
@@ -21,7 +22,7 @@ body:
     attributes:
       label: Olympus version
       description: Run `olympus --version` in a terminal.
-      placeholder: 1.0.0
+      placeholder: 2.0.0
     validations:
       required: true
   - type: dropdown
@@ -53,5 +54,5 @@ body:
     id: status
     attributes:
       label: Engine status
-      description: The output of `olympus engine status`, if relevant. Check it before pasting.
+      description: The output of `olympus status --json` or `olympus doctor --json`, if relevant. Check it before pasting.
       render: json

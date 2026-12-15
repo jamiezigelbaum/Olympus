@@ -32,7 +32,7 @@ case "${1:-}" in
     shift
     exec "$BUN_BIN" "$ROOT_DIR/v2/packages/olympus/src/engine/main.ts" "$@"
     ;;
-  mcp)
+  mcp|serve)
     shift
     exec "$BUN_BIN" "$ROOT_DIR/v2/packages/olympus/src/surfaces/mcp/server.ts" "$@"
     ;;
