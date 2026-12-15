@@ -19,6 +19,7 @@ import {
 export const TRUST_LABELS: Readonly<Record<MC.ModelTrustKind, string>> = Object.freeze({
   local: 'on this computer',
   sealed_hardware: 'sealed hardware, checked by Olympus on each connection',
+  owner_server: 'your server',
   provider_promise: "the provider's promise",
 });
 
@@ -78,6 +79,7 @@ export interface ModelsRegistry {
 export interface RegistryBuildOptions {
   readonly photoSearchEnabled?: boolean;
   readonly allowedProviders?: ReadonlySet<string>;
+  readonly localFirst?: boolean;
 }
 
 export interface LoadModelsOptions extends RegistryBuildOptions {
@@ -91,6 +93,10 @@ export class ModelsConfigError extends Error {
 
 function fail(msg: string): never {
   throw new ModelsConfigError(msg);
+}
+
+export function displayModelName(spec: MC.ModelSpec, resolvedModelId?: string): string {
+  return resolvedModelId?.trim() || spec.provider_model_id;
 }
 
 export function selectJobAssignment(
@@ -117,21 +123,35 @@ export function selectJobAssignment(
       job,
       chain,
       active: first,
+      resolved_model_id: first.provider_model_id,
       reason: `${prefix}First configured (${first.trust_label})`,
     };
   }
   const skipped: string[] = [];
   for (const s of chain) {
     const st = avail[s.short_name];
+    const name = displayModelName(s, st?.resolved_model_id);
     if (st?.available) {
       const p = skipped.length > 0 ? `Skipped ${skipped.join('; ')}; using ` : 'Reachable: ';
-      return { job, chain, active: s, reason: `${prefix}${p}${s.short_name} (${s.trust_label})` };
+      return {
+        job,
+        chain,
+        active: s,
+        resolved_model_id: name,
+        reason: `${prefix}${p}${name} (${s.trust_label})`,
+      };
     }
     if (st === undefined) {
       const p = skipped.length > 0 ? `Skipped ${skipped.join('; ')}; configured ` : 'Configured: ';
-      return { job, chain, active: s, reason: `${prefix}${p}${s.short_name} (${s.trust_label})` };
+      return {
+        job,
+        chain,
+        active: s,
+        resolved_model_id: name,
+        reason: `${prefix}${p}${name} (${s.trust_label})`,
+      };
     }
-    skipped.push(`${s.short_name} (${st.reason ?? 'unavailable'})`);
+    skipped.push(`${name} (${st.reason ?? 'unavailable'})`);
   }
   return { job, chain, active: null, reason: `${prefix}No reachable model: ${skipped.join('; ')}` };
 }
@@ -314,8 +334,15 @@ export function buildModelsRegistry(
       }
       specs.push(spec);
     }
-    jobs[job] = specs;
-    jobShortNames[job] = specs.map((s) => s.short_name);
+    const orderedSpecs =
+      options.localFirst === true && (job === 'answer' || job === 'sort')
+        ? [
+            ...specs.filter((s) => s.trust_kind === 'local'),
+            ...specs.filter((s) => s.trust_kind !== 'local'),
+          ]
+        : specs;
+    jobs[job] = orderedSpecs;
+    jobShortNames[job] = orderedSpecs.map((s) => s.short_name);
   }
 
   const rawCalVal = overrides.job_calibration ?? defaultsRaw.job_calibration;

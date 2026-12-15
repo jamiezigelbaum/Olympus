@@ -187,15 +187,23 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
     const health = deps.getHealth();
     const statusParts = deps.getStatusParts();
     const gateCaller = requireGateCaller(caller);
-    const [sources, gateNeeds, spending, downloading_models, estimated_remaining_ms, qs] =
-      await Promise.all([
-        statusParts.sources(),
-        deps.getGate().needsYou(gateCaller),
-        statusParts.spending(),
-        statusParts.downloadingModels(),
-        statusParts.estimatedRemainingMs(),
-        deps.queue.status(),
-      ]);
+    const [
+      sources,
+      gateNeeds,
+      spending,
+      downloading_models,
+      estimated_remaining_ms,
+      qs,
+      model_config,
+    ] = await Promise.all([
+      statusParts.sources(),
+      deps.getGate().needsYou(gateCaller),
+      statusParts.spending(),
+      statusParts.downloadingModels(),
+      statusParts.estimatedRemainingMs(),
+      deps.queue.status(),
+      statusParts.modelConfig ? statusParts.modelConfig() : Promise.resolve(undefined),
+    ]);
     const needs_you = [...gateNeeds];
     const seenReconnect = new Set(
       needs_you.filter((n) => n.kind === 'reconnect_source').map((n) => n.target_id),
@@ -285,6 +293,7 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
       },
       spending,
       models: deps.models.listJobAssignments(),
+      ...(model_config ? { model_config } : {}),
       limits: deps.limits.entries,
       ...(deps.limits.unapprovedRaises.length > 0
         ? { unapproved_limit_raises: deps.limits.unapprovedRaises }

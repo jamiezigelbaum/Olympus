@@ -28,7 +28,7 @@
       const P = O.page($("shake"), { header: ["Sources", "Indexed on your computer"] });
       const S = P.sheet;
       // Two ledger columns (sheet coordinates); the eighth slot is Build your own, its box left open.
-      const NAMES = ["Gmail", "Google Drive", "Dropbox", "Your files", "Evernote", "Telegram", "WhatsApp", "Messages", "X bookmarks", "Readwise", "Exports"];
+      const NAMES = ["Gmail", "Google Drive", "Dropbox", "Telegram", "WhatsApp", "X bookmarks", "Readwise"];
       const TICK = '<svg viewBox="0 0 46 46"><path d="M6 25 L18 37 L41 8" pathLength="1" /></svg>';
       const rows = NAMES.map((n, i) => {
         const r = O.make("div", "s03-row", S, `${TICK}<div class="rule"></div><div class="name">${n}</div>`);

@@ -773,6 +773,85 @@ export const DASHBOARD_APP_JS = `(function () {
     });
   });
 
+  document.addEventListener('submit', function (ev) {
+    var form = ev.target && ev.target.closest ? ev.target.closest('[data-model-key-form]') : null;
+    if (!form) return;
+    ev.preventDefault();
+    var provider = form.getAttribute('data-model-key-form') || '';
+    var keyInput = form.querySelector('input[name="api_key"]');
+    var apiKey = keyInput ? (keyInput.value || '').trim() : '';
+    var msgEl = form.querySelector('.actmsg');
+    if (!provider || !apiKey) {
+      setMsg(msgEl, 'Paste an API key first.', 'error');
+      return;
+    }
+    var submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+    setMsg(msgEl, 'Saving key…', '');
+    postJson('/dashboard/api/sign-in/secret', {
+      kind: 'model_provider_key',
+      provider: provider,
+      api_key: apiKey,
+    }).then(function (res) {
+      if (submitBtn) submitBtn.disabled = false;
+      if (handleErrorRedirect(res)) return;
+      if (!res.ok) {
+        setMsg(msgEl, (res.data && res.data.error && res.data.error.message) || 'Save failed', 'error');
+        return;
+      }
+      if (keyInput) keyInput.value = '';
+      setMsg(msgEl, 'Saved. Updating models…', 'ok');
+      window.setTimeout(function () { window.location.reload(); }, 500);
+    });
+  });
+
+  document.addEventListener('click', function (ev) {
+    var clearBtn = ev.target && ev.target.closest ? ev.target.closest('[data-clear-model-key]') : null;
+    if (clearBtn) {
+      var provider = clearBtn.getAttribute('data-clear-model-key') || '';
+      var form = clearBtn.closest('[data-model-key-form]');
+      var msgEl = form ? form.querySelector('.actmsg') : null;
+      if (!provider) return;
+      clearBtn.disabled = true;
+      setMsg(msgEl, 'Clearing key…', '');
+      postJson('/dashboard/api/sign-in/secret', {
+        kind: 'model_provider_key',
+        provider: provider,
+        api_key: '',
+      }).then(function (res) {
+        clearBtn.disabled = false;
+        if (handleErrorRedirect(res)) return;
+        if (!res.ok) {
+          setMsg(msgEl, (res.data && res.data.error && res.data.error.message) || 'Clear failed', 'error');
+          return;
+        }
+        setMsg(msgEl, 'Key removed.', 'ok');
+        window.setTimeout(function () { window.location.reload(); }, 500);
+      });
+      return;
+    }
+    var toggleBtn = ev.target && ev.target.closest ? ev.target.closest('[data-local-first-toggle]') : null;
+    if (toggleBtn) {
+      var nextVal = toggleBtn.getAttribute('data-local-first-toggle') === 'true';
+      var msgEl2 = document.querySelector('[data-local-first-msg]');
+      toggleBtn.disabled = true;
+      setMsg(msgEl2, 'Updating preference…', '');
+      postJson('/dashboard/api/sign-in/secret', {
+        kind: 'model_preference',
+        local_first: nextVal,
+      }).then(function (res) {
+        toggleBtn.disabled = false;
+        if (handleErrorRedirect(res)) return;
+        if (!res.ok) {
+          setMsg(msgEl2, (res.data && res.data.error && res.data.error.message) || 'Update failed', 'error');
+          return;
+        }
+        setMsg(msgEl2, nextVal ? 'Local-first enabled.' : 'Default model order restored.', 'ok');
+        window.setTimeout(function () { window.location.reload(); }, 500);
+      });
+    }
+  });
+
   // Download original binary button
   document.addEventListener('click', function (ev) {
     var btn = ev.target && ev.target.closest ? ev.target.closest('[data-download-original]') : null;

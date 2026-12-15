@@ -19,10 +19,26 @@ function doctorCheckTitle(name: string): string {
   return map[name] ?? name.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
 }
 
-function modelTrustClass(trustKind: string | undefined, hasActive: boolean): string {
-  if (!hasActive) return 'pill warn';
-  if (trustKind === 'local' || trustKind === 'sealed_hardware') return 'pill good';
-  return 'pill';
+function modelTrustDisplay(active: StatusResponse['models'][number]['active']): {
+  readonly label: string;
+  readonly cls: string;
+} {
+  if (!active) return { label: 'Not configured', cls: 'pill warn' };
+  if (active.provider === 'server' || active.trust_kind === 'owner_server') {
+    return { label: 'your server', cls: 'pill good' };
+  }
+  if (active.trust_kind === 'local') {
+    return { label: 'on this computer', cls: 'pill good' };
+  }
+  if (active.trust_kind === 'sealed_hardware') {
+    return { label: 'sealed hardware', cls: 'pill good' };
+  }
+  return { label: active.trust_label, cls: 'pill' };
+}
+
+function modelActiveLabel(m: StatusResponse['models'][number]): string {
+  if (!m.active) return 'None';
+  return m.resolved_model_id?.trim() || m.active.provider_model_id;
 }
 
 export function renderAdvancedScreen(input: {
@@ -30,14 +46,41 @@ export function renderAdvancedScreen(input: {
   readonly doctorChecks: readonly DoctorCheck[];
 }): string {
   const modelRows = input.status.models
-    .map(
-      (m) => `<tr>
+    .map((m) => {
+      const trust = modelTrustDisplay(m.active);
+      return `<tr>
         <td class="nowrap"><b>${escapeHtml(m.job)}</b></td>
-        <td><code>${escapeHtml(m.active?.short_name ?? 'None')}</code></td>
-        <td class="nowrap"><span class="${modelTrustClass(m.active?.trust_kind, Boolean(m.active))}">${escapeHtml(m.active?.trust_label ?? 'Not configured')}</span></td>
+        <td><code>${escapeHtml(modelActiveLabel(m))}</code></td>
+        <td class="nowrap"><span class="${trust.cls}">${escapeHtml(trust.label)}</span></td>
         <td style="color:var(--t2)">${escapeHtml(m.reason || 'Configured in models.yaml')}</td>
-      </tr>`,
-    )
+      </tr>`;
+    })
+    .join('');
+
+  const mc = input.status.model_config;
+  const localFirstChecked = mc?.local_first === true;
+  const providerKeyRows = (mc?.providers ?? [])
+    .map((p, idx) => {
+      const divider = idx > 0 ? ' style="border-top:1px solid var(--line);padding-top:14px"' : '';
+      const helpLink = p.help_url
+        ? `<a class="pnote" style="margin:0;color:var(--link)" href="${escapeHtml(p.help_url)}" target="_blank" rel="noopener noreferrer">Get a ${escapeHtml(p.display_name)} key &rarr;</a>`
+        : '';
+      const placeholder = p.configured
+        ? `Paste new ${p.display_name} API key to replace`
+        : `Paste ${p.display_name} API key`;
+      return `<div${divider}>
+          <div class="rowform" style="justify-content:space-between;margin-bottom:6px">
+            <span><b>${escapeHtml(p.display_name)}</b> <span class="pill${p.configured ? ' good' : ''}">${p.configured ? 'Configured' : 'Not set'}</span> <span class="pnote" style="margin-left:6px">${escapeHtml(p.trust_label)}</span></span>
+            ${helpLink}
+          </div>
+          <form class="rowform" data-model-key-form="${escapeHtml(p.id)}">
+            <input type="password" name="api_key" placeholder="${escapeHtml(placeholder)}" style="flex:1 1 260px" autocomplete="new-password">
+            <button class="btn sm${idx === 0 ? ' primary' : ''}" type="submit">Save key</button>
+            ${p.configured ? `<button class="btn sm danger" type="button" data-clear-model-key="${escapeHtml(p.id)}">Clear</button>` : ''}
+            <span class="actmsg" role="status"></span>
+          </form>
+        </div>`;
+    })
     .join('');
 
   const doctorRows = input.doctorChecks
@@ -112,12 +155,34 @@ export function renderAdvancedScreen(input: {
     <h1 class="ptitle">Advanced</h1>
     <p class="pintro">System internals, model assignments, diagnostics, spending, limits, and custom OAuth apps.</p>
 
-    <h2 class="sect" id="models">Models (read-only)</h2>
-    <p class="pnote">Managed via <code>models.yaml</code> or by asking your agent.</p>
+    <h2 class="sect" id="models">Models</h2>
+    <p class="pnote">Managed below, via <code>models.yaml</code>, or by asking your agent.</p>
     <table class="dtable">
       <thead><tr><th>Job</th><th>Active model</th><th>Trust</th><th>Why</th></tr></thead>
       <tbody>${modelRows}</tbody>
     </table>
+
+    <div class="panel" style="margin-top:14px">
+      <div class="rowform" style="justify-content:space-between;align-items:center">
+        <div>
+          <div style="font-weight:600">Your computer answers first</div>
+          <div class="pnote" style="margin:2px 0 0">Prefer built-in on-device models ahead of remote models for sorting and answers.</div>
+        </div>
+        <div class="rowform">
+          <button class="btn sm${localFirstChecked ? ' primary' : ''}" type="button" data-local-first-toggle="${localFirstChecked ? 'false' : 'true'}">${localFirstChecked ? 'On — switch to default order' : 'Turn on local-first'}</button>
+          <span class="actmsg" data-local-first-msg role="status"></span>
+        </div>
+      </div>
+    </div>
+
+    ${
+      providerKeyRows
+        ? `<h2 class="sect" id="model-keys">Model provider keys</h2>
+    <div class="panel">
+      <div style="display:flex;flex-direction:column;gap:14px">${providerKeyRows}</div>
+    </div>`
+        : ''
+    }
 
     <h2 class="sect" id="doctor">System health</h2>
     <div class="srows">${doctorRows || '<div class="srow nodot"><div class="smain"><div class="sline">No doctor checks returned.</div></div></div>'}</div>

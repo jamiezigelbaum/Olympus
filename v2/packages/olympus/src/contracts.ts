@@ -35,6 +35,7 @@ import type {
   ManageResult,
   NeedsYouItem,
   SignInSecretRequest,
+  StatusModelConfig,
   StatusSourceEntry,
   StatusSpendingEntry,
 } from './engine/api-types.ts';
@@ -200,6 +201,7 @@ export interface StatusParts {
   spending(): Promise<readonly StatusSpendingEntry[]>;
   downloadingModels(): Promise<number>;
   estimatedRemainingMs(): Promise<number | null>;
+  modelConfig?(): Promise<StatusModelConfig>;
 }
 
 export interface SignInOpenInput {

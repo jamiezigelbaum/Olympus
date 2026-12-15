@@ -3,12 +3,14 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 import {
   createLocalProvider,
   createModelRouter,
+  createServerProvider,
   downloadPinnedRuntimeArtifact,
   loadModelsRegistry,
   LocalRunnerSupervisor,
@@ -286,5 +288,70 @@ jobs:
         await sup.stopAll();
       }
     });
+  });
+
+  test('server provider resolves actual backendModel from /models and uses your server trust label', async () => {
+    const srv = createServer((req, res) => {
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            object: 'list',
+            data: [
+              {
+                id: 'router/default-chat',
+                metadata: { backendModel: 'qwen4-35b-a3b-text' },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    try {
+      const yaml = `
+models:
+  my-server-chat:
+    provider: server
+    provider_model_id: router/default-chat
+    trust_kind: owner_server
+    trust_label: "${TRUST_LABELS.owner_server}"
+    context_window: 32768
+    capabilities:
+      structured_output: true
+jobs:
+  sort: [my-server-chat]
+  answer: [my-server-chat]
+  embed: []
+  rerank: []
+  transcribe: []
+  see: []
+`;
+      const reg = parseModelsYaml(yaml);
+      const router = createModelRouter({
+        registry: reg,
+        providers: [
+          createServerProvider({
+            baseUrl: `http://127.0.0.1:${port}/v1`,
+            limits: DEFAULT_LIMITS,
+          }),
+        ],
+        limits: DEFAULT_LIMITS,
+      });
+      const assignments = await router.refreshAssignments();
+      const sortAssign = assignments.find((a) => a.job === 'sort');
+      expect(sortAssign?.active?.trust_kind).toBe('owner_server');
+      expect(sortAssign?.active?.trust_label).toBe('your server');
+      expect(sortAssign?.resolved_model_id).toBe('qwen4-35b-a3b-text');
+      expect(sortAssign?.reason).toContain('qwen4-35b-a3b-text');
+      expect(sortAssign?.reason).not.toContain('my-server-chat');
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
   });
 });

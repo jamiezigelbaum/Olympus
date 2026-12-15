@@ -25,9 +25,12 @@ const UNVERIFIED_SEALED_PREFIX_RE = /^(?:tee|e2ee)[-_]/i;
 
 export const veniceDescriptor: ProviderDescriptor = {
   providerId: 'venice',
+  displayName: 'Venice',
+  apiKeyEnvVar: 'VENICE_API_KEY',
   trustKind: 'provider_promise',
   trustLabel: "the provider's promise",
   billed: true,
+  billingUrl: 'https://venice.ai',
   supportedJobs: VENICE_JOBS,
   admitModel(spec) {
     if (spec.quirks && Object.hasOwn(spec.quirks, 'venice_mode')) {

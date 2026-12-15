@@ -33,7 +33,7 @@ interface TransportProvider extends MC.ModelProvider {
 }
 
 type PreflightOut =
-  | { ok: true; verifiedTrustKind: MC.ModelTrustKind }
+  | { ok: true; verifiedTrustKind: MC.ModelTrustKind; resolvedModelId?: string }
   | { ok: false; cancelled: true }
   | {
       ok: false;
@@ -221,10 +221,15 @@ export function createTransportProvider(
     spec: MC.ModelSpec,
     verified: MC.ModelTrustKind,
     atMs: number,
+    resolvedModelId?: string,
   ): PreflightOut {
     if (verified !== spec.trust_kind) return { ok: false, ending: 'prove: trust mismatch' };
     proofs.setProof(specKey(spec), { verifiedTrustKind: verified, verifiedAtMs: atMs });
-    return { ok: true, verifiedTrustKind: verified };
+    return {
+      ok: true,
+      verifiedTrustKind: verified,
+      ...(resolvedModelId ? { resolvedModelId } : {}),
+    };
   }
 
   async function runPreflight(spec: MC.ModelSpec, signal?: AbortSignal): Promise<PreflightOut> {
@@ -284,7 +289,7 @@ export function createTransportProvider(
       if (signal?.aborted) return aborted();
       const trust = plan.verify(res.status, text, spec);
       return trust.ok
-        ? recordVerifiedProof(spec, trust.verifiedTrustKind, checkedAt)
+        ? recordVerifiedProof(spec, trust.verifiedTrustKind, checkedAt, trust.resolvedModelId)
         : bad(
             TRUST_ENDING[trust.failure],
             trust.detail,
@@ -670,7 +675,12 @@ export function createTransportProvider(
     [BIND_SYM]: (nextBinding) => createTransportProvider(adapter, nextBinding),
     async isAvailable(spec, signal) {
       const out = await runPreflight(spec, signal);
-      if (out.ok) return { available: true };
+      if (out.ok) {
+        return {
+          available: true,
+          ...(out.resolvedModelId ? { resolved_model_id: out.resolvedModelId } : {}),
+        };
+      }
       const job = adapter.descriptor.supportedJobs[0] ?? 'answer';
       try {
         await endPreflightFailure(out, { job, spec, signal, proofKey: specKey(spec) });

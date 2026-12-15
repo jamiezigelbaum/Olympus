@@ -60,10 +60,10 @@
         fr.setAttribute("data-layout-allow-overflow", "");  // a full-frame copy, clipped to its third on purpose
         fr.style.top = -(O.SHEET.y + k * H3) + "px";
         // one full copy of the page, frame coordinates
-        const P = O.page(fr, { header: ['Route: <span class="nc">Venice.ai</span>', "Ask privately"] });
+        const P = O.page(fr, { header: ['Route: <span class="nc">Tinfoil</span>', "Ask privately"] });
         P.sheet.insertAdjacentHTML("beforeend", `
-          <div class="s06-k s06-head">Venice.ai hides <em>what</em> you ask.</div>
-          <div class="s06-sub">Private models · nothing stored</div>
+          <div class="s06-k s06-head">Tinfoil hides <em>what</em> you ask.</div>
+          <div class="s06-sub">Private models · sealed hardware</div>
           <div class="s06-lab">Question</div>
           <div class="s06-box"><span class="ln"><span class="q1">“I lost $35,000 this year.</span></span><span class="ln"><span class="q2">How do I report it on my taxes?”</span></span></div>`);
         return { st, front, back, sh: [O.make("div", "s06-shade", front), O.make("div", "s06-shade", back)],

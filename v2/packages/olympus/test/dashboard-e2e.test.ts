@@ -337,12 +337,13 @@ describe('Olympus 2.0 built-in dashboard (M4)', () => {
       expect(settingsHtml).toContain('[hidden] { display: none !important; }');
       expect(settingsHtml).toContain('hidden data-update-now-btn');
       expect(settingsHtml).not.toContain('Store custom OAuth app credentials');
-      expect(settingsHtml).not.toContain('Models (read-only)');
+      expect(settingsHtml).not.toContain('id="models"');
 
       const advancedHtml = await (
         await fetch(`${base}/advanced`, { headers: { Cookie: cookie } })
       ).text();
-      expect(advancedHtml).toContain('Models (read-only)');
+      expect(advancedHtml).toContain('<h2 class="sect" id="models">Models</h2>');
+      expect(advancedHtml).toContain('Your computer answers first');
       expect(advancedHtml).toContain('System health');
       expect(advancedHtml).toContain('Advanced limits (');
       expect(advancedHtml).toContain('Store custom OAuth app credentials');

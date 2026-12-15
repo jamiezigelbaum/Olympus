@@ -50,10 +50,58 @@ export interface DefaultProvidersConfig {
   readonly venice?: VeniceProviderOptions;
 }
 
+export interface KeyedModelProviderInfo {
+  readonly id: string;
+  readonly display_name: string;
+  readonly trust_label: string;
+  readonly api_key_env_var: string;
+  readonly help_url?: string;
+}
+
+export function listKeyedModelProviders(): readonly KeyedModelProviderInfo[] {
+  const out: KeyedModelProviderInfo[] = [];
+  for (const desc of PROVIDER_DESCRIPTORS.values()) {
+    if (!desc.apiKeyEnvVar) continue;
+    out.push({
+      id: desc.providerId,
+      display_name: desc.displayName ?? desc.providerId,
+      trust_label: desc.trustLabel,
+      api_key_env_var: desc.apiKeyEnvVar,
+      ...(desc.billingUrl ? { help_url: desc.billingUrl } : {}),
+    });
+  }
+  return out;
+}
+
 export function createDefaultProviders(config: DefaultProvidersConfig): readonly ModelProvider[] {
   const out: ModelProvider[] = [createLocalProvider(config.local)];
   if (config.server) out.push(createServerProvider(config.server));
   if (config.tinfoil) out.push(createTinfoilProvider(config.tinfoil));
   if (config.venice) out.push(createVeniceProvider(config.venice));
   return out;
+}
+
+export function createProvidersWithApiKeys(config: {
+  readonly local: LocalProviderOptions;
+  readonly server?: ServerProviderOptions;
+  readonly apiKeys: Readonly<Record<string, string | undefined>>;
+  readonly limits: LocalProviderOptions['limits'];
+  readonly spending?: TinfoilProviderOptions['spending'];
+}): readonly ModelProvider[] {
+  const tinfoilKey = config.apiKeys.tinfoil?.trim();
+  const veniceKey = config.apiKeys.venice?.trim();
+  return createDefaultProviders({
+    local: config.local,
+    ...(config.server ? { server: config.server } : {}),
+    tinfoil: {
+      ...(tinfoilKey ? { apiKey: tinfoilKey } : {}),
+      limits: config.limits,
+      spending: config.spending,
+    },
+    venice: {
+      ...(veniceKey ? { apiKey: veniceKey } : {}),
+      limits: config.limits,
+      spending: config.spending,
+    },
+  });
 }

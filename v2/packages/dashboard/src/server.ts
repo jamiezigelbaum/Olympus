@@ -349,6 +349,15 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
               api_key: string;
               display_name?: string;
               account_id?: string;
+            }
+          | {
+              kind: 'model_provider_key';
+              provider: string;
+              api_key: string;
+            }
+          | {
+              kind: 'model_preference';
+              local_first: boolean;
             };
         return jsonProxyResponse(await client.storeSignInSecret(auth, body));
       }

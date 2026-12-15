@@ -23,14 +23,29 @@ const DEFAULT_SERVER_JOBS: readonly MC.ModelJob[] = [
 
 export const serverDescriptor: ProviderDescriptor = {
   providerId: 'server',
-  trustKind: 'provider_promise',
-  trustLabel: "the provider's promise",
+  trustKind: 'owner_server',
+  trustLabel: 'your server',
   billed: false,
   supportedJobs: DEFAULT_SERVER_JOBS,
   admitModel: (spec) => admitBaseModel(serverDescriptor, spec),
   admit: (spec, job, context) =>
     serverDescriptor.admitModel(spec) ?? admitBaseJob(serverDescriptor, spec, job, context),
 };
+
+function resolveServerBackendModel(bodyText: string, providerModelId: string): string | undefined {
+  if (!bodyText.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(bodyText) as {
+      data?: Array<{ id?: unknown; metadata?: { backendModel?: unknown } }>;
+    } | null;
+    if (!Array.isArray(parsed?.data)) return undefined;
+    const match = parsed.data.find((entry) => entry?.id === providerModelId);
+    const backend = match?.metadata?.backendModel;
+    return typeof backend === 'string' && backend.trim().length > 0 ? backend.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export function createServerProvider(options: ServerProviderOptions): MC.ModelProvider {
   const baseUrl = options.baseUrl?.trim() ?? '';
@@ -50,7 +65,14 @@ export function createServerProvider(options: ServerProviderOptions): MC.ModelPr
       path: '/models',
       method: 'GET',
       proofLifetime: 'connection',
-      verify: () => ({ ok: true, verifiedTrustKind: 'provider_promise' }),
+      verify: (_status, bodyText, spec) => {
+        const resolvedModelId = resolveServerBackendModel(bodyText, spec.provider_model_id);
+        return {
+          ok: true,
+          verifiedTrustKind: spec.trust_kind,
+          ...(resolvedModelId ? { resolvedModelId } : {}),
+        };
+      },
     },
   });
 }

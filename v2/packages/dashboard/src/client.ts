@@ -308,6 +308,15 @@ export class DashboardApiClient {
           readonly api_key: string;
           readonly display_name?: string;
           readonly account_id?: string;
+        }
+      | {
+          readonly kind: 'model_provider_key';
+          readonly provider: string;
+          readonly api_key: string;
+        }
+      | {
+          readonly kind: 'model_preference';
+          readonly local_first: boolean;
         },
   ): Promise<ApiResult<{ readonly ok: true }>> {
     return this.#callJson<{ readonly ok: true }>('POST', '/v1/sign-in/secret', auth, input);

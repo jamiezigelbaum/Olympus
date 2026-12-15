@@ -49,11 +49,13 @@ import { createSecretScreen } from '@olympus/memory-core/secrets';
 import { openStore } from '@olympus/memory-core/store';
 import { createVerbs } from '@olympus/memory-core/verbs';
 import {
-  createDefaultProviders,
   createModelRouter,
+  createProvidersWithApiKeys,
   embedSpaceId,
+  listKeyedModelProviders,
   loadModelsRegistry,
   LocalRunnerSupervisor,
+  type ManagedModelRouter,
   type ModelsRegistry,
 } from '@olympus/models';
 import {
@@ -69,9 +71,11 @@ import { createSourceOperations } from '../sources/index.ts';
 import {
   ENGINE_V1_ROUTES,
   type ManageOperation,
+  type StatusModelConfig,
   type StatusSourceEntry,
   type StatusSpendingEntry,
 } from './api-types.ts';
+import { writeFileAtomic } from './policy.ts';
 import { startEngineDaemon, type EngineDaemon } from './daemon.ts';
 import type {
   EngineCredentialsDeps,
@@ -342,6 +346,32 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
   const searchPath = options.searchPath ?? [];
   const supervisors: LocalRunnerSupervisor[] = [];
   let activePolicy: PolicyReader | null = null;
+  let reloadModelsFn: (() => Promise<void>) | null = null;
+  let readModelConfigFn: (() => Promise<StatusModelConfig>) | null = null;
+  const keyedProviders = listKeyedModelProviders();
+  const keyedProviderIds = new Set(keyedProviders.map((p) => p.id));
+  const envProviderKeys: Record<string, string | undefined> = {};
+  for (const p of keyedProviders) {
+    envProviderKeys[p.id] = process.env[p.api_key_env_var]?.trim() || undefined;
+  }
+  const MODEL_PREFS_FILE = 'model-preferences.json';
+  const modelProviderCredKey = (providerId: string): string => `model_provider:${providerId}`;
+  const readLocalFirstPref = async (dir: string): Promise<boolean> => {
+    try {
+      const raw = JSON.parse(await readFile(join(dir, MODEL_PREFS_FILE), 'utf8')) as {
+        local_first?: unknown;
+      };
+      return raw?.local_first === true;
+    } catch {
+      return false;
+    }
+  };
+  const writeLocalFirstPref = async (dir: string, localFirst: boolean): Promise<void> => {
+    await writeFileAtomic(
+      join(dir, MODEL_PREFS_FILE),
+      `${JSON.stringify({ local_first: localFirst }, null, 2)}\n`,
+    );
+  };
   let sourcesCache: {
     readonly at: number;
     readonly durationMs: number;
@@ -378,7 +408,6 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
       if (options.createModels) {
         router = await options.createModels(limits, ctx);
       } else {
-        const registry = await loadModelsRegistry({ dataDir: ctx.dataDir });
         const llamaServerBin = process.env.OLYMPUS_LLAMA_SERVER_BIN?.trim() || undefined;
         const supervisor = new LocalRunnerSupervisor({
           limits,
@@ -389,22 +418,83 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
         supervisors.push(supervisor);
         const serverBaseUrl = process.env.OLYMPUS_MODEL_SERVER_URL?.trim();
         const serverApiKey = process.env.OLYMPUS_MODEL_SERVER_API_KEY?.trim() || undefined;
-        const providers = options.providers
-          ? options.providers({ limits, dataDir: ctx.dataDir, registry, supervisor })
-          : createDefaultProviders({
-              local: { supervisor, limits },
-              ...(serverBaseUrl
-                ? { server: { baseUrl: serverBaseUrl, apiKey: serverApiKey, limits } }
-                : {}),
-            });
         const spending = createStoreSpendLedger(ctx.store, () => activePolicy);
-        router = createModelRouter({
-          registry,
-          providers,
-          limits,
-          spending,
-          now: ctx.nowMs,
-        });
+
+        const resolveProviderKeys = async (): Promise<
+          Readonly<Record<string, string | undefined>>
+        > => {
+          const out: Record<string, string | undefined> = {};
+          await Promise.all(
+            keyedProviders.map(async (p) => {
+              const stored = await ctx.credentials.get(modelProviderCredKey(p.id));
+              out[p.id] = stored?.secret.trim() || envProviderKeys[p.id];
+            }),
+          );
+          return out;
+        };
+
+        const buildManagedRouter = async (): Promise<ManagedModelRouter> => {
+          const [localFirst, apiKeys] = await Promise.all([
+            readLocalFirstPref(ctx.dataDir),
+            resolveProviderKeys(),
+          ]);
+          const registry = await loadModelsRegistry({ dataDir: ctx.dataDir, localFirst });
+          const providers = options.providers
+            ? options.providers({ limits, dataDir: ctx.dataDir, registry, supervisor })
+            : createProvidersWithApiKeys({
+                local: { supervisor, limits },
+                ...(serverBaseUrl
+                  ? { server: { baseUrl: serverBaseUrl, apiKey: serverApiKey, limits } }
+                  : {}),
+                apiKeys,
+                limits,
+                spending,
+              });
+          return createModelRouter({
+            registry,
+            providers,
+            limits,
+            spending,
+            now: ctx.nowMs,
+          });
+        };
+
+        let activeRouter: ManagedModelRouter = await buildManagedRouter();
+        const refreshInBackground = (target: ManagedModelRouter): void => {
+          const t = setTimeout(() => {
+            void target.refreshAssignments().catch(() => undefined);
+          }, 0);
+          if (typeof t === 'object' && t && 'unref' in t) t.unref();
+        };
+        refreshInBackground(activeRouter);
+
+        reloadModelsFn = async () => {
+          const next = await buildManagedRouter();
+          activeRouter = next;
+          await next.refreshAssignments().catch(() => undefined);
+        };
+        readModelConfigFn = async () => {
+          const [localFirst, apiKeys] = await Promise.all([
+            readLocalFirstPref(ctx.dataDir),
+            resolveProviderKeys(),
+          ]);
+          return {
+            providers: keyedProviders.map((p) => ({
+              id: p.id,
+              display_name: p.display_name,
+              trust_label: p.trust_label,
+              configured: Boolean(apiKeys[p.id]),
+              ...(p.help_url ? { help_url: p.help_url } : {}),
+            })),
+            local_first: localFirst,
+          };
+        };
+
+        router = {
+          run: (job, input, callOptions) => activeRouter.run(job, input, callOptions),
+          getActiveModel: (job) => activeRouter.getActiveModel(job),
+          listJobAssignments: () => activeRouter.listJobAssignments(),
+        };
       }
       const embedSpec =
         router.getActiveModel('embed') ??
@@ -529,6 +619,29 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
             return res;
           },
           async storeSecret(input) {
+            if (input.kind === 'model_provider_key') {
+              const providerId = input.provider.trim();
+              if (!keyedProviderIds.has(providerId)) {
+                throw new EngineApiError(
+                  'bad_request',
+                  `Unsupported model provider "${providerId}"`,
+                );
+              }
+              const key = modelProviderCredKey(providerId);
+              const val = input.api_key.trim();
+              if (val.length > 0) {
+                await execDeps.credentials.set(key, val);
+              } else {
+                await execDeps.credentials.delete(key);
+              }
+              if (reloadModelsFn) await reloadModelsFn();
+              return;
+            }
+            if (input.kind === 'model_preference') {
+              await writeLocalFirstPref(execDeps.dataDir, input.local_first);
+              if (reloadModelsFn) await reloadModelsFn();
+              return;
+            }
             await sourceOps.signInDoor.storeSecret(input);
             invalidateSourcesCache();
           },
@@ -696,6 +809,8 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
         async estimatedRemainingMs(): Promise<number | null> {
           return null;
         },
+
+        ...(readModelConfigFn ? { modelConfig: readModelConfigFn } : {}),
       };
     },
   };

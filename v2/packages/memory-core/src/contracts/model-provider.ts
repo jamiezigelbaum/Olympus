@@ -5,7 +5,7 @@ import type { LEVEL_PRIVATE, LEVEL_SECURE } from '../types.ts';
 export const MODEL_JOBS = ['sort', 'answer', 'embed', 'rerank', 'transcribe', 'see'] as const;
 export type ModelJob = (typeof MODEL_JOBS)[number];
 
-export type ModelTrustKind = 'local' | 'sealed_hardware' | 'provider_promise';
+export type ModelTrustKind = 'local' | 'sealed_hardware' | 'owner_server' | 'provider_promise';
 
 export interface ModelCapabilities {
   readonly vision?: boolean;
@@ -211,6 +211,7 @@ export interface ModelRunResult<J extends ModelJob> {
 export interface ModelAvailability {
   readonly available: boolean;
   readonly reason?: string;
+  readonly resolved_model_id?: string;
 }
 
 // --- Typed model call errors (freeze review G, Plan section 7) ---
@@ -297,6 +298,7 @@ export interface ModelJobAssignment {
   readonly job: ModelJob;
   readonly chain: readonly ModelSpec[];
   readonly active: ModelSpec | null;
+  readonly resolved_model_id?: string;
   readonly reason: string;
 }
 

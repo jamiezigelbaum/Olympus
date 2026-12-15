@@ -186,7 +186,7 @@ describe('ModelRouter', () => {
       expect(res.spend.bucket).toBe('custom-daily-bucket');
       expect(router.getActiveModel('answer')?.short_name).toBe('venice-backup');
       expect(router.listJobAssignments().find((a) => a.job === 'answer')?.reason).toContain(
-        'Skipped tinfoil-primary',
+        'Skipped kimi-k3-1-pro',
       );
       expect(checkedBuckets).toEqual(['custom-daily-bucket', 'custom-daily-bucket']);
       expect(entries).toHaveLength(1);

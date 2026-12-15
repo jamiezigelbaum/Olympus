@@ -14,7 +14,12 @@ import {
   providerHasLedger,
   type FixedEndingKey,
 } from './providers/index.ts';
-import { ModelsConfigError, selectJobAssignment, type ModelsRegistry } from './registry.ts';
+import {
+  displayModelName,
+  ModelsConfigError,
+  selectJobAssignment,
+  type ModelsRegistry,
+} from './registry.ts';
 
 export interface ModelRouterOptions {
   readonly registry: ModelsRegistry;
@@ -71,7 +76,10 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
   }
 
   const cached: Record<string, MC.ModelAvailability> = {};
-  const lastActive = new Map<MC.ModelJob, { spec: MC.ModelSpec | null; reason: string }>();
+  const lastActive = new Map<
+    MC.ModelJob,
+    { spec: MC.ModelSpec | null; resolved_model_id?: string; reason: string }
+  >();
 
   // Priority gate per provider: interactive calls never wait for background calls,
   // and background calls run one at a time per provider while yielding whenever
@@ -143,7 +151,13 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
   const buildAssignment = (job: MC.ModelJob): MC.ModelJobAssignment => {
     const rec = lastActive.get(job);
     return rec
-      ? { job, chain: chains[job], active: rec.spec, reason: rec.reason }
+      ? {
+          job,
+          chain: chains[job],
+          active: rec.spec,
+          ...(rec.resolved_model_id ? { resolved_model_id: rec.resolved_model_id } : {}),
+          reason: rec.reason,
+        }
       : selectJobAssignment(job, chains[job], cached, excludedPrefixes[job]);
   };
   const end = (
@@ -183,11 +197,13 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
         }
         try {
           const result = await providerMap.get(spec.provider)!.run(job, spec, input, callOptions);
-          cached[spec.short_name] = { available: true };
+          const resolvedId = cached[spec.short_name]?.resolved_model_id ?? spec.provider_model_id;
+          cached[spec.short_name] = { available: true, resolved_model_id: resolvedId };
+          const name = displayModelName(spec, resolvedId);
           const skipPart =
             skipped.length > 0 ? `Skipped ${skipped.join('; ')}; using ` : 'First reachable: ';
-          const reason = `${excludedPrefixes[job]}${skipPart}${spec.short_name} (${spec.trust_label})`;
-          lastActive.set(job, { spec, reason });
+          const reason = `${excludedPrefixes[job]}${skipPart}${name} (${spec.trust_label})`;
+          lastActive.set(job, { spec, resolved_model_id: name, reason });
           return result;
         } catch (err) {
           if (safeInstanceOf(err, ModelCallError)) {
@@ -195,8 +211,9 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
               await cancel(job, spec, { signal, priorSpend: err.spend });
             }
             if (err.kind === failoverKind && job !== 'embed') {
+              const name = displayModelName(spec, cached[spec.short_name]?.resolved_model_id);
               cached[spec.short_name] = { available: false, reason: err.message };
-              skipped.push(`${spec.short_name} (${err.message})`);
+              skipped.push(`${name} (${err.message})`);
               continue;
             }
             throw err;
@@ -230,7 +247,13 @@ export function createModelRouter(options: ModelRouterOptions): ManagedModelRout
       }
       lastActive.clear();
       const assignments = MODEL_JOBS.map(buildAssignment);
-      for (const a of assignments) lastActive.set(a.job, { spec: a.active, reason: a.reason });
+      for (const a of assignments) {
+        lastActive.set(a.job, {
+          spec: a.active,
+          ...(a.resolved_model_id ? { resolved_model_id: a.resolved_model_id } : {}),
+          reason: a.reason,
+        });
+      }
       return assignments;
     },
   };

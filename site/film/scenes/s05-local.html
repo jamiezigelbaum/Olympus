@@ -39,8 +39,8 @@
         <div id="s05-local-panel"><div class="lab">Confidential · from your computer</div>
           <div class="ans" id="s05-local-ans">Your accountant flagged the $35,000 loss.</div>
           <div class="ns" id="s05-local-ns">Not sent to the cloud.</div></div>`);
-      // FACTS.md: the four small models built in
-      const MODELS = [["EmbeddingGemma 2", "search · photos"], ["Qwen3.5", "answers without a secure model"]];
+      // Built-in local models
+      const MODELS = [["Qwen3.5", "sorting · answers"], ["EmbeddingGemma 2", "search · photos"], ["BGE Reranker v2", "re-ranking"]];
       const rows = MODELS.map(([nm, use], i) => {
         const r = O.make("div", "s05-row", S, `<div class="rule"></div><div class="nm">${nm}</div><div class="use">${use}</div>`);
         gsap.set(r, { top: 418 + i * 74 });

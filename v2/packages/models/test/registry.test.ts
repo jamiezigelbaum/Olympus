@@ -75,11 +75,12 @@ jobs:
 `;
 
 describe('models.yaml loader and adapter admission', () => {
-  test('loads shipped default models.yaml with Tinfoil default on answer/see, verified sort order, local embed, and no venice_mode', async () => {
+  test('loads shipped default models.yaml with Tinfoil default on sort/answer/see/transcribe, local embed/rerank, and no venice_mode', async () => {
     const reg = await loadModelsRegistry();
     expect(reg.jobs.answer[0]?.provider).toBe('tinfoil');
     expect(reg.jobs.see[0]?.provider).toBe('tinfoil');
-    expect(reg.jobs.sort[0]?.provider).toBe('venice');
+    expect(reg.jobs.sort[0]?.provider).toBe('tinfoil');
+    expect(reg.jobs.transcribe[0]?.provider).toBe('tinfoil');
     expect(reg.jobs.embed).toHaveLength(1);
     expect(reg.jobs.embed[0]?.trust_kind).toBe('local');
     expect(reg.jobs.embed[0]?.calibrated_thresholds?.relevance_bar).toBe(0.73);
@@ -88,11 +89,17 @@ describe('models.yaml loader and adapter admission', () => {
     expect(reg.jobCalibration.answer.status).toBe('uncalibrated');
     expect(reg.jobCalibration.embed.status).toBe('calibrated');
 
+    const localFirstReg = await loadModelsRegistry({ localFirst: true });
+    expect(localFirstReg.jobs.answer[0]?.trust_kind).toBe('local');
+    expect(localFirstReg.jobs.sort[0]?.trust_kind).toBe('local');
+
     for (const spec of Object.values(reg.models)) {
       if (isBilledProvider(spec.provider)) {
         const inP = readModelPriceQuirk(spec, 'pricing_microusd_per_1m_in') ?? 0;
         const outP = readModelPriceQuirk(spec, 'pricing_microusd_per_1m_out') ?? 0;
-        expect(inP + outP).toBeGreaterThan(0);
+        const audioP = readModelPriceQuirk(spec, 'pricing_microusd_per_audio_second') ?? 0;
+        const callP = readModelPriceQuirk(spec, 'pricing_microusd_per_call') ?? 0;
+        expect(inP + outP + audioP + callP).toBeGreaterThan(0);
       }
       if (spec.provider === 'venice') {
         expect(spec.quirks?.venice_mode).toBeUndefined();

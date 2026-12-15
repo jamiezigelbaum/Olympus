@@ -149,6 +149,19 @@ export interface StatusAvailableConnector {
   readonly auth_help_url?: string;
 }
 
+export interface StatusModelProviderEntry {
+  readonly id: string;
+  readonly display_name: string;
+  readonly trust_label: string;
+  readonly configured: boolean;
+  readonly help_url?: string;
+}
+
+export interface StatusModelConfig {
+  readonly providers: readonly StatusModelProviderEntry[];
+  readonly local_first: boolean;
+}
+
 export interface StatusResponse {
   readonly engine_version: string;
   readonly uptime_ms: number;
@@ -159,6 +172,7 @@ export interface StatusResponse {
   readonly in_progress: StatusInProgress;
   readonly spending: readonly StatusSpendingEntry[];
   readonly models: readonly ModelJobAssignment[];
+  readonly model_config?: StatusModelConfig;
   readonly limits: readonly ResolvedLimitEntry[];
   readonly unapproved_limit_raises?: readonly LimitName[];
 }

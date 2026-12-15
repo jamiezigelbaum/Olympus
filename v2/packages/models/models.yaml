@@ -61,6 +61,14 @@ models:
       pricing_microusd_per_1m_in: 60000
       pricing_microusd_per_1m_out: 0
 
+  tinfoil-whisper-large-v3-turbo:
+    provider: tinfoil
+    provider_model_id: whisper-large-v3-turbo
+    trust_kind: sealed_hardware
+    trust_label: "sealed hardware, checked by Olympus on each connection"
+    quirks:
+      pricing_microusd_per_call: 10000
+
   venice-kimi-k3:
     provider: venice
     provider_model_id: kimi-k3
@@ -269,8 +277,8 @@ models:
           extracted_sha256: "b0c0258edc9e4868bd62f18526bb32791739a1d1b93df9360c8fa726814571ff"
 
 jobs:
-  # Tinfoil stands first for sort only once it passes the owner labelled set (P19a; conductor reorders).
   sort:
+    - tinfoil-deepseek-v4-1-flash
     - venice-deepseek-v4-flash
     - local-qwen3-5-4b
     - local-qwen3-5-2b
@@ -286,7 +294,8 @@ jobs:
   rerank:
     - local-bge-reranker-v2-m3
     - local-jina-reranker-v1-turbo-en
-  transcribe: []
+  transcribe:
+    - tinfoil-whisper-large-v3-turbo
   see:
     - tinfoil-kimi-k3-1-pro
     - venice-qwen3-vl-235b
@@ -308,7 +317,7 @@ job_calibration:
     note: "Built-in local reranker defaults (bge-reranker-v2-m3 on Apple Silicon Metal; jina-reranker-v1-turbo-en CPU fallback); pending Milestone 2 ask-list calibration."
   transcribe:
     status: uncalibrated
-    note: "Whisper runner lands in Milestone 2."
+    note: "Tinfoil Whisper Large v3 Turbo default; local Whisper runner lands in Milestone 2."
   see:
     status: uncalibrated
     note: "Pending vision extraction evaluation in Milestone 2."

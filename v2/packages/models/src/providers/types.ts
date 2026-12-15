@@ -18,6 +18,8 @@ export interface AdmitContext {
 
 export interface ProviderDescriptor {
   readonly providerId: string;
+  readonly displayName?: string;
+  readonly apiKeyEnvVar?: string;
   readonly trustKind: MC.ModelTrustKind;
   readonly trustLabel: string;
   readonly billed: boolean;
@@ -29,7 +31,11 @@ export interface ProviderDescriptor {
 
 export type TrustCheckFailure = 'error_status' | 'unreadable' | 'trust_mismatch';
 export type TrustCheckResult =
-  | { readonly ok: true; readonly verifiedTrustKind: MC.ModelTrustKind }
+  | {
+      readonly ok: true;
+      readonly verifiedTrustKind: MC.ModelTrustKind;
+      readonly resolvedModelId?: string;
+    }
   | {
       readonly ok: false;
       readonly failure: TrustCheckFailure;
@@ -118,7 +124,11 @@ export function hasPositivePricing(spec: MC.ModelSpec): boolean {
 }
 
 export function admitBaseModel(desc: ProviderDescriptor, spec: MC.ModelSpec): string | null {
-  if (spec.trust_kind !== desc.trustKind) {
+  const allowedKinds =
+    desc.providerId === 'server'
+      ? new Set<MC.ModelTrustKind>(['owner_server', 'provider_promise'])
+      : new Set<MC.ModelTrustKind>([desc.trustKind]);
+  if (!allowedKinds.has(spec.trust_kind)) {
     return `Model "${spec.short_name}": provider "${desc.providerId}" cannot claim trust_kind "${spec.trust_kind}" (allowed: ${desc.trustKind})`;
   }
   if (desc.billed && !hasPositivePricing(spec)) {

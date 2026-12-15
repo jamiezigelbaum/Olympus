@@ -201,9 +201,30 @@ const SIGN_IN_API_KEY_VALIDATOR = bodyValidator<
   },
   ['kind', 'source', 'api_key'],
 );
+const SIGN_IN_MODEL_KEY_VALIDATOR = bodyValidator<
+  Extract<SignInSecretRequest, { readonly kind: 'model_provider_key' }>
+>(
+  {
+    kind: strEnum(['model_provider_key']),
+    provider: str(1),
+    api_key: str(0),
+  },
+  ['kind', 'provider', 'api_key'],
+);
+const SIGN_IN_MODEL_PREF_VALIDATOR = bodyValidator<
+  Extract<SignInSecretRequest, { readonly kind: 'model_preference' }>
+>(
+  {
+    kind: strEnum(['model_preference']),
+    local_first: bool,
+  },
+  ['kind', 'local_first'],
+);
 const SIGN_IN_SECRET_VALIDATOR = (raw: unknown): SignInSecretRequest => {
   if (!isRecord(raw)) throw new EngineApiError('bad_request', 'body must be an object');
   if (raw.kind === 'api_key') return SIGN_IN_API_KEY_VALIDATOR(raw);
+  if (raw.kind === 'model_provider_key') return SIGN_IN_MODEL_KEY_VALIDATOR(raw);
+  if (raw.kind === 'model_preference') return SIGN_IN_MODEL_PREF_VALIDATOR(raw);
   return SIGN_IN_OAUTH_APP_VALIDATOR(raw);
 };
 

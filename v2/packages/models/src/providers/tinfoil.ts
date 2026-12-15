@@ -35,6 +35,8 @@ export interface TinfoilProviderOptions {
 
 export const tinfoilDescriptor: ProviderDescriptor = {
   providerId: 'tinfoil',
+  displayName: 'Tinfoil',
+  apiKeyEnvVar: 'TINFOIL_API_KEY',
   trustKind: 'sealed_hardware',
   trustLabel: 'sealed hardware, checked by Olympus on each connection',
   billed: true,
