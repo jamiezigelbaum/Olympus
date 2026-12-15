@@ -34,6 +34,7 @@
   "scripts": {
     "build:plugin": "bun scripts/build-plugin.ts",
     "release:artifact": "bun scripts/release-artifact.ts",
+    "release:bundle": "bun scripts/release-bundle.ts",
     "test:v2": "cd v2 && bun run test:bun",
     "test:connect-relay": "HOME=\"$(mktemp -d)\" bun test --parallel --timeout=15000 ./connect-relay/test",
     "test:exchange": "HOME=\"$(mktemp -d)\" bun test ./exchange/test",

@@ -1,6 +1,6 @@
 // Local runner supervisor: single-flight start, child tracking, RAM check, idle shutdown.
 
-import { freemem } from 'node:os';
+import { totalmem } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { ModelCallError, type Limits, type ModelSpec } from '@olympus/memory-core';
 import { safeInstanceOf } from '../err-msg.ts';
@@ -101,7 +101,7 @@ export class LocalRunnerSupervisor {
     }
     this.opts = options;
     this.limits = options.limits;
-    this.getFreeRamBytes = options.getFreeRamBytes ?? freemem;
+    this.getFreeRamBytes = options.getFreeRamBytes ?? totalmem;
     this.platformKey = options.platformKey ?? `${process.platform}-${process.arch}`;
     this.now = options.now ?? Date.now;
 

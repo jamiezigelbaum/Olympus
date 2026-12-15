@@ -69,7 +69,9 @@ function copyRelFile(relPath: string): void {
   const dest = join(stagingDir, relPath);
   mkdirSync(dirname(dest), { recursive: true });
   copyFileSync(src, dest);
-  if (relPath === 'bin/olympus') chmodSync(dest, 0o755);
+  if (relPath === 'bin/olympus' || relPath.includes('/bin/') || relPath.endsWith('.py')) {
+    chmodSync(dest, 0o755);
+  }
   stagedPaths.push(relPath);
 }
 
@@ -111,6 +113,8 @@ for (const file of [
   'v2/tsconfig.base.json',
   'v2/tsconfig.json',
   'v2/scripts/olympus-cli.ts',
+  'scripts/telegram-telethon-reader.py',
+  'scripts/telegram-requirements.txt',
 ]) {
   copyRelFile(file);
 }
@@ -125,6 +129,12 @@ for (const group of ['v2/packages', 'v2/connectors', 'v2/tools']) {
       copyRelFile(join(base, 'models.yaml'));
     }
     copyDirRecursive(join(base, 'src'), (rel) => !rel.endsWith('.test.ts'));
+    if (group === 'v2/connectors' && existsSync(join(ROOT, base, 'bin'))) {
+      copyDirRecursive(
+        join(base, 'bin'),
+        (rel) => !rel.includes('/__pycache__/') && !rel.endsWith('.pyc'),
+      );
+    }
   }
 }
 

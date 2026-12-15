@@ -136,6 +136,11 @@ export function installerArtifacts(script: string, platform: ReleasePlatform): R
   const sha256 = installerPin(script, 'OLYMPUS_SHA256');
   const bytes = installerPin(script, 'OLYMPUS_BYTES');
   if (!version || !sha256 || !bytes || !/^[0-9]+$/.test(bytes)) return undefined;
+  const bundleName = installerPin(script, 'OLYMPUS_BUNDLE_NAME');
+  if (bundleName) {
+    const out: ReleaseFile[] = [{ name: bundleName, sha256, bytes: Number(bytes) }];
+    return out.every(item => file(item)) ? out : undefined;
+  }
   const out: ReleaseFile[] = [{ name: `olympus-${version}.tgz`, sha256, bytes: Number(bytes) }];
   const bridge = installerPin(script, 'WHATSAPP_BRIDGE_NAME');
   if (bridge && bridge !== 'none') {

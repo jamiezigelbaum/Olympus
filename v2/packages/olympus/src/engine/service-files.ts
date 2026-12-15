@@ -21,13 +21,17 @@ export interface ServiceFileOptions {
   readonly port: number;
   readonly dashboardBaseUrl?: string;
   readonly logDir?: string;
+  readonly pathEnv?: string;
 }
 
 const escXml = (v: string): string =>
   v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
+const quoteSystemdArg = (v: string): string =>
+  /[\s"'\\]/.test(v) ? `"${v.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : v;
+
 export function renderSystemdUserUnit(opts: ServiceFileOptions): string {
-  const cmd = [opts.execPath, ...(opts.args ?? [])].join(' ');
+  const cmd = [opts.execPath, ...(opts.args ?? [])].map(quoteSystemdArg).join(' ');
   return [
     '[Unit]',
     'Description=Olympus Memory Engine',
@@ -38,10 +42,12 @@ export function renderSystemdUserUnit(opts: ServiceFileOptions): string {
     `ExecStart=${cmd}`,
     `Environment="${ENV_DATA_DIR}=${opts.dataDir}"`,
     `Environment="${ENV_PORT}=${opts.port}"`,
+    ...(opts.pathEnv ? [`Environment="PATH=${opts.pathEnv}"`] : []),
     ...(opts.dashboardBaseUrl
       ? [`Environment="${ENV_DASHBOARD_BASE_URL}=${opts.dashboardBaseUrl}"`]
       : []),
     'Restart=always',
+    'RestartSec=5',
     'UMask=0077',
     'NoNewPrivileges=yes',
     '',
@@ -186,6 +192,7 @@ export function renderLaunchdAgentPlist(opts: ServiceFileOptions): string {
     '  <key>EnvironmentVariables</key><dict>',
     `    <key>${ENV_DATA_DIR}</key><string>${escXml(opts.dataDir)}</string>`,
     `    <key>${ENV_PORT}</key><string>${opts.port}</string>`,
+    ...(opts.pathEnv ? [`    <key>PATH</key><string>${escXml(opts.pathEnv)}</string>`] : []),
     ...(opts.dashboardBaseUrl
       ? [
           `    <key>${ENV_DASHBOARD_BASE_URL}</key><string>${escXml(opts.dashboardBaseUrl)}</string>`,

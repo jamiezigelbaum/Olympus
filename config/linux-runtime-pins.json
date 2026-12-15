@@ -1,15 +1,15 @@
 {
   "schema": "olympus.linux-runtime-pins.v1",
   "bun": {
-    "version": "1.4.4",
+    "version": "1.4.5",
     "platform": "linux-x64",
-    "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-x64-baseline.zip",
+    "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64-baseline.zip",
     "entry": "bun-linux-x64-baseline/bun",
-    "bytes": 51794559,
-    "sha256": "e0446eb55995772eb9894bebae9a6be368d985a8b9271ee124486f9946eedd76",
-    "executableSha256": "10702245766b225e70bbf6235fd6b47214fd94b4760d00ffaed8ab0df57ac235",
+    "bytes": 51336091,
+    "sha256": "dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463",
+    "executableSha256": "f05d28a3862f4b84395c7fa32480b835dd47482e80b7e7a49a115227f0c06083",
     "glibcMin": "2.17",
     "cpuRequired": ["sse4_2"],
-    "qualification": "pending-omarchy"
+    "qualification": "qualified-omarchy"
   }
 }

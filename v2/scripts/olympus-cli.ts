@@ -33,7 +33,7 @@ const execFileAsync = promisify(execFile);
 const THIS_FILE = fileURLToPath(import.meta.url);
 const V2_ROOT = resolve(dirname(THIS_FILE), '..');
 const ENGINE_ENTRY = join(V2_ROOT, 'packages', 'olympus', 'src', 'engine', 'main.ts');
-const HEALTH_WAIT_ATTEMPTS = 40; // number-ok: 10s bounded startup readiness poll (40 x 250ms)
+const HEALTH_WAIT_ATTEMPTS = 240; // number-ok: 60s bounded startup readiness poll (240 x 250ms)
 const HEALTH_POLL_MS = 250; // number-ok: poll cadence for freshly launched OS service
 const TOKEN_DIR_MODE = 0o700; // number-ok: owner-only POSIX directory mode
 const TOKEN_FILE_MODE = 0o600; // number-ok: owner-only POSIX file mode
@@ -100,8 +100,10 @@ function serviceSpecFor(opts: {
   readonly port: number;
 }): { readonly path: string; readonly content: string } {
   const execPath = process.execPath;
-  const args = [ENGINE_ENTRY];
+  const args = ['--no-env-file', ENGINE_ENTRY];
   if (opts.platform === 'darwin') {
+    const logDir = join(opts.homeDir, 'Library', 'Logs', 'Olympus');
+    const pathEnv = `${dirname(execPath)}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`;
     return {
       path: join(opts.homeDir, 'Library', 'LaunchAgents', 'ai.olympusplugin.engine.plist'),
       content: renderLaunchdAgentPlist({
@@ -109,11 +111,14 @@ function serviceSpecFor(opts: {
         args,
         dataDir: opts.dataDir,
         port: opts.port,
+        logDir,
+        pathEnv,
       }),
     };
   }
+  const configHome = process.env.XDG_CONFIG_HOME || join(opts.homeDir, '.config');
   return {
-    path: join(opts.homeDir, '.config', 'systemd', 'user', 'olympus-v2.service'),
+    path: join(configHome, 'systemd', 'user', 'olympus-v2.service'),
     content: renderSystemdUserUnit({
       execPath,
       args,
@@ -129,11 +134,38 @@ function buildSetupProvisioner(pathEnv: string | undefined): CliSetupProvisioner
     async startEngine({ platform, servicePath, dataDir, port }) {
       const program = platform === 'darwin' ? 'launchctl' : 'systemctl';
       const programPath = await resolveProgramOnPath(program, pathEnv);
-      const args =
-        platform === 'darwin'
-          ? ['load', '-w', servicePath]
-          : ['--user', 'enable', '--now', basename(servicePath)];
-      await execFileAsync(programPath, args, { env: process.env });
+      if (platform === 'darwin') {
+        const logDir = join(homedir(), 'Library', 'Logs', 'Olympus');
+        await mkdir(logDir, { recursive: true, mode: TOKEN_DIR_MODE });
+        const uid = process.getuid ? process.getuid() : 0;
+        const domain = `gui/${uid}`;
+        const label = 'ai.olympusplugin.engine';
+        const serviceTarget = `${domain}/${label}`;
+        await execFileAsync(programPath, ['bootout', serviceTarget], {
+          env: process.env,
+        }).catch(() => undefined);
+        for (let w = 0; w < 60; w += 1) {
+          const stillLoaded = await execFileAsync(programPath, ['print', serviceTarget], {
+            env: process.env,
+          })
+            .then(() => true)
+            .catch(() => false);
+          if (!stillLoaded) break;
+          await new Promise((r) => setTimeout(r, HEALTH_POLL_MS));
+        }
+        try {
+          await execFileAsync(programPath, ['bootstrap', domain, servicePath], {
+            env: process.env,
+          });
+        } catch {
+          await execFileAsync(programPath, ['load', '-w', servicePath], { env: process.env });
+        }
+      } else {
+        const unit = basename(servicePath);
+        await execFileAsync(programPath, ['--user', 'daemon-reload'], { env: process.env });
+        await execFileAsync(programPath, ['--user', 'enable', unit], { env: process.env });
+        await execFileAsync(programPath, ['--user', 'restart', unit], { env: process.env });
+      }
       const client = createEngineSurfaceClient({ surfaceKind: 'cli', dataDir, port });
       for (let i = 0; i < HEALTH_WAIT_ATTEMPTS; i += 1) {
         if ((await client.health()).reachable) return;

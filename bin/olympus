@@ -1,12 +1,16 @@
 #!/bin/sh
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 
 resolve_bun() {
   if [ -n "${OLYMPUS_BUN:-}" ] && [ -x "${OLYMPUS_BUN}" ]; then
     printf '%s\n' "$OLYMPUS_BUN"
+    return 0
+  fi
+  if [ -x "$ROOT_DIR/../runtime/bun" ]; then
+    printf '%s\n' "$ROOT_DIR/../runtime/bun"
     return 0
   fi
   if [ -x "$HOME/.local/share/olympus-v2-bun/1.4.5/bin/bun" ]; then
@@ -26,25 +30,25 @@ BUN_BIN=$(resolve_bun)
 
 case "${1:-}" in
   --version|-V|version)
-    exec "$BUN_BIN" -e "import p from '$ROOT_DIR/package.json'; console.log('olympus ' + p.version);"
+    exec "$BUN_BIN" --no-env-file -e 'const p = await Bun.file(process.argv[1]).json(); console.log("olympus " + p.version);' "$ROOT_DIR/package.json"
     ;;
   engine)
     shift
-    exec "$BUN_BIN" "$ROOT_DIR/v2/packages/olympus/src/engine/main.ts" "$@"
+    exec "$BUN_BIN" --no-env-file "$ROOT_DIR/v2/packages/olympus/src/engine/main.ts" "$@"
     ;;
   mcp|serve)
     shift
-    exec "$BUN_BIN" "$ROOT_DIR/v2/packages/olympus/src/surfaces/mcp/server.ts" "$@"
+    exec "$BUN_BIN" --no-env-file "$ROOT_DIR/v2/packages/olympus/src/surfaces/mcp/server.ts" "$@"
     ;;
   relay)
     shift
-    exec "$BUN_BIN" "$ROOT_DIR/v2/packages/relay-bridge/src/main.ts" "$@"
+    exec "$BUN_BIN" --no-env-file "$ROOT_DIR/v2/packages/relay-bridge/src/main.ts" "$@"
     ;;
   migrate-v1)
     shift
-    exec "$BUN_BIN" "$ROOT_DIR/v2/tools/migrate-v1/src/main.ts" "$@"
+    exec "$BUN_BIN" --no-env-file "$ROOT_DIR/v2/tools/migrate-v1/src/main.ts" "$@"
     ;;
   *)
-    exec "$BUN_BIN" "$ROOT_DIR/v2/scripts/olympus-cli.ts" "$@"
+    exec "$BUN_BIN" --no-env-file "$ROOT_DIR/v2/scripts/olympus-cli.ts" "$@"
     ;;
 esac

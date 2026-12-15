@@ -1,109 +1,52 @@
 #!/bin/sh
-# Olympus installer for macOS.
+# Olympus 2.0 installer for macOS (Apple silicon).
 #
 #   curl -fsSL https://olympusplugin.ai/install.sh | sh
 #
 # This file is the template. scripts/publish-release-to-site.ts writes the
-# release pins (version, SHA-256 and size of the release tarball) into the
-# OLYMPUS_* lines below and writes the result to site/install.sh, served as
-# https://olympusplugin.ai/install.sh next to the tarball at
-# https://olympusplugin.ai/releases/<version>/olympus-<version>.tgz.
-# The template itself refuses to run.
+# release pins into the OLYMPUS_* / BUN_* / WHATSAPP_BRIDGE_* lines below and
+# writes site/install.sh. The template itself refuses to run.
 #
 # What it does, for the user running it only (no administrator password,
 # nothing written outside $HOME):
-#   1. Checks the Mac: macOS 13 or later on Apple silicon. Intel Macs are
-#      refused: the built-in models Olympus 1.0 depends on ship for Apple
-#      silicon only.
-#   2. Downloads Bun (the JavaScript runtime Olympus runs on) and the Olympus
-#      release, over HTTPS only, and checks each against the SHA-256 pinned in
-#      this file. Nothing downloaded runs, and nothing on the Mac changes,
-#      until both match.
-#   3. Puts them in place:
-#        ~/Library/Application Support/Olympus/runtime/bun     pinned Bun
-#        ~/Library/Application Support/Olympus/app             Olympus
-#        ~/Library/Application Support/Olympus/app.previous    the version an upgrade replaced
-#        ~/.local/bin/olympus                                   the `olympus` command
-#      and, when ~/.local/bin is not on PATH, adds one marked line to
-#      ~/.zprofile (zsh) or ~/.bash_profile (bash). OLYMPUS_NO_MODIFY_PATH=1
-#      skips that.
-#   4. Runs `olympus engine install --restart`, which registers the per-user
-#      LaunchAgent, or preserves an installed server LaunchDaemon without
-#      rewriting its system plist or asking for an administrator password,
-#      starts the engine on this build and waits (up to 60 s) for proof that
-#      the engine runs it and is healthy. It exits non-zero without that proof.
-#      Its output goes to ~/Library/Logs/Olympus/install.log.
-#
-# Re-running is safe. The same release again checks that the installed files
-# are exactly the verified download (replacing them from it when they are
-# not) and that the engine runs this build (restarting it when it does not);
-# it does not touch app.previous. A new release is an upgrade: the new package
-# is swapped in and the engine restarted on it. If the new version does not
-# prove healthy, the previous package is put back, started again, and checked
-# with `engine verify` (the previous package's, or the new one's when the
-# previous predates it). The installer says which of the two outcomes
-# happened; a restore that fails is reported, never ignored.
-# `olympus engine rollback` returns to app.previous later.
-#
-# Safety: every folder the installer manages must be a real folder owned by
-# the user running it (never a symbolic link), checked before anything cached
-# runs or anything changes. The installed Bun runs only when it matches the
-# SHA-256 pinned below (and is made executable when it is not). One installer
-# runs at a time: it holds a lock on a file through the system's lockf, which
-# the operating system releases when the installer's process ends, however it
-# ends, so there is never a stale lock to take over. An upgrade records,
-# under its own random transaction id, that it is swapping folders before the
-# first rename; if it stops partway (an error, Ctrl-C, a power cut), the
-# previous version is put back, then or on the next run. Only the installer
-# that holds the lock and wrote that record ever acts on it; a later
-# installer finishes an interrupted one only after taking the lock, when the
-# installer that wrote it is provably gone.
-#
-# Disk: after install, Olympus downloads its built-in search model (about
-# 225 MB) and a private answer model of 1.3 to 2.7 GB depending on memory
-# (5.7 GB if the large one is chosen). The private model waits, and says so on
-# the dashboard, while the disk has less than its size plus 2 GB free.
+#   1. Checks the Mac: macOS 13 or later on Apple silicon.
+#   2. Downloads the macOS arm64 bundle over HTTPS only (or uses --bundle PATH)
+#      and verifies its SHA-256 and exact byte count before unpacking anything,
+#      plus verifies the bundled Bun 1.4.5 runtime and WhatsApp bridge digests.
+#   3. Installs into ~/Library/Application Support/Olympus2:
+#        runtime/bun                   pinned Bun 1.4.5
+#        bin/olympus-whatsapp-bridge   prebuilt WhatsApp bridge
+#        app/                          Olympus 2.0
+#        app.previous/                 previous 2.0 version on upgrade
+#      and adds ~/.local/bin/olympus (plus a marked PATH line in ~/.zprofile or
+#      ~/.bash_profile when needed; OLYMPUS_NO_MODIFY_PATH=1 skips PATH edits).
+#   4. If an Olympus 1.x installation is found, stops and unloads it, migrates
+#      1.x data with parity verification, and copies OAuth sign-ins by default
+#      (OLYMPUS_NO_COPY_SIGN_INS=1 skips sign-in copy). 1.x data is kept intact.
+#   5. Registers the per-user LaunchAgent (ai.olympusplugin.engine), starts
+#      Olympus, and verifies `olympus status` returns ok. If an upgrade fails
+#      to start, restores the previous version and verifies it comes back ok.
 #
 # Uninstall: curl -fsSL https://olympusplugin.ai/uninstall.sh | sh
-# (source: site/uninstall.sh). It keeps your data; see that script.
 #
-# For a local checkout instead (development):
-#   bun run build && bun dist/cli.js engine install --from-checkout "$PWD"
-#
-# The whole installer runs from one function called on the last line, so a
-# download cut short runs nothing.
+# The whole installer runs from main() on the last line, so a truncated
+# download executes nothing.
 set -eu
 
 # Release pins, written by scripts/publish-release-to-site.ts.
 OLYMPUS_VERSION=@OLYMPUS_VERSION@
+OLYMPUS_BUNDLE_NAME=@OLYMPUS_BUNDLE_NAME@
 OLYMPUS_SHA256=@OLYMPUS_SHA256@
 OLYMPUS_BYTES=@OLYMPUS_BYTES@
-RELEASE_BASE=https://olympusplugin.ai/releases
-# The release's prebuilt WhatsApp bridge for Apple silicon, served beside the
-# tarball as $WHATSAPP_BRIDGE_NAME-darwin-arm64 and placed in the package's
-# tools/whatsapp-bridge/bin/, so pairing WhatsApp needs no Go or C compiler.
-# `none` when the release has none (pairing then builds it from source).
+BUN_VERSION=@BUN_VERSION@
+BUN_EXE_SHA256=@BUN_EXE_SHA256@
 WHATSAPP_BRIDGE_NAME=@WHATSAPP_BRIDGE_NAME@
 WHATSAPP_BRIDGE_SHA256=@WHATSAPP_BRIDGE_SHA256@
-WHATSAPP_BRIDGE_BYTES=@WHATSAPP_BRIDGE_BYTES@
-MACOS_HELPER_NAME=@MACOS_HELPER_NAME@
-MACOS_HELPER_SHA256=@MACOS_HELPER_SHA256@
-MACOS_HELPER_BYTES=@MACOS_HELPER_BYTES@
-MACOS_HELPER_TEAM_ID=@MACOS_HELPER_TEAM_ID@
 
-# Bun, pinned by version and by the SHA-256 and size of its Apple-silicon
-# release archive (from Bun's published SHASUMS256.txt and GitHub's asset
-# digest for bun-v1.4.4, which agree), and by the SHA-256 of the bun program
-# inside that archive, which an already-installed Bun must match before it
-# runs (`bun scripts/publish-release-to-site.ts --pin-bun <zip>` computes it
-# from the pinned archive). Bun 1.4.4 needs macOS 13 or later.
-BUN_VERSION=1.4.4
-BUN_SHA256_DARWIN_AARCH64=c240d7f0ccb90c263a849fcdb09b7ee62630d921348ed6aafda86b9d577bc510
-BUN_BYTES_DARWIN_AARCH64=40323673
-BUN_EXE_SHA256_DARWIN_AARCH64=0a2237cdcfa0d16ef501d9acca9f0026309ef348bea7393a64e8d1e3609565cc
-BUN_BASE=https://github.com/oven-sh/bun/releases/download
+RELEASE_BASE=https://olympusplugin.ai/releases
+RELEASE_FALLBACK_BASE=https://github.com/jamiezigelbaum/Olympus/releases/download
 MACOS_MIN_MAJOR=13
-
+LABEL=ai.olympusplugin.engine
 SUPPORT_EMAIL=support@olympusplugin.ai
 UNINSTALL_COMMAND='curl -fsSL https://olympusplugin.ai/uninstall.sh | sh'
 LAUNCHER_MARK='Written by the Olympus installer'
@@ -116,27 +59,45 @@ die() {
   if [ -n "${2:-}" ]; then printf '%s\n' "$2" >&2; fi
   exit 1
 }
-# The same, for failures after the new version is in place.
 fail() {
   printf '\n%s\n' "$1" >&2
   if [ -n "${2:-}" ]; then printf '%s\n' "$2" >&2; fi
   exit 1
 }
 
-# megabytes <bytes>: "23 MB".
 megabytes() { awk -v b="$1" 'BEGIN { printf "%d MB", (b / 1000000) + 0.5 }'; }
 sha256_of() { shasum -a 256 "$1" | awk '{print $1}'; }
 bytes_of() { wc -c < "$1" | tr -d ' '; }
 
-# fetch <url> <file>: HTTPS only, TLS 1.2 or later, fail on HTTP errors.
-# Retries a dropped connection or a 5xx answer six times, five seconds apart
-# (#1038), and leaves the last HTTP status in FETCH_STATUS for download_advice.
-fetch() { FETCH_STATUS=$(curl -fsSL --proto '=https' --tlsv1.2 --retry 6 --retry-delay 5 -w '%{http_code}' -o "$2" "$1"); }
+fetch() {
+  FETCH_STATUS=$(curl -fsSL --proto '=https' --tlsv1.2 --retry 6 --retry-delay 5 -w '%{http_code}' -o "$2" "$1" 2>/dev/null) || return 1
+}
 download_advice() {
   case "${FETCH_STATUS:-000}" in
     5??) printf 'The download server returned an error (HTTP %s). Try again in a few minutes. Nothing was changed on this Mac.' "$FETCH_STATUS" ;;
     *) printf 'Check the internet connection and run this again. Nothing was changed on this Mac.' ;;
   esac
+}
+
+usage() {
+  say 'Usage: install-macos.sh [--bundle PATH]'
+  say 'A local bundle is checked against the exact release checksum before unpacking or execution.'
+}
+
+parse_args() {
+  LOCAL_BUNDLE=''
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --bundle)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die '--bundle needs a path.'
+        LOCAL_BUNDLE=$2
+        shift 2
+        ;;
+      --bundle=*) LOCAL_BUNDLE=${1#--bundle=}; shift ;;
+      --help|-h) usage; exit 0 ;;
+      *) die "Unknown option: $1" ;;
+    esac
+  done
 }
 
 check_mac() {
@@ -147,7 +108,6 @@ check_mac() {
 
   arch=$(uname -m)
   if [ "$arch" = "x86_64" ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = "1" ]; then
-    # An Apple-silicon Mac running this Terminal under Rosetta.
     arch=arm64
   fi
   case "$arch" in
@@ -162,11 +122,9 @@ check_mac() {
   [ "$major" -ge "$MACOS_MIN_MAJOR" ] \
     || die "this Mac runs macOS $macos." "Olympus needs macOS $MACOS_MIN_MAJOR (Ventura) or later. Update macOS in System Settings, then run this again."
 
-  for tool in curl shasum tar unzip awk cmp diff find ps od mkfifo; do
+  for tool in curl shasum tar awk cmp find ps od mkfifo grep wc tr sed launchctl; do
     command -v "$tool" >/dev/null 2>&1 || die "the $tool command is missing from this Mac."
   done
-  # The lock: macOS's own lockf. (Only a system without /usr/bin/lockf, such
-  # as a test machine, finds one on PATH.)
   if [ -x /usr/bin/lockf ]; then
     LOCKF=/usr/bin/lockf
   else
@@ -174,16 +132,14 @@ check_mac() {
   fi
 }
 
-# --- The folders the installer manages -------------------------------------
+# --- Managed layout safety --------------------------------------------------
 
-# is_mine <path>: the path itself (a link is not followed) belongs to this user.
 is_mine() { [ -n "$(find "$1" -prune -user "$USER_ID" 2>/dev/null)" ]; }
 
 refuse_layout() {
   die "$1" "Olympus installs only into real folders (not symbolic links) that belong to you. Move that aside, then run this again."
 }
 
-# check_dir <path>: absent, or a real folder owned by this user.
 check_dir() {
   if [ -L "$1" ]; then refuse_layout "$1 is a symbolic link."; fi
   [ -e "$1" ] || return 0
@@ -191,7 +147,6 @@ check_dir() {
   is_mine "$1" || refuse_layout "$1 belongs to another user."
 }
 
-# check_file <path>: absent, or a regular file owned by this user.
 check_file() {
   if [ -L "$1" ]; then refuse_layout "$1 is a symbolic link."; fi
   [ -e "$1" ] || return 0
@@ -199,45 +154,33 @@ check_file() {
   is_mine "$1" || refuse_layout "$1 belongs to another user."
 }
 
-# Every managed folder and file, from the home folder down. Runs before
-# anything cached is executed and before anything changes, and again under
-# the lock.
 check_layout() {
-  for dir in "$HOME/Library" "$HOME/Library/Application Support" "$SUPPORT" \
-    "$APP" "$APP.next" "$APP.previous" "$APP.failed" "$RUNTIME" \
-    "$HOME/Library/Logs" "$LOGDIR" "$HOME/.local" "$HOME/.local/bin"; do
+  for dir in "$HOME/Library" "$HOME/Library/Application Support" "$DATA_DIR" \
+    "$APP" "$APP.next" "$APP.previous" "$APP.failed" "$RUNTIME" "$BINDIR" \
+    "$HOME/Library/LaunchAgents" "$HOME/Library/Logs" "$LOGDIR" \
+    "$HOME/.local" "$HOME/.local/bin"; do
     check_dir "$dir"
   done
-  for file in "$BUN" "$LOG" "$LOCK" "$SWAP_STATE"; do
+  for file in "$BUN" "$BUN.previous" "$LOG" "$LOCK" "$SWAP_STATE"; do
     check_file "$file"
   done
 }
 
-# discard <path>: remove a managed folder by renaming it aside first, so an
-# interruption never leaves half of it under its real name.
 discard() {
   if [ ! -e "$1" ] && [ ! -L "$1" ]; then return 0; fi
-  aside="$SUPPORT/.discard.$$"
+  aside="$DATA_DIR/.discard.$$"
   rm -rf "$aside"
   mv "$1" "$aside"
   rm -rf "$aside"
 }
 
-# --- One installer at a time -----------------------------------------------
-#
-# lockf takes an exclusive flock(2) lock on $LOCK, or fails at once when
-# another process holds it, and keeps it while its command runs. Its command
-# reads (and discards) a pipe that only this installer writes to, so it ends,
-# and the lock goes, when this installer closes the pipe or its process ends
-# in any way. The operating system releases the lock; nothing ever decides
-# that a lock is stale, removes it, or takes it over.
+# --- Exclusive lock via lockf -----------------------------------------------
+
 acquire_lock() {
   mkfifo "$WORK/lock.hold" "$WORK/lock.ready"
   "$LOCKF" -k -s -t 0 "$LOCK" /bin/sh -c 'echo held; exec cat >/dev/null' \
     <"$WORK/lock.hold" >"$WORK/lock.ready" 2>/dev/null &
   LOCK_HELPER=$!
-  # Only this installer holds the pipe open: cli() closes it for the engine
-  # commands it runs, so no process outlives the installer holding the lock.
   exec 8>"$WORK/lock.hold"
   held=""
   read -r held <"$WORK/lock.ready" || true
@@ -252,11 +195,9 @@ acquire_lock() {
     die "another Olympus installer is running." "Wait for it to finish, then run this again."
   fi
   LOCKED=1
-  # For the message another installer shows; the lock is lockf's, not this text.
   printf '%s %s\n' "$$" "$TXID" > "$LOCK"
 }
 
-# holds_lock: this installer took the lock and its lockf still holds it.
 holds_lock() {
   [ "$LOCKED" = 1 ] || return 1
   helper_state=$(ps -o stat= -p "$LOCK_HELPER" 2>/dev/null || true)
@@ -265,9 +206,6 @@ holds_lock() {
 
 release_lock() {
   if [ "$LOCKED" != 1 ]; then
-    # Interrupted while taking the lock: the helper may still be waiting on
-    # the pipe this installer never opened. It is this installer's own child;
-    # ending it is safe, and frees the lock if it had just been granted.
     if [ -n "${LOCK_HELPER:-}" ]; then
       kill "$LOCK_HELPER" 2>/dev/null || true
       wait "$LOCK_HELPER" 2>/dev/null || true
@@ -280,22 +218,13 @@ release_lock() {
   wait "$LOCK_HELPER" 2>/dev/null || true
 }
 
-# --- Interrupted upgrades --------------------------------------------------
-#
-# An upgrade writes $SWAP_STATE ("upgrade <transaction id>") after removing
-# the old app.previous and before its first rename, and removes it once the
-# new version is proven healthy or the previous one is back. Only an
-# installer holding the lock runs this: at its start, for whatever an
-# interrupted installer left (that installer is gone, or the lock would not
-# have been free), and on its own exit, for its own transaction only. The
-# folders an upgrade can leave behind, and what puts the previous version back:
-#   app missing, app.previous present        rename app.previous to app
-#   app (new) and app.previous (old) present  only with $SWAP_STATE: swap back
-#   app.failed present (a restore was cut short) with app present: remove it
+# --- Interrupted upgrade recovery ------------------------------------------
+
 recover_swap() {
   kind=$(awk 'NR == 1 { print $1 }' "$SWAP_STATE" 2>/dev/null || true)
   if [ ! -d "$APP" ] && [ -d "$APP.previous" ]; then
     mv "$APP.previous" "$APP" || return 1
+    if [ -f "$BUN.previous" ]; then mv "$BUN.previous" "$BUN" || true; fi
     step "Put back the version an interrupted upgrade had moved aside."
   elif [ "$kind" = upgrade ] && [ -d "$APP" ] && [ -d "$APP.previous" ]; then
     rm -rf "$APP.failed"
@@ -304,21 +233,17 @@ recover_swap() {
       mv "$APP.failed" "$APP" || true
       return 1
     fi
+    if [ -f "$BUN.previous" ]; then mv "$BUN.previous" "$BUN" || true; fi
     step "Put back the version that was installed before an interrupted upgrade."
   fi
   rm -rf "$APP.failed" "$APP.next"
   rm -f "$SWAP_STATE"
 }
 
-# owns_swap: the swap record is this installer's own transaction.
 owns_swap() {
   [ -f "$SWAP_STATE" ] && [ "$(cat "$SWAP_STATE" 2>/dev/null || true)" = "upgrade $TXID" ]
 }
 
-# On any exit: this installer's own upgrade that did not reach its outcome
-# puts the previous version back, while this installer still holds the lock;
-# then the lock and the download folder go. Anything else (an installer that
-# never took the lock, a record another installer wrote) is left alone.
 cleanup() {
   status=$?
   trap - EXIT
@@ -334,77 +259,352 @@ cleanup() {
   exit "$status"
 }
 
-# --- Bun and the Olympus package -------------------------------------------
+# --- Bundle verification & extraction ---------------------------------------
 
-# The installed Bun, when it is the pinned program (its bytes; its mode is
-# set separately).
-bun_is_pinned() {
-  [ -f "$BUN" ] && [ ! -L "$BUN" ] && [ "$(sha256_of "$BUN")" = "$BUN_EXE_SHA256_DARWIN_AARCH64" ]
+verify_and_unpack_bundle() {
+  bundle_file=$1
+  if [ "$(sha256_of "$bundle_file")" != "$OLYMPUS_SHA256" ] || [ "$(bytes_of "$bundle_file")" != "$OLYMPUS_BYTES" ]; then
+    die "the Olympus download did not match its checksum, so it was not used." "Nothing was changed on this Mac. Run this again; if it happens again, email $SUPPORT_EMAIL."
+  fi
+
+  tar -tzf "$bundle_file" > "$WORK/names" || die "the Olympus download is not a readable archive."
+  awk '
+    /^\// || /(^|\/)\.\.?($|\/)/ || /\/\// || /[[:cntrl:]]/ { bad = 1 }
+    !($0 == "bundle-manifest.json" || $0 ~ /^(runtime|bin|olympus)(\/|$)/) { bad = 1 }
+    END { exit bad }
+  ' "$WORK/names" || die "the Olympus archive contains an unsafe path."
+
+  tar -tvzf "$bundle_file" > "$WORK/types" || die "the Olympus archive metadata could not be read."
+  awk '
+    {
+      t = substr($0, 1, 1)
+      if (t != "-" && t != "d" && t != "l") { bad = 1 }
+      if (t == "l") {
+        pos = index($0, " -> ")
+        if (pos == 0) { bad = 1; next }
+        target = substr($0, pos + 4)
+        left = substr($0, 1, pos - 1)
+        if (target ~ /^\//) { bad = 1 }
+        if (left !~ /olympus\/v2\/node_modules\//) { bad = 1 }
+        if (target ~ /(^|\/)\.\.\/\.\.\/\.\.(\/|$)/) { bad = 1 }
+      }
+    }
+    END { exit bad }
+  ' "$WORK/types" || die "the Olympus archive contains a disallowed file type or symbolic link."
+
+  mkdir "$WORK/unpacked"
+  tar -xzf "$bundle_file" -C "$WORK/unpacked" || die "the Olympus download could not be unpacked."
+
+  BUNDLE_BUN="$WORK/unpacked/runtime/bun"
+  BUNDLE_BRIDGE="$WORK/unpacked/bin/olympus-whatsapp-bridge"
+  BUNDLE_TG="$WORK/unpacked/bin/telegram-telethon-reader.py"
+  RELEASE="$WORK/unpacked/olympus"
+
+  if [ ! -f "$BUNDLE_BUN" ] || [ -L "$BUNDLE_BUN" ]; then
+    die "the Olympus bundle is missing runtime/bun."
+  fi
+  [ "$(sha256_of "$BUNDLE_BUN")" = "$BUN_EXE_SHA256" ] \
+    || die "the bundled Bun runtime did not match its checksum, so it was not used."
+  chmod 755 "$BUNDLE_BUN"
+
+  if [ ! -f "$BUNDLE_BRIDGE" ] || [ -L "$BUNDLE_BRIDGE" ]; then
+    die "the Olympus bundle is missing bin/olympus-whatsapp-bridge."
+  fi
+  [ "$(sha256_of "$BUNDLE_BRIDGE")" = "$WHATSAPP_BRIDGE_SHA256" ] \
+    || die "the bundled WhatsApp bridge did not match its checksum, so it was not used."
+  chmod 755 "$BUNDLE_BRIDGE"
+
+  [ -f "$RELEASE/package.json" ] && [ -f "$RELEASE/bin/olympus" ] \
+    && [ -f "$RELEASE/v2/scripts/olympus-cli.ts" ] \
+    && [ -f "$RELEASE/v2/packages/olympus/src/engine/main.ts" ] \
+    || die "the Olympus bundle is missing required 2.0 runtime files."
+
+  [ "$("$BUNDLE_BUN" --no-env-file --version)" = "$BUN_VERSION" ] \
+    || die "the bundled Bun runtime could not execute or reported the wrong version."
+  "$BUNDLE_BUN" --no-env-file -e 'const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(p.name!=="olympus" || p.version!==process.argv[2]) process.exit(1)' \
+    "$RELEASE/package.json" "$OLYMPUS_VERSION" \
+    || die "the package identity inside the bundle disagrees with the release pins."
+
+  printf '%s\n' "$OLYMPUS_SHA256" > "$RELEASE/$RECEIPT_NAME"
 }
 
-# Download Bun into $WORK and check it: the archive and the program in it.
-download_bun() {
-  [ ! -f "$WORK/bun-darwin-aarch64/bun" ] || return 0
-  step "Downloading Bun $BUN_VERSION, the runtime Olympus uses ($(megabytes "$BUN_BYTES_DARWIN_AARCH64"))..."
-  fetch "$BUN_BASE/bun-v$BUN_VERSION/bun-darwin-aarch64.zip" "$WORK/bun.zip" \
-    || die "Bun could not be downloaded." "$(download_advice)"
-  if [ "$(sha256_of "$WORK/bun.zip")" != "$BUN_SHA256_DARWIN_AARCH64" ] || [ "$(bytes_of "$WORK/bun.zip")" != "$BUN_BYTES_DARWIN_AARCH64" ]; then
-    die "the Bun download did not match its checksum, so it was not used." "Nothing was changed on this Mac. Run this again; if it happens again, email $SUPPORT_EMAIL."
-  fi
-  (cd "$WORK" && unzip -q bun.zip) || die "the Bun download could not be unpacked."
-  if [ ! -f "$WORK/bun-darwin-aarch64/bun" ] || [ -L "$WORK/bun-darwin-aarch64/bun" ]; then
-    die "the Bun download has no bun program in it."
-  fi
-  [ "$(sha256_of "$WORK/bun-darwin-aarch64/bun")" = "$BUN_EXE_SHA256_DARWIN_AARCH64" ] \
-    || die "the bun program in the Bun download did not match its checksum, so it was not used." "Run this again; if it happens again, email $SUPPORT_EMAIL."
+# --- Service helpers --------------------------------------------------------
+
+stop_launchd_agent() {
+  target="gui/$USER_ID/$LABEL"
+  launchctl bootout "$target" >/dev/null 2>&1 || true
+  tries=0
+  while :; do
+    printed=0
+    launchctl print "$target" >/dev/null 2>&1 || printed=$?
+    case "$printed" in 113|3) return 0 ;; esac
+    tries=$((tries + 1))
+    [ "$tries" -lt 30 ] || return 1
+    [ "$tries" -ne 2 ] || step "Waiting for Olympus to stop..."
+    sleep 1
+  done
 }
 
-# same_package <a> <b>: the same package.json and the same dist/, byte for byte.
-# place_bridge <package dir>: the verified bridge into the package, owner-only
-# writable and executable, as pairing requires of it.
-place_bridge() {
-  mkdir -p "$1/tools/whatsapp-bridge/bin"
-  cp "$WORK/whatsapp-bridge" "$1/tools/whatsapp-bridge/bin/$WHATSAPP_BRIDGE_NAME.next"
-  chmod 755 "$1/tools/whatsapp-bridge/bin/$WHATSAPP_BRIDGE_NAME.next"
-  mv "$1/tools/whatsapp-bridge/bin/$WHATSAPP_BRIDGE_NAME.next" "$1/tools/whatsapp-bridge/bin/$WHATSAPP_BRIDGE_NAME"
+cli_exec() {
+  pkg=$1
+  shift
+  OLYMPUS_DATA_DIR="$DATA_DIR" "$BUN" --no-env-file "$pkg/v2/scripts/olympus-cli.ts" "$@" >> "$LOG" 2>&1 </dev/null 8>&-
+}
+
+wait_for_status_ok() {
+  pkg=$1
+  max_wait=${OLYMPUS_INSTALL_STATUS_WAIT_S:-60}
+  waited=0
+  while :; do
+    if OLYMPUS_DATA_DIR="$DATA_DIR" "$BUN" --no-env-file "$pkg/v2/scripts/olympus-cli.ts" status --json > "$WORK/status.json" 2>> "$LOG" </dev/null 8>&-; then
+      if "$BUN" --no-env-file -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(!s || typeof s.engine_version!=="string" || s.ok===false) process.exit(1);' "$WORK/status.json" 2>> "$LOG" </dev/null 8>&-; then
+        return 0
+      fi
+    fi
+    [ "$waited" -lt "$max_wait" ] || return 1
+    sleep 2
+    waited=$((waited + 2))
+  done
+}
+
+start_v2_engine() {
+  pkg=$1
+  step "Starting Olympus in the background (this can take up to a minute)..."
+  stop_launchd_agent || true
+  # Remove our managed plist so `olympus setup` writes the exact service definition for this build.
+  if [ -f "$PLIST" ] && [ ! -L "$PLIST" ]; then
+    rm -f "$PLIST"
+  fi
+  if ! cli_exec "$pkg" setup --data-dir "$DATA_DIR"; then
+    return 1
+  fi
+  wait_for_status_ok "$pkg"
+}
+
+place_runtime_and_helpers() {
+  mkdir -p "$RUNTIME" "$BINDIR"
+  chmod 700 "$DATA_DIR" "$RUNTIME" "$BINDIR"
+
+  cp "$BUNDLE_BUN" "$RUNTIME/bun.next"
+  chmod 755 "$RUNTIME/bun.next"
+  mv -f "$RUNTIME/bun.next" "$BUN"
+  [ "$(sha256_of "$BUN")" = "$BUN_EXE_SHA256" ] || die "the Bun runtime put in place does not match its checksum."
+
+  cp "$BUNDLE_BRIDGE" "$BINDIR/olympus-whatsapp-bridge.next"
+  chmod 755 "$BINDIR/olympus-whatsapp-bridge.next"
+  mv -f "$BINDIR/olympus-whatsapp-bridge.next" "$BINDIR/olympus-whatsapp-bridge"
+  [ "$(sha256_of "$BINDIR/olympus-whatsapp-bridge")" = "$WHATSAPP_BRIDGE_SHA256" ] \
+    || die "the WhatsApp bridge put in place does not match its checksum."
+
+  if [ -f "$BUNDLE_TG" ]; then
+    cp "$BUNDLE_TG" "$BINDIR/telegram-telethon-reader.py.next"
+    chmod 755 "$BINDIR/telegram-telethon-reader.py.next"
+    mv -f "$BINDIR/telegram-telethon-reader.py.next" "$BINDIR/telegram-telethon-reader.py"
+  fi
+}
+
+# --- Olympus 1.x detection & migration -------------------------------------
+
+has_v1_data_files() {
+  d=$1
+  [ -d "$d" ] || return 1
+  [ -d "$d/sources" ] && return 0
+  [ -f "$d/registry.json" ] && return 0
+  for f in "$d"/*-connector-store.sqlite; do
+    [ -f "$f" ] && return 0
+  done
+  return 1
+}
+
+find_v1_data_root() {
+  for cand in "$HOME/.local/share/openclaw/olympus" "$HOME/.local/share/olympus"; do
+    if has_v1_data_files "$cand"; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_v1_config_dir() {
+  if [ -d "$HOME/.config/olympus" ]; then
+    printf '%s\n' "$HOME/.config/olympus"
+    return 0
+  fi
+  if [ -d "$HOME/.olympus" ]; then
+    printf '%s\n' "$HOME/.olympus"
+    return 0
+  fi
+  return 1
+}
+
+is_v1_plist() {
+  [ -f "$PLIST" ] && [ ! -L "$PLIST" ] || return 1
+  if grep -Fq "Application Support/Olympus2" "$PLIST" 2>/dev/null; then
+    return 1
+  fi
+  grep -Eq "Application Support/Olympus/|dist/cli\.js|__engine-run" "$PLIST" 2>/dev/null
+}
+
+stop_v1_if_present() {
+  if [ -f /Library/LaunchDaemons/ai.olympusplugin.engine.plist ]; then
+    step "Note: a 1.x server daemon exists at /Library/LaunchDaemons/ai.olympusplugin.engine.plist; Olympus 2.0 runs as a per-user LaunchAgent only."
+  fi
+  if is_v1_plist; then
+    step "Found an Olympus 1.x installation. Stopping and unloading it..."
+    stop_launchd_agent \
+      || die "Olympus 1.x could not be stopped cleanly." "Stop it manually and rerun this installer. Your 1.x data was not modified."
+    rm -f "$PLIST"
+  fi
+}
+
+run_v1_migration_if_needed() {
+  V1_MIGRATED=0
+  V1_SIGNINS_COPIED=0
+  V1_ROOT=$(find_v1_data_root 2>/dev/null || true)
+  [ -n "$V1_ROOT" ] || return 0
+  if [ -f "$V1_MARKER" ]; then
+    return 0
+  fi
+
+  V1_CONFIG=$(find_v1_config_dir 2>/dev/null || true)
+  V1_WA_STATE="$HOME/.local/share/olympus/whatsapp-live"
+  MIGRATE_WORK="$HOME/.cache/olympus2-migrate-work"
+  MIGRATE_BACKUP="$HOME/.local/share/olympus-v1-backup"
+  mkdir -p "$HOME/.cache" "$HOME/.local/share"
+  rm -rf "$MIGRATE_WORK"
+  mkdir -p "$MIGRATE_WORK" "$MIGRATE_BACKUP"
+  chmod 700 "$MIGRATE_WORK" "$MIGRATE_BACKUP"
+
+  step "Migrating your Olympus 1.x data from $V1_ROOT (keeping 1.x data in place)..."
+  set -- "$APP/v2/tools/migrate-v1/src/main.ts" \
+    --root "$V1_ROOT" \
+    --data-dir "$DATA_DIR" \
+    --work-dir "$MIGRATE_WORK" \
+    --backup-dir "$MIGRATE_BACKUP"
+  if [ -n "$V1_CONFIG" ]; then
+    set -- "$@" --owner-config-dir "$V1_CONFIG"
+  fi
+  if [ -d "$V1_WA_STATE" ]; then
+    set -- "$@" --whatsapp-state-dir "$V1_WA_STATE"
+  fi
+
+  if ! "$BUN" --no-env-file "$@" >> "$LOG" 2>&1 </dev/null 8>&-; then
+    rm -rf "$MIGRATE_WORK"
+    fail "Olympus 1.x migration failed." "Your 1.x data at $V1_ROOT was left untouched. Details are in $LOG."
+  fi
+
+  step "Verifying migrated data parity..."
+  if ! "$BUN" --no-env-file "$@" --verify-only >> "$LOG" 2>&1 </dev/null 8>&-; then
+    rm -rf "$MIGRATE_WORK"
+    fail "Olympus 1.x migration parity verification failed." "Your 1.x data at $V1_ROOT was left untouched. Details are in $LOG."
+  fi
+  rm -rf "$MIGRATE_WORK"
+
+  SIGNINS_SUMMARY='{"copied":[],"skipped":[]}'
+  if [ "${OLYMPUS_NO_COPY_SIGN_INS:-0}" != 1 ] && [ -n "$V1_CONFIG" ] && [ -f "$V1_CONFIG/handles.json" ]; then
+    step "Copying your existing sign-ins to Olympus 2.0..."
+    if SIGNINS_OUT=$("$BUN" --no-env-file "$APP/v2/tools/migrate-v1/src/main.ts" \
+      --copy-sign-ins \
+      --data-dir "$DATA_DIR" \
+      --owner-config-dir "$V1_CONFIG" 2>> "$LOG" </dev/null 8>&-); then
+      SIGNINS_SUMMARY=$(printf '%s\n' "$SIGNINS_OUT" | tail -n 1)
+      V1_SIGNINS_COPIED=1
+      printf 'copy-sign-ins: %s\n' "$SIGNINS_SUMMARY" >> "$LOG"
+    else
+      step "Note: some sign-ins could not be copied automatically; reconnect them in the dashboard."
+    fi
+  fi
+
+  umask 077
+  printf '{"migrated_at":"%s","v1_root":"%s","v1_config":"%s","sign_ins":%s}\n' \
+    "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$V1_ROOT" "${V1_CONFIG:-}" "$SIGNINS_SUMMARY" > "$V1_MARKER"
+  chmod 600 "$V1_MARKER"
+  V1_MIGRATED=1
+}
+
+# --- Launcher & PATH --------------------------------------------------------
+
+is_olympus_launcher() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  grep -qF "$LAUNCHER_MARK" "$1" 2>/dev/null && return 0
+  grep -Eq 'Application Support/Olympus/app/dist/cli\.js|OLYMPUS_STANDALONE' "$1" 2>/dev/null
+}
+
+install_command() {
+  BIN_DIR="$HOME/.local/bin"
+  LAUNCHER="$BIN_DIR/olympus"
+  if [ -L "$LAUNCHER" ] || { [ -e "$LAUNCHER" ] && ! is_olympus_launcher "$LAUNCHER"; }; then
+    step "Left $LAUNCHER alone: this installer did not write it."
+    return 0
+  fi
+  mkdir -p "$BIN_DIR"
+  rm -f "$LAUNCHER.next"
+  cat > "$LAUNCHER.next" <<'LAUNCHER'
+#!/bin/sh
+# Written by the Olympus installer (https://olympusplugin.ai/install.sh).
+# The uninstaller (https://olympusplugin.ai/uninstall.sh) removes it.
+OLYMPUS_BUN="$HOME/Library/Application Support/Olympus2/runtime/bun"
+export OLYMPUS_BUN
+exec "$HOME/Library/Application Support/Olympus2/app/bin/olympus" "$@"
+LAUNCHER
+  chmod 755 "$LAUNCHER.next"
+  mv -f "$LAUNCHER.next" "$LAUNCHER"
+  case ":${PATH:-}:" in *":$BIN_DIR:"*) return 0 ;; esac
+  if [ "${OLYMPUS_NO_MODIFY_PATH:-}" = 1 ]; then return 0; fi
+  case "${SHELL:-/bin/zsh}" in
+    */zsh) PROFILE="$HOME/.zprofile" ;;
+    */bash) PROFILE="$HOME/.bash_profile" ;;
+    *) return 0 ;;
+  esac
+  if ! grep -qF "$PATH_MARK" "$PROFILE" 2>/dev/null; then
+    # shellcheck disable=SC2016
+    printf '\nexport PATH="$HOME/.local/bin:$PATH" %s\n' "$PATH_MARK" >> "$PROFILE"
+    step "Added ~/.local/bin to your PATH in $PROFILE."
+  fi
 }
 
 same_package() {
-  [ -f "$1/package.json" ] && [ -f "$2/package.json" ] && [ -f "$2/dist/cli.js" ] \
+  [ -f "$1/package.json" ] && [ -f "$2/package.json" ] \
+    && [ -f "$2/bin/olympus" ] && [ -f "$2/v2/scripts/olympus-cli.ts" ] \
+    && [ -f "$2/v2/packages/olympus/src/engine/main.ts" ] \
     && cmp -s "$1/package.json" "$2/package.json" \
-    && diff -rq "$1/dist" "$2/dist" >/dev/null 2>&1
+    && cmp -s "$1/bin/olympus" "$2/bin/olympus" \
+    && cmp -s "$1/v2/scripts/olympus-cli.ts" "$2/v2/scripts/olympus-cli.ts" \
+    && cmp -s "$1/v2/packages/olympus/src/engine/main.ts" "$2/v2/packages/olympus/src/engine/main.ts"
 }
 
-# cli <package dir> <args...>: that package's engine CLI on the pinned Bun, into the log.
-cli() {
-  pkg=$1
-  shift
-  "$BUN" "$pkg/dist/cli.js" "$@" >> "$LOG" 2>&1 </dev/null 8>&-
-}
-
-start_engine() {
-  step "Starting Olympus in the background (this can take up to a minute)..."
-  cli "$APP" engine install --bun "$BUN" --restart
+finish() {
+  install_command
+  say ""
+  say "Olympus is installed and running in the background on this Mac."
+  say ""
+  say "Open http://localhost:41900 in your browser to see your dashboard."
+  if [ "${V1_MIGRATED:-0}" = 1 ]; then
+    say ""
+    say "Your Olympus 1.x data was migrated to $DATA_DIR."
+    if [ "${V1_SIGNINS_COPIED:-0}" = 1 ]; then
+      say "Your existing sign-ins were copied automatically."
+    fi
+    say "Your 1.x data at $V1_ROOT was kept in place and was not deleted."
+  fi
+  say ""
+  say "To connect ChatGPT, Claude or other agents, open the dashboard's Agents page."
+  say "Olympus downloads its built-in models in the background."
+  say "You can see progress and check status anytime with: olympus status"
+  say "To uninstall: $UNINSTALL_COMMAND"
 }
 
 main() {
-  case "$OLYMPUS_VERSION$OLYMPUS_SHA256$OLYMPUS_BYTES" in
+  parse_args "$@"
+  case "$OLYMPUS_VERSION$OLYMPUS_BUNDLE_NAME$OLYMPUS_SHA256$OLYMPUS_BYTES$BUN_VERSION$BUN_EXE_SHA256$WHATSAPP_BRIDGE_NAME$WHATSAPP_BRIDGE_SHA256" in
     *@*) die "this is the installer template, not a release." "Use the published installer: curl -fsSL https://olympusplugin.ai/install.sh | sh" ;;
   esac
   printf '%s' "$OLYMPUS_SHA256" | grep -Eq '^[0-9a-f]{64}$' || die "the installer's release checksum is malformed."
-  case "$OLYMPUS_BYTES" in ''|*[!0-9]*) die "the installer's release size is malformed." ;; esac
-  if [ "$WHATSAPP_BRIDGE_NAME" != none ]; then
-    printf '%s' "$WHATSAPP_BRIDGE_NAME" | grep -Eq '^olympus-whatsapp-bridge-[0-9a-f]{16}$' || die "the installer's WhatsApp bridge name is malformed."
-    printf '%s' "$WHATSAPP_BRIDGE_SHA256" | grep -Eq '^[0-9a-f]{64}$' || die "the installer's WhatsApp bridge checksum is malformed."
-    case "$WHATSAPP_BRIDGE_BYTES" in ''|*[!0-9]*) die "the installer's WhatsApp bridge size is malformed." ;; esac
-  fi
-
-  if [ "$MACOS_HELPER_NAME" != none ]; then
-    printf '%s' "$MACOS_HELPER_NAME" | grep -Eq '^olympus-engine-helper-[0-9a-f]{16}\.zip$' || die "the installer's helper name is malformed."
-    printf '%s' "$MACOS_HELPER_SHA256" | grep -Eq '^[0-9a-f]{64}$' || die "the installer's helper checksum is malformed."
-    printf '%s' "$MACOS_HELPER_TEAM_ID" | grep -Eq '^[A-Z0-9]{10}$' || die "the installer's helper team is malformed."
-    case "$MACOS_HELPER_BYTES" in ''|*[!0-9]*|0) die "the installer's helper size is malformed." ;; esac
-  fi
+  printf '%s' "$BUN_EXE_SHA256" | grep -Eq '^[0-9a-f]{64}$' || die "the installer's Bun checksum is malformed."
+  printf '%s' "$WHATSAPP_BRIDGE_SHA256" | grep -Eq '^[0-9a-f]{64}$' || die "the installer's WhatsApp bridge checksum is malformed."
+  printf '%s' "$WHATSAPP_BRIDGE_NAME" | grep -Eq '^olympus-whatsapp-bridge-[0-9a-f]{16}$' || die "the installer's WhatsApp bridge name is malformed."
+  case "$OLYMPUS_BYTES" in ''|*[!0-9]*|0) die "the installer's release size is malformed." ;; esac
 
   say "Installing Olympus $OLYMPUS_VERSION for $(id -un 2>/dev/null || echo you) on this Mac."
   say "It needs no administrator password and changes nothing outside your home folder."
@@ -416,25 +616,28 @@ main() {
   step "This Mac is supported (Apple silicon, macOS $macos)."
 
   USER_ID=$(id -u)
-  SUPPORT="$HOME/Library/Application Support/Olympus"
-  APP="$SUPPORT/app"
-  RUNTIME="$SUPPORT/runtime"
+  DATA_DIR="$HOME/Library/Application Support/Olympus2"
+  APP="$DATA_DIR/app"
+  RUNTIME="$DATA_DIR/runtime"
   BUN="$RUNTIME/bun"
-  LOCK="$SUPPORT/.install-lock"
-  SWAP_STATE="$SUPPORT/.install-swap"
+  BINDIR="$DATA_DIR/bin"
+  PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+  LOCK="$DATA_DIR/.install-lock"
+  SWAP_STATE="$DATA_DIR/.install-swap"
+  V1_MARKER="$DATA_DIR/.v1-migration-done"
   LOGDIR="$HOME/Library/Logs/Olympus"
   LOG="$LOGDIR/install.log"
   RECEIPT_NAME=.olympus-release-sha256
-  ARTIFACT="olympus-$OLYMPUS_VERSION.tgz"
-  ARTIFACT_URL="$RELEASE_BASE/$OLYMPUS_VERSION/$ARTIFACT"
   LOCKED=0
   LOCK_HELPER=""
   WORK=""
-  # This run's transaction id, in the lock and in any swap record it writes.
+  V1_MIGRATED=0
+  V1_SIGNINS_COPIED=0
+  V1_ROOT=""
+
   TXID=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
   printf '%s' "$TXID" | grep -Eq '^[0-9a-f]{32}$' || die "a random transaction id could not be read from /dev/urandom."
 
-  # Before anything cached runs or anything changes.
   check_layout
 
   trap cleanup EXIT
@@ -442,165 +645,101 @@ main() {
   trap 'exit 143' TERM
   WORK=$(mktemp -d "${TMPDIR:-/tmp}/olympus-install.XXXXXX")
 
-  # 1. Download and verify everything before changing anything.
-  if ! bun_is_pinned; then download_bun; fi
-
-  step "Downloading Olympus $OLYMPUS_VERSION ($(megabytes "$OLYMPUS_BYTES"))..."
-  fetch "$ARTIFACT_URL" "$WORK/$ARTIFACT" \
-    || die "Olympus could not be downloaded from $ARTIFACT_URL." "$(download_advice)"
-  if [ "$(sha256_of "$WORK/$ARTIFACT")" != "$OLYMPUS_SHA256" ] || [ "$(bytes_of "$WORK/$ARTIFACT")" != "$OLYMPUS_BYTES" ]; then
-    die "the Olympus download did not match its checksum, so it was not used." "Nothing was changed on this Mac. Run this again; if it happens again, email $SUPPORT_EMAIL."
-  fi
-  mkdir "$WORK/unpacked"
-  tar -xzf "$WORK/$ARTIFACT" -C "$WORK/unpacked" || die "the Olympus download could not be unpacked."
-  [ -f "$WORK/unpacked/package/dist/cli.js" ] || die "the Olympus download has no dist/cli.js."
-  printf '%s\n' "$OLYMPUS_SHA256" > "$WORK/unpacked/package/$RECEIPT_NAME"
-  RELEASE="$WORK/unpacked/package"
-  if [ "$WHATSAPP_BRIDGE_NAME" != none ]; then
-    step "Downloading the WhatsApp bridge ($(megabytes "$WHATSAPP_BRIDGE_BYTES"))..."
-    fetch "$RELEASE_BASE/$OLYMPUS_VERSION/$WHATSAPP_BRIDGE_NAME-darwin-arm64" "$WORK/whatsapp-bridge" \
-      || die "the WhatsApp bridge could not be downloaded." "$(download_advice)"
-    if [ "$(sha256_of "$WORK/whatsapp-bridge")" != "$WHATSAPP_BRIDGE_SHA256" ] || [ "$(bytes_of "$WORK/whatsapp-bridge")" != "$WHATSAPP_BRIDGE_BYTES" ]; then
-      die "the WhatsApp bridge download did not match its checksum, so it was not used." "Nothing was changed on this Mac. Run this again; if it happens again, email $SUPPORT_EMAIL."
-    fi
-    place_bridge "$RELEASE"
-  fi
-  HELPER_READY=0
-  if [ "$MACOS_HELPER_NAME" != none ]; then
-    if fetch "$RELEASE_BASE/$OLYMPUS_VERSION/$MACOS_HELPER_NAME" "$WORK/helper.zip"; then
-      if [ "$(sha256_of "$WORK/helper.zip")" != "$MACOS_HELPER_SHA256" ] || [ "$(bytes_of "$WORK/helper.zip")" != "$MACOS_HELPER_BYTES" ]; then
-        die "the helper download did not match its checksum, so it was not used." "Nothing was changed on this Mac. Run this again."
+  # 1. Obtain and verify the platform bundle before changing anything.
+  if [ -n "$LOCAL_BUNDLE" ]; then
+    [ -f "$LOCAL_BUNDLE" ] && [ ! -L "$LOCAL_BUNDLE" ] || die "local bundle is not a regular file: $LOCAL_BUNDLE"
+    step "Verifying local Olympus $OLYMPUS_VERSION bundle..."
+    cp "$LOCAL_BUNDLE" "$WORK/$OLYMPUS_BUNDLE_NAME" || die "could not copy local bundle."
+  else
+    PRIMARY_URL="$RELEASE_BASE/$OLYMPUS_VERSION/$OLYMPUS_BUNDLE_NAME"
+    FALLBACK_URL="$RELEASE_FALLBACK_BASE/v$OLYMPUS_VERSION/$OLYMPUS_BUNDLE_NAME"
+    step "Downloading Olympus $OLYMPUS_VERSION ($(megabytes "$OLYMPUS_BYTES"))..."
+    if ! fetch "$PRIMARY_URL" "$WORK/$OLYMPUS_BUNDLE_NAME"; then
+      if ! fetch "$FALLBACK_URL" "$WORK/$OLYMPUS_BUNDLE_NAME"; then
+        die "Olympus could not be downloaded from $PRIMARY_URL." "$(download_advice)"
       fi
-      mkdir "$WORK/helper"
-      if ditto -x -k "$WORK/helper.zip" "$WORK/helper" && [ -d "$WORK/helper/Olympus Engine.app" ]; then HELPER_READY=1; fi
     fi
   fi
-  step "The downloads match their published checksums."
+  verify_and_unpack_bundle "$WORK/$OLYMPUS_BUNDLE_NAME"
+  step "The download matches its published checksums."
 
-  # 2. One installer at a time; finish what an interrupted one left.
-  mkdir -p "$SUPPORT" "$LOGDIR"
-  chmod 700 "$SUPPORT" "$LOGDIR"
+  # 2. Acquire exclusive lock and recover any interrupted upgrade.
+  mkdir -p "$DATA_DIR" "$LOGDIR"
+  chmod 700 "$DATA_DIR" "$LOGDIR"
   acquire_lock
   check_layout
-  rm -rf "$SUPPORT"/.discard.*
-  printf '\n== Olympus installer %s, %s\n' "$OLYMPUS_VERSION" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$LOG"
+  rm -rf "$DATA_DIR"/.discard.*
+  printf '\n== Olympus 2.0 installer %s, %s\n' "$OLYMPUS_VERSION" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$LOG"
   recover_swap || die "an interrupted upgrade left $APP.previous that could not be put back." "Details may be in $LOG. Email $SUPPORT_EMAIL."
 
-  # The runtime. A running engine keeps the Bun it started with: the file is
-  # replaced by rename, never rewritten in place.
-  if ! bun_is_pinned; then
-    download_bun
-    mkdir -p "$RUNTIME"
-    rm -rf "$RUNTIME/bun.next"
-    mv "$WORK/bun-darwin-aarch64/bun" "$RUNTIME/bun.next"
-    chmod 755 "$RUNTIME/bun.next"
-    mv "$RUNTIME/bun.next" "$BUN"
-    bun_is_pinned || die "the Bun put in place does not match its checksum."
-  fi
-  # The right bytes are not enough: it must be executable (only by its owner
-  # to change). chmod keeps the file, so a running engine is unaffected.
-  if ! chmod 755 "$BUN" || [ ! -x "$BUN" ]; then
-    die "the Bun runtime at $BUN could not be made executable." "Details may be in $LOG. Email $SUPPORT_EMAIL."
-  fi
+  # 3. Stop and unload Olympus 1.x if present.
+  stop_v1_if_present
 
-  # The helper can restart the engine too, so prepare the next release's
-  # model before touching it or swapping the app.
-  if [ -f "$APP/dist/cli.js" ] && ! same_package "$RELEASE" "$APP"; then
-    if ! (cd "$RELEASE" && "$BUN" --no-env-file "$RELEASE/dist/cli.js" __prefetch-private-model) </dev/null 8>&-; then
-      step "Private model preparation did not finish. Olympus will continue the update and download the model if needed after restart."
+  # 4. Same-version re-run (repair / ensure running).
+  if [ -f "$APP/$RECEIPT_NAME" ] && [ "$(cat "$APP/$RECEIPT_NAME")" = "$OLYMPUS_SHA256" ] \
+    && [ -f "$BUN" ] && [ "$(sha256_of "$BUN")" = "$BUN_EXE_SHA256" ] \
+    && [ -f "$BINDIR/olympus-whatsapp-bridge" ] && [ "$(sha256_of "$BINDIR/olympus-whatsapp-bridge")" = "$WHATSAPP_BRIDGE_SHA256" ] \
+    && same_package "$RELEASE" "$APP"; then
+    step "Olympus $OLYMPUS_VERSION is already installed. Checking that it is running..."
+    if ! wait_for_status_ok "$APP"; then
+      start_v2_engine "$APP" \
+        || fail "Olympus is installed but did not start." "Details are in $LOG. Run this again, or email $SUPPORT_EMAIL with that file."
     fi
-  fi
-
-  HELPER_CHANGED=0
-  if [ "$MACOS_HELPER_NAME" != none ]; then
-    if [ "$HELPER_READY" = 1 ] && [ ! -L "$SUPPORT/Olympus Engine.app" ] && [ -d "$SUPPORT/Olympus Engine.app" ] && [ -x "$SUPPORT/Olympus Engine.app/Contents/MacOS/OlympusEngineHost" ] && diff -rq "$WORK/helper/Olympus Engine.app" "$SUPPORT/Olympus Engine.app" >/dev/null 2>&1 \
-      && "$BUN" "$RELEASE/dist/cli.js" engine status > "$WORK/helper-status" 2>> "$LOG" </dev/null 8>&- \
-      && tr -d '[:space:]' < "$WORK/helper-status" | grep -Fq '"helper":{"installed":true,"in_use":true'; then
-      : # The verified bundle is installed and the engine agent uses it.
-    elif [ "$HELPER_READY" = 1 ] && OLYMPUS_MACOS_HELPER_TEAM_ID="$MACOS_HELPER_TEAM_ID" cli "$RELEASE" engine install-helper --from "$WORK/helper/Olympus Engine.app"; then
-      HELPER_CHANGED=1
-    else
-      say "Desktop, Documents, Downloads and iCloud need the Olympus helper. Retry: curl -fsSL https://olympusplugin.ai/install.sh | sh, or run olympus engine install-helper --from <signed app> if you have the app."
-    fi
-  elif [ ! -L "$SUPPORT/Olympus Engine.app" ] && [ -x "$SUPPORT/Olympus Engine.app/Contents/MacOS/OlympusEngineHost" ] \
-    && "$BUN" "$RELEASE/dist/cli.js" engine status > "$WORK/helper-status" 2>> "$LOG" </dev/null 8>&- \
-    && tr -d '[:space:]' < "$WORK/helper-status" | grep -Fq '"helper":{"installed":true,"in_use":true'; then
-    # An earlier release installed the helper and the engine still starts through it.
-    say "This release has no new Olympus helper; the one already installed stays in use for Desktop, Documents, Downloads and iCloud."
-  else
-    say "Desktop, Documents, Downloads and iCloud are not available in this release."
-  fi
-
-  # 3. The same release again: the installed files must be the verified
-  #    download, and the engine must run this build.
-  if [ -f "$APP/$RECEIPT_NAME" ] && [ "$(cat "$APP/$RECEIPT_NAME")" = "$OLYMPUS_SHA256" ]; then
-    if same_package "$RELEASE" "$APP"; then
-      step "Olympus $OLYMPUS_VERSION is already installed. Checking that it is running..."
-      # A copy installed before its bridge was published gets it now.
-      if [ "$WHATSAPP_BRIDGE_NAME" != none ] && ! cmp -s "$WORK/whatsapp-bridge" "$APP/tools/whatsapp-bridge/bin/$WHATSAPP_BRIDGE_NAME"; then
-        place_bridge "$APP"
-      fi
-      # Proof against the build of the verified download, not whatever the
-      # installed agent names: an upgrade cut short leaves the old one there.
-      if [ "$HELPER_CHANGED" = 1 ] || ! cli "$APP" engine verify --expect-package "$RELEASE"; then
-        start_engine \
-          || fail "Olympus is installed but did not start." "Details are in $LOG. Run this again, or email $SUPPORT_EMAIL with that file."
-      fi
-      finish
-      return 0
-    fi
-    # Damaged in place: put the verified download there, and keep app.previous.
-    step "The installed copy of Olympus $OLYMPUS_VERSION is incomplete or changed; replacing it with the verified download..."
-    rm -rf "$APP.next"
-    mv "$RELEASE" "$APP.next"
-    discard "$APP"
-    mv "$APP.next" "$APP"
-    start_engine \
-      || fail "Olympus is installed but did not start." "Details are in $LOG. Run this again, or email $SUPPORT_EMAIL with that file."
     finish
     return 0
   fi
 
-  # 4. Install or upgrade: unpack beside the current version, then swap.
+  # 5. Install, repair, or upgrade (preserving app.previous & runtime/bun.previous on upgrade).
+  UPGRADE=0
+  SAME_RECEIPT=0
+  if [ -f "$APP/$RECEIPT_NAME" ] && [ "$(cat "$APP/$RECEIPT_NAME")" = "$OLYMPUS_SHA256" ]; then
+    SAME_RECEIPT=1
+    step "The installed copy of Olympus $OLYMPUS_VERSION is incomplete or changed; repairing it from the verified download..."
+  fi
+
   rm -rf "$APP.next"
   mv "$RELEASE" "$APP.next"
-  UPGRADE=0
-  if [ -f "$APP/dist/cli.js" ]; then
+
+  # Stop running 2.0 engine before swapping files or migrating v1 data.
+  if [ -f "$APP/v2/scripts/olympus-cli.ts" ]; then
+    stop_launchd_agent || true
+  fi
+
+  if [ "$SAME_RECEIPT" = 0 ] && [ -f "$APP/v2/scripts/olympus-cli.ts" ]; then
     UPGRADE=1
-    # The running engine was restarted onto $APP by the last install, so
-    # app.previous is not in use and can go.
     discard "$APP.previous"
+    rm -f "$BUN.previous"
+    if [ -f "$BUN" ] && [ ! -L "$BUN" ]; then
+      cp -p "$BUN" "$BUN.previous"
+    fi
     printf 'upgrade %s\n' "$TXID" > "$SWAP_STATE"
     mv "$APP" "$APP.previous"
   else
-    # Nothing runnable to keep: a folder without the engine CLI is not a version.
     discard "$APP"
   fi
-  mv "$APP.next" "$APP"
 
-  # 5. Register the per-user LaunchAgent and (re)start it on this build. The
-  #    plist names the build, so an upgrade reloads the agent; --restart covers
-  #    an agent loaded from an identical plist. The command succeeds only once
-  #    the engine proves this build healthy.
-  LOG_MARK=0
-  if [ -f "$LOG" ]; then LOG_MARK=$(wc -l < "$LOG" | tr -d ' '); fi
-  if ! start_engine; then
+  mv "$APP.next" "$APP"
+  place_runtime_and_helpers
+
+  # 6. If 1.x data exists and has not been migrated yet, migrate + verify + copy sign-ins now
+  #    (before starting the 2.0 daemon so migrate-v1 can take the data-folder lock).
+  run_v1_migration_if_needed
+
+  # 7. Register the LaunchAgent, start Olympus, and verify `olympus status` returns ok.
+  if ! start_v2_engine "$APP"; then
     if [ "$UPGRADE" = 1 ] && [ -d "$APP.previous" ]; then
-      # The new version's own engine install put the data back, and says where the failed update's data is kept (the same words as Linux's).
-      PUT_BACK=$(tail -n "+$((LOG_MARK + 1))" "$LOG" 2>/dev/null | grep -o 'The Olympus data was put back as it was before the update[^"]*' | head -1)
-      if [ -n "$PUT_BACK" ]; then printf '%s\n' "$PUT_BACK" >&2; fi
-      step "The new version did not start; restoring the previous one..."
+      step "The new version did not start; restoring the previous version..."
+      stop_launchd_agent || true
       rm -rf "$APP.failed"
       mv "$APP" "$APP.failed"
       mv "$APP.previous" "$APP"
+      if [ -f "$BUN.previous" ]; then
+        mv -f "$BUN.previous" "$BUN"
+        chmod 755 "$BUN"
+      fi
       RESTORED=0
-      # A previous version from before --restart reloads anyway: its plist differs.
-      if cli "$APP" engine install --bun "$BUN" --restart || cli "$APP" engine install --bun "$BUN"; then
-        # Proof, not launchd's word: the previous package's own `engine verify`,
-        # or, when it predates that command, the new package's.
-        if cli "$APP" engine verify --expect-package "$APP" || cli "$APP.failed" engine verify --expect-package "$APP"; then
-          RESTORED=1
-        fi
+      if start_v2_engine "$APP"; then
+        RESTORED=1
       fi
       rm -rf "$APP.failed"
       rm -f "$SWAP_STATE"
@@ -611,58 +750,9 @@ main() {
     fi
     fail "Olympus is installed but did not start." "Details are in $LOG. Run this again, or email $SUPPORT_EMAIL with that file."
   fi
-  rm -f "$SWAP_STATE"
+
+  rm -f "$SWAP_STATE" "$BUN.previous"
   finish
-}
-
-# The `olympus` command, and PATH so that a new Terminal window finds it.
-install_command() {
-  BIN_DIR="$HOME/.local/bin"
-  LAUNCHER="$BIN_DIR/olympus"
-  if [ -L "$LAUNCHER" ] || { [ -e "$LAUNCHER" ] && ! grep -qF "$LAUNCHER_MARK" "$LAUNCHER" 2>/dev/null; }; then
-    step "Left $LAUNCHER alone: this installer did not write it."
-    return 0
-  fi
-  mkdir -p "$BIN_DIR"
-  rm -f "$LAUNCHER.next"
-  # $HOME expands when the command runs, so the file needs no path quoting.
-  cat > "$LAUNCHER.next" <<'LAUNCHER'
-#!/bin/sh
-# Written by the Olympus installer (https://olympusplugin.ai/install.sh).
-# The uninstaller (https://olympusplugin.ai/uninstall.sh) removes it.
-exec "$HOME/Library/Application Support/Olympus/runtime/bun" "$HOME/Library/Application Support/Olympus/app/dist/cli.js" "$@"
-LAUNCHER
-  chmod 755 "$LAUNCHER.next"
-  mv "$LAUNCHER.next" "$LAUNCHER"
-  case ":${PATH:-}:" in *":$BIN_DIR:"*) return 0 ;; esac
-  if [ "${OLYMPUS_NO_MODIFY_PATH:-}" = 1 ]; then return 0; fi
-  case "${SHELL:-/bin/zsh}" in
-    */zsh) PROFILE="$HOME/.zprofile" ;;
-    */bash) PROFILE="$HOME/.bash_profile" ;;
-    *) return 0 ;;
-  esac
-  if ! grep -qF "$PATH_MARK" "$PROFILE" 2>/dev/null; then
-    # shellcheck disable=SC2016 # $HOME and $PATH expand when the profile runs.
-    printf '\nexport PATH="$HOME/.local/bin:$PATH" %s\n' "$PATH_MARK" >> "$PROFILE"
-    step "Added ~/.local/bin to your PATH in $PROFILE."
-  fi
-}
-
-finish() {
-  install_command
-  say ""
-  say "Olympus is installed and running in the background on this Mac."
-  say ""
-  say "Open Olympus from Applications to see your dashboard."
-  say "The dashboard opens in the browser on this computer."
-  say ""
-  say "To connect ChatGPT, Claude or other agents, open the dashboard's Agents page."
-  say "It guides you through connecting the assistant you choose."
-  say ""
-  say "Olympus downloads its built-in models in the background (about"
-  say "225 MB, then 1.3 to 2.7 GB for its private answer model)."
-  say "You can see progress and check that Olympus is ready in the dashboard."
-  say "To uninstall: $UNINSTALL_COMMAND"
 }
 
 main "$@"

@@ -122,6 +122,8 @@ models:
     quirks:
       runner: llama-server
       disable_thinking: true
+      chat_template_kwargs:
+        enable_thinking: false
       download:
         name: Qwen3.5-4B-Q4_K_M.gguf
         url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf"
@@ -162,6 +164,8 @@ models:
     quirks:
       runner: llama-server
       disable_thinking: true
+      chat_template_kwargs:
+        enable_thinking: false
       download:
         name: Qwen3.5-2B-Q4_K_M.gguf
         url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf"
