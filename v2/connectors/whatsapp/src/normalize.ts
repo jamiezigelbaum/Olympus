@@ -63,7 +63,13 @@ function isKnownRecord(r: Record<string, unknown>): boolean {
   if (!nonEmpty(r['id']) || !nonEmpty(r['chat_jid'])) return false;
   const rk = r['record_kind'];
   if (rk !== undefined && rk !== '' && rk !== 'chat_name') return false;
-  if (rk === 'chat_name' && verbatimTitle(r['chat_name']) === undefined) return false;
+  if (
+    rk === 'chat_name' &&
+    verbatimTitle(r['chat_name']) === undefined &&
+    !Array.isArray(r['participants'])
+  ) {
+    return false;
+  }
   const mk = r['message_kind'];
   if (mk !== undefined && mk !== '' && (typeof mk !== 'string' || !MSG_KINDS.has(mk))) return false;
   const mp = r['media_path'];

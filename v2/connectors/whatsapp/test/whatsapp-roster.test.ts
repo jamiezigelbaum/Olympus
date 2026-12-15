@@ -33,5 +33,24 @@ describe('WhatsApp live group roster normalization', () => {
       ['phone', 'Bob', 'admin'],
       ['whatsapp_lid', 'Cara Silent', 'member'],
     ]);
+
+    const unnamedLine = JSON.stringify({
+      record_version: 2,
+      record_kind: 'chat_name',
+      id: 'group-name:120363002@g.us:1:2',
+      chat_jid: '120363002@g.us',
+      chat_name: '',
+      timestamp: '2026-12-15T12:00:00Z',
+      saved_at: '2026-12-15T12:00:00Z',
+      roster_complete: true,
+      roster_synced_at: 1_750_000_000_000,
+      participants: [{ jid: '14155550101@s.whatsapp.net', role: 'member' }],
+    });
+    const unnamedOut = normalizeRecordFile(
+      new TextEncoder().encode(`${unnamedLine}\n`),
+      'messages',
+    );
+    expect(unnamedOut).not.toBeNull();
+    expect(unnamedOut!.conversations[0]?.participants).toHaveLength(1);
   });
 });
