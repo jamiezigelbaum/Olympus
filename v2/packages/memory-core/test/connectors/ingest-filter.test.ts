@@ -403,3 +403,85 @@ test('setFolderSyncMode and pruneFilteredItems dry-run and delete junk + skipped
 
     await store.close();
   }));
+
+test('commitNormalizedBatch ingests items whose local spool attachment is already gone without poisoning sync', () =>
+  withTempDir('olympus-missing-local-', async (dir) => {
+    const store = await openStore(dir, {
+      limits: DEFAULT_LIMITS,
+      secretScreen: createSecretScreen(),
+    });
+    const scope = createElevatedReadScope({
+      maxLevel: LEVEL_SECURE,
+      callerId: 'test-missing-local',
+      reason: 'verify-missing-local',
+    });
+    const acct = await store.upsertAccount({
+      source: 'test-chat',
+      part: 'messages',
+      external_account_id: 'chat-1',
+      display_name: 'Test Chat',
+    });
+
+    const res = await commitNormalizedBatch(
+      {
+        items: [
+          {
+            part: 'messages',
+            external_id: 'chat1:101',
+            media_kind: 'image',
+            message_kind: 'message',
+            body_text: 'Caption survives even when superseded spool media is gone',
+            authored_at: 1_700_000_000_000,
+            saved_at: 1_700_000_000_000,
+            status: 'live',
+            attachment_ref: {
+              local_path: 'spool/media/chat1/101.oldtag.jpg',
+              mime_type: 'image/jpeg',
+            },
+          },
+          {
+            part: 'messages',
+            external_id: 'chat1:102',
+            media_kind: 'image',
+            message_kind: 'message',
+            body_text: null,
+            authored_at: 1_700_000_001_000,
+            saved_at: 1_700_000_001_000,
+            status: 'live',
+            attachment_ref: {
+              local_path: 'spool/media/chat1/102.oldtag.jpg',
+              mime_type: 'image/jpeg',
+            },
+          },
+        ],
+        done: true,
+      },
+      {
+        store,
+        limits: DEFAULT_LIMITS,
+        accountId: acct.id,
+        source: 'test-chat',
+        defaultPart: 'messages',
+        mode: 'connector',
+        readScope: scope,
+        dataDir: dir,
+        localSpec: { helper: 'test-chat-reader', handover: 'spool' },
+      },
+    );
+
+    assert.equal(res.validationFailed, false);
+    assert.equal(res.accepted, 2);
+    assert.equal(res.rejected, 0);
+
+    const listed = await store.listItems(scope, { filter: { account_id: acct.id }, limit: 10 });
+    const byExt = new Map(listed.items.map((it) => [it.external_id, it]));
+    assert.equal(byExt.get('chat1:101')?.extract_status, 'ready');
+    assert.equal(byExt.get('chat1:102')?.extract_status, 'skipped');
+    assert.equal(byExt.get('chat1:102')?.extract_error, 'no_file');
+
+    const audit = await store.getIngestionAudit!(scope);
+    assert.equal(audit.accounting_balanced, true);
+    assert.equal(audit.pending_not_in_work_owed, 0);
+    assert.equal(audit.work_owed_not_pending, 0);
+    await store.close();
+  }));

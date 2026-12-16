@@ -9,5 +9,11 @@ export {
   type PersonIdentitySummary,
   type PersonListEntry,
 } from './people-manage.ts';
-export { buildSortPolicyPrompt, computeJudgeVersion, JUDGE_BASE_PROMPT } from './prompt.ts';
+export {
+  buildSortBatchPolicyPrompt,
+  buildSortPolicyPrompt,
+  computeJudgeVersion,
+  JUDGE_BASE_PROMPT,
+  JUDGE_BATCH_BASE_PROMPT,
+} from './prompt.ts';
 export { createSortStage } from './sort.ts';

@@ -190,6 +190,7 @@ export async function commitNormalizedBatch(
     accountId: opts.accountId,
     dataDir: opts.dataDir,
     localSpec: opts.localSpec,
+    itemIdFor: (externalId) => hashExternalItemId(opts.accountId, externalId),
   });
   if (!localCheck.ok) return failBatch(localCheck.errors);
 
@@ -409,10 +410,26 @@ export async function commitNormalizedBatch(
           const res = await resolveIdentityPerson(tx, r, source, true);
           if (res.personId) people.push({ person_id: res.personId, role: 'recipient' });
         }
-        const original = isNamesOnly ? undefined : buildItemOriginal(item);
+        const missingLocal = localCheck.missingLocalItems.has(item);
+        if (missingLocal) {
+          console.error(
+            `[olympus-ingest] missing local attachment for ${source} ${item.external_id}: ${item.attachment_ref?.local_path ?? '(unknown)'} (continuing without missing file)`,
+          );
+        }
+        const original = isNamesOnly || missingLocal ? undefined : buildItemOriginal(item);
         const bodyText = isNamesOnly ? null : item.body_text;
-        const extractStatus: ExtractStatus = isNamesOnly ? 'skipped' : inferExtractStatus(item);
-        const extractError: ExtractErrorCode | undefined = isNamesOnly ? 'names_only' : undefined;
+        const extractStatus: ExtractStatus = isNamesOnly
+          ? 'skipped'
+          : missingLocal
+            ? bodyText != null
+              ? 'ready'
+              : 'skipped'
+            : inferExtractStatus(item);
+        const extractError: ExtractErrorCode | undefined = isNamesOnly
+          ? 'names_only'
+          : missingLocal && bodyText == null
+            ? 'no_file'
+            : undefined;
         try {
           const res = await tx.upsertItem({
             account_id: accountId,

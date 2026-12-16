@@ -17,11 +17,20 @@ import {
   type SortStageVerdict,
   type SortVerdict,
 } from '@olympus/memory-core';
-import { buildSortPolicyPrompt, computeJudgeVersion } from './prompt.ts';
+import {
+  buildSortBatchPolicyPrompt,
+  buildSortPolicyPrompt,
+  computeJudgeVersion,
+} from './prompt.ts';
 
 // Conservative tokenizer ratio (dense code, JSON, numbers, URLs, and non-Latin text) so
 // windowed calls stay inside the model's context window without triggering HTTP 400s.
 const CHARS_PER_TOKEN = 1.2; // number-ok: conservative tokenizer headroom for dense documents
+// Cap single sort windows well below 131k-token quadratic prefill cliffs so dense JSON/docs
+// finish in ~15-45s instead of stalling past MODEL_FIRST_BYTE_STALL_MS on single-slot servers.
+const SORT_MAX_WINDOW_CHARS = 48_000; // number-ok: max single-window user payload chars
+const SHORT_BATCH_MAX_ITEM_CHARS = 2_000; // number-ok: short single-window item threshold for multi-item batching
+const SHORT_BATCH_MAX_PAYLOAD_CHARS = 12_000; // number-ok: conservative serialized payload budget per multi-item sort batch
 
 function maxUserPayloadChars(
   spec: ModelSpec | null,
@@ -42,11 +51,15 @@ function maxUserPayloadChars(
     if (policyPromptLength > quirkCap) return 0;
     caps.push(quirkCap);
   }
-  return caps.length > 0 ? Math.min(...caps) : null;
+  return caps.length > 0 ? Math.min(SORT_MAX_WINDOW_CHARS, ...caps) : null;
 }
 
 function serializedUserLength(win: SortItemWindow): number {
   return JSON.stringify([{ i: 1, ...win }]).length;
+}
+
+function serializedBatchLength(wins: readonly SortItemWindow[]): number {
+  return JSON.stringify(wins.map((w, idx) => ({ i: idx + 1, ...w }))).length;
 }
 
 function buildItemWindows(
@@ -134,6 +147,32 @@ function parseSingleVerdict(
   return validLevel && typeof found.reason === 'string' ? found : 'bad_output';
 }
 
+function parseBatchVerdicts(
+  output: SortJobOutput | undefined,
+  expectedItemIds: ReadonlySet<string>,
+): ReadonlyMap<string, SortVerdict> {
+  const valid = new Map<string, SortVerdict>();
+  if (!output || !Array.isArray(output.verdicts)) return valid;
+  const seen = new Set<string>();
+  const poisoned = new Set<string>();
+  for (const entry of output.verdicts) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    if (!expectedItemIds.has(entry.item_id)) continue;
+    if (seen.has(entry.item_id)) {
+      poisoned.add(entry.item_id);
+      valid.delete(entry.item_id);
+      continue;
+    }
+    seen.add(entry.item_id);
+    if (entry.window_index !== 0) continue;
+    const validLevel = entry.level === LEVEL_PRIVATE || entry.level === LEVEL_SECURE;
+    if (validLevel && typeof entry.reason === 'string' && !poisoned.has(entry.item_id)) {
+      valid.set(entry.item_id, entry);
+    }
+  }
+  return valid;
+}
+
 function cancelled(spec: ModelSpec | null): ModelCallError {
   return new ModelCallError('Sort cancelled', {
     kind: 'cancelled',
@@ -150,20 +189,20 @@ export const createSortStage: CreateSortStage = (deps) => ({
     const spec = deps.models.getActiveModel('sort');
     if (options?.signal?.aborted) throw cancelled(spec);
 
-    const policyPrompt = buildSortPolicyPrompt(
-      options?.policy_prompt ?? (await deps.getPolicyPrompt()),
-    );
+    const rawPolicy = options?.policy_prompt ?? (await deps.getPolicyPrompt());
+    const policyPrompt = buildSortPolicyPrompt(rawPolicy);
     const maxUserChars = maxUserPayloadChars(spec, deps.limits, policyPrompt.length);
     const verdicts: SortStageVerdict[] = [];
     const undecided: SortStageUndecided[] = [];
 
-    for (const item of items) {
+    const sortSingleItem = async (
+      item: SortStageItem,
+      windows: readonly SortItemWindow[],
+    ): Promise<void> => {
       if (options?.signal?.aborted) throw cancelled(spec);
-
-      const windows = buildItemWindows(item, maxUserChars, deps.limits.JUDGE_WINDOW_OVERLAP_CHARS);
       if (windows.length === 0) {
         undecided.push({ item_id: item.item_id, judged_hash: item.body_hash, kind: 'missing' });
-        continue;
+        return;
       }
 
       let decidedSecure = false;
@@ -226,6 +265,115 @@ export const createSortStage: CreateSortStage = (deps) => ({
           windows_evaluated: windows.length,
         });
       }
+    };
+
+    const prepared = items.map((item) => ({
+      item,
+      windows: buildItemWindows(item, maxUserChars, deps.limits.JUDGE_WINDOW_OVERLAP_CHARS),
+    }));
+
+    if (prepared.length === 1) {
+      await sortSingleItem(prepared[0]!.item, prepared[0]!.windows);
+      return { verdicts, undecided };
+    }
+
+    const batchPolicyPrompt = buildSortBatchPolicyPrompt(rawPolicy);
+    const batchMaxUser = maxUserPayloadChars(spec, deps.limits, batchPolicyPrompt.length);
+    const batchPayloadCap =
+      batchMaxUser === null
+        ? SHORT_BATCH_MAX_PAYLOAD_CHARS
+        : Math.min(SHORT_BATCH_MAX_PAYLOAD_CHARS, batchMaxUser);
+
+    const shortCandidates: { readonly item: SortStageItem; readonly window: SortItemWindow }[] = [];
+    const individual: {
+      readonly item: SortStageItem;
+      readonly windows: readonly SortItemWindow[];
+    }[] = [];
+
+    for (const entry of prepared) {
+      if (
+        entry.windows.length === 1 &&
+        entry.item.body_text.length <= SHORT_BATCH_MAX_ITEM_CHARS &&
+        batchPayloadCap > 0 &&
+        serializedUserLength(entry.windows[0]!) <= batchPayloadCap
+      ) {
+        shortCandidates.push({ item: entry.item, window: entry.windows[0]! });
+      } else {
+        individual.push(entry);
+      }
+    }
+
+    // Greedily pack short single-window items into conservative multi-item batches.
+    const groups: { readonly item: SortStageItem; readonly window: SortItemWindow }[][] = [];
+    let currentGroup: { readonly item: SortStageItem; readonly window: SortItemWindow }[] = [];
+    for (const cand of shortCandidates) {
+      if (currentGroup.length === 0) {
+        currentGroup.push(cand);
+        continue;
+      }
+      const nextWins = [...currentGroup.map((c) => c.window), cand.window];
+      if (serializedBatchLength(nextWins) <= batchPayloadCap) {
+        currentGroup.push(cand);
+      } else {
+        groups.push(currentGroup);
+        currentGroup = [cand];
+      }
+    }
+    if (currentGroup.length > 0) groups.push(currentGroup);
+
+    for (const group of groups) {
+      if (options?.signal?.aborted) throw cancelled(spec);
+      if (group.length === 1) {
+        await sortSingleItem(group[0]!.item, [group[0]!.window]);
+        continue;
+      }
+      const expectedIds = new Set(group.map((g) => g.item.item_id));
+      let fallbackEntries: typeof group = [];
+      try {
+        const res = await deps.models.run(
+          'sort',
+          { policy_prompt: batchPolicyPrompt, items: group.map((g) => g.window) },
+          { ...(options?.signal ? { signal: options.signal } : {}), priority: 'background' },
+        );
+        const parsed = parseBatchVerdicts(res.output, expectedIds);
+        const judgeVersion = computeJudgeVersion(batchPolicyPrompt, res.model_short_name);
+        for (const entry of group) {
+          const v = parsed.get(entry.item.item_id);
+          if (v) {
+            verdicts.push({
+              item_id: entry.item.item_id,
+              judged_hash: entry.item.body_hash,
+              level: v.level,
+              judge_version: judgeVersion,
+              model: res.model_short_name,
+              reason: v.reason,
+              windows_evaluated: 1,
+            });
+          } else {
+            fallbackEntries.push(entry);
+          }
+        }
+      } catch (err) {
+        if (options?.signal?.aborted || (isModelCallError(err) && err.kind === 'cancelled')) {
+          throw err;
+        }
+        if (
+          isModelCallError(err) &&
+          (err.kind === 'bad_output' || err.kind === 'provider_error' || err.kind === 'stalled')
+        ) {
+          fallbackEntries = group;
+        } else {
+          throw err;
+        }
+      }
+      // Isolate any missing/bad_output/error items by judging them individually.
+      for (const entry of fallbackEntries) {
+        await sortSingleItem(entry.item, [entry.window]);
+      }
+    }
+
+    for (const entry of individual) {
+      await sortSingleItem(entry.item, entry.windows);
     }
 
     return { verdicts, undecided };

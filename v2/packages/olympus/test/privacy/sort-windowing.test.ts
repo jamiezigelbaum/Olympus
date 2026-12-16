@@ -5,6 +5,7 @@ import {
   DEFAULT_LIMITS,
   LEVEL_PRIVATE,
   LEVEL_SECURE,
+  ModelCallError,
   type ModelRouter,
   type ModelSpec,
   type SortJobInput,
@@ -258,5 +259,126 @@ describe('createSortStage windowing', () => {
     expect(res.undecided).toEqual([
       { item_id: 'item-bad-win', judged_hash: 'h-bad', kind: 'missing' },
     ]);
+  });
+
+  test('batches short single-window items into one call and isolates missing/failed entries via fallback', async () => {
+    const spec = makeSpec({ context_window: 131_072 });
+    const { router, calls } = makeRouter(spec, (input) => {
+      if (input.items.length > 1) {
+        // Omit item-2 in the batch response to verify single-item fallback isolation.
+        return {
+          verdicts: input.items
+            .filter((it) => it.item_id !== 'item-2')
+            .map((it) => ({
+              item_id: it.item_id,
+              window_index: 0,
+              level: it.text.includes('TAX_RETURN') ? LEVEL_SECURE : LEVEL_PRIVATE,
+              reason: it.text.includes('TAX_RETURN') ? 'financial' : 'ordinary',
+            })),
+        };
+      }
+      const only = input.items[0]!;
+      return {
+        verdicts: [
+          {
+            item_id: only.item_id,
+            window_index: 0,
+            level: LEVEL_SECURE,
+            reason: 'health',
+          },
+        ],
+      };
+    });
+    const stage = createSortStage({
+      models: router,
+      limits: DEFAULT_LIMITS,
+      getPolicyPrompt: () => 'Health and finance are secure.',
+    });
+
+    const res = await stage.sort([
+      { item_id: 'item-1', body_hash: 'h1', title: null, body_text: 'See you at 3pm' },
+      { item_id: 'item-2', body_hash: 'h2', title: null, body_text: 'Lab result LDL 145' },
+      { item_id: 'item-3', body_hash: 'h3', title: null, body_text: '2025 TAX_RETURN attached' },
+    ]);
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.items).toHaveLength(3);
+    expect(calls[1]!.items).toHaveLength(1);
+    expect(calls[1]!.items[0]!.item_id).toBe('item-2');
+    expect(res.undecided).toHaveLength(0);
+    expect(res.verdicts).toHaveLength(3);
+    const byId = new Map(res.verdicts.map((v) => [v.item_id, v]));
+    expect(byId.get('item-1')!.level).toBe(LEVEL_PRIVATE);
+    expect(byId.get('item-2')!.level).toBe(LEVEL_SECURE);
+    expect(byId.get('item-3')!.level).toBe(LEVEL_SECURE);
+  });
+
+  test('falls back to individual judging when a batched call fails with provider_error', async () => {
+    const spec = makeSpec({ context_window: 131_072 });
+    const { router, calls } = makeRouter(spec, (input) => {
+      if (input.items.length > 1) {
+        throw new ModelCallError('batch failed', {
+          kind: 'provider_error',
+          provider: 'server',
+          model_short_name: spec.short_name,
+          retryable: true,
+        });
+      }
+      const only = input.items[0]!;
+      return {
+        verdicts: [
+          { item_id: only.item_id, window_index: 0, level: LEVEL_PRIVATE, reason: 'ordinary' },
+        ],
+      };
+    });
+    const stage = createSortStage({
+      models: router,
+      limits: DEFAULT_LIMITS,
+      getPolicyPrompt: () => '',
+    });
+
+    const res = await stage.sort([
+      { item_id: 'b1', body_hash: 'hb1', title: null, body_text: 'hello' },
+      { item_id: 'b2', body_hash: 'hb2', title: null, body_text: 'world' },
+    ]);
+
+    expect(calls).toHaveLength(3);
+    expect(res.undecided).toHaveLength(0);
+    expect(res.verdicts).toHaveLength(2);
+  });
+
+  test('caps single-window size at 48,000 chars on 131k-context servers so dense docs split safely', async () => {
+    const spec = makeSpec({ context_window: 131_072 });
+    const { router, calls } = makeRouter(spec, (input) => ({
+      verdicts: [
+        {
+          item_id: input.items[0]!.item_id,
+          window_index: input.items[0]!.window_index,
+          level: LEVEL_PRIVATE,
+          reason: 'reference',
+        },
+      ],
+    }));
+    const stage = createSortStage({
+      models: router,
+      limits: DEFAULT_LIMITS,
+      getPolicyPrompt: () => '',
+    });
+
+    const res = await stage.sort([
+      {
+        item_id: 'dense-json',
+        body_hash: 'hd',
+        title: 'materialize-plan.json',
+        body_text: 'a'.repeat(110_000),
+      },
+    ]);
+
+    expect(calls.length).toBeGreaterThanOrEqual(3);
+    for (const call of calls) {
+      expect(call.items).toHaveLength(1);
+      expect(JSON.stringify([{ i: 1, ...call.items[0]! }]).length).toBeLessThanOrEqual(48_000);
+    }
+    expect(res.verdicts).toHaveLength(1);
   });
 });

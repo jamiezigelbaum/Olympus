@@ -502,23 +502,32 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     while (!signal.aborted && state === 'running') {
       judgeIdle = false;
       judgeWakeQueued = false;
-      const pace = await pacing.current();
-      currentBatchLimit = pace.batchLimit;
-      const worked = await runJudgeStage(ctx);
-      if (signal.aborted || state !== 'running') break;
-      if (worked) {
-        wakeLocal();
-        if (pace.pauseMs > 0 && !judgeWakeQueued) {
-          await sleepPaced(pace.pauseMs, signal);
+      try {
+        const pace = await pacing.current();
+        currentBatchLimit = pace.batchLimit;
+        const worked = await runJudgeStage(ctx);
+        if (signal.aborted || state !== 'running') break;
+        if (worked) {
+          wakeLocal();
+          if (pace.pauseMs > 0 && !judgeWakeQueued) {
+            await sleepPaced(pace.pauseMs, signal);
+          }
+          continue;
         }
-        continue;
+        if (judgeWakeQueued) continue;
+        judgeIdle = true;
+        if (settlePending) wakeLocal();
+        await new Promise<void>((resolve) => {
+          judgeWakeResolve = resolve;
+        });
+      } catch (err) {
+        if (signal.aborted || state !== 'running') break;
+        console.error(
+          '[olympus-queue] judge loop error:',
+          err instanceof Error ? err.message : String(err),
+        );
+        await sleepPaced(limits.LOCAL_MODEL_START_POLL_MS, signal);
       }
-      if (judgeWakeQueued) continue;
-      judgeIdle = true;
-      if (settlePending) wakeLocal();
-      await new Promise<void>((resolve) => {
-        judgeWakeResolve = resolve;
-      });
     }
     judgeIdle = true;
   }
@@ -527,38 +536,47 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     const ctx = makeStageContext(signal);
     while (!signal.aborted && state === 'running') {
       localWakeQueued = false;
-      const pace = await pacing.current();
-      currentBatchLimit = pace.batchLimit;
-      let worked = false;
-      for (const stageFn of localStageList) {
-        if (signal.aborted || state !== 'running') break;
-        if (await stageFn(ctx)) {
-          worked = true;
-          if (stageFn === runScreenStage || stageFn === runPrepareStage) wakeJudge();
+      try {
+        const pace = await pacing.current();
+        currentBatchLimit = pace.batchLimit;
+        let worked = false;
+        for (const stageFn of localStageList) {
+          if (signal.aborted || state !== 'running') break;
+          if (await stageFn(ctx)) {
+            worked = true;
+            if (stageFn === runScreenStage || stageFn === runPrepareStage) wakeJudge();
+          }
         }
-      }
-      if (signal.aborted || state !== 'running') break;
-      if (worked && pace.pauseMs > 0 && !localWakeQueued) {
-        await sleepPaced(pace.pauseMs, signal);
-      }
-      if (worked || localWakeQueued) continue;
+        if (signal.aborted || state !== 'running') break;
+        if (worked && pace.pauseMs > 0 && !localWakeQueued) {
+          await sleepPaced(pace.pauseMs, signal);
+        }
+        if (worked || localWakeQueued) continue;
 
-      const busy =
-        inFlight.size > 2 || // number-ok: 2 resident loops (local + judge)
-        !judgeIdle ||
-        STAGES.some((s) => stageInFlight[s] > 0);
-      if (!busy) {
-        settlePending = false;
-        journalClearOwedSince = (await deps.store.settleJournal()).clear_owed_since;
-      } else {
-        settlePending = true;
+        const busy =
+          inFlight.size > 2 || // number-ok: 2 resident loops (local + judge)
+          !judgeIdle ||
+          STAGES.some((s) => stageInFlight[s] > 0);
+        if (!busy) {
+          settlePending = false;
+          journalClearOwedSince = (await deps.store.settleJournal()).clear_owed_since;
+        } else {
+          settlePending = true;
+        }
+        if (signal.aborted || state !== 'running' || localWakeQueued) continue;
+        await rearmWakeTimer(false);
+        if (signal.aborted || state !== 'running' || localWakeQueued) continue;
+        await new Promise<void>((resolve) => {
+          localWakeResolve = resolve;
+        });
+      } catch (err) {
+        if (signal.aborted || state !== 'running') break;
+        console.error(
+          '[olympus-queue] local loop error:',
+          err instanceof Error ? err.message : String(err),
+        );
+        await sleepPaced(limits.LOCAL_MODEL_START_POLL_MS, signal);
       }
-      if (signal.aborted || state !== 'running' || localWakeQueued) continue;
-      await rearmWakeTimer(false);
-      if (signal.aborted || state !== 'running' || localWakeQueued) continue;
-      await new Promise<void>((resolve) => {
-        localWakeResolve = resolve;
-      });
     }
   }
 

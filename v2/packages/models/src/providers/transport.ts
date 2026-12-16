@@ -628,14 +628,50 @@ export function createTransportProvider(
             codecs.buildEmbedBatches(input as MC.EmbedJobInput, spec),
           );
           const vectors: MC.EmbedOutputItem[] = [];
+          const stallMs = limits.HELPER_COMMAND_STALL_MS;
           for (const batch of batches) {
             if (signal?.aborted) {
               await finishCall({ ...localBase, ending: 'any: caller cancels', phase: 'body' });
             }
             if (!handle.isAlive()) await end('headers: connection reset');
-            vectors.push(
-              ...(await handle.embed({ items: batch }, signal, callOptions?.onProgress)).vectors,
-            );
+            let stalled = false;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const callAc = new AbortController();
+            const onCallerAbort = (): void => callAc.abort(signal?.reason);
+            signal?.addEventListener('abort', onCallerAbort, { once: true });
+            const armStall = (): void => {
+              if (timer !== undefined) clearTimeout(timer);
+              if (stallMs > 0) {
+                timer = setTimeout(() => {
+                  stalled = true;
+                  callAc.abort(new Error('embed_helper_stalled'));
+                }, stallMs);
+                unrefTimer(timer);
+              }
+            };
+            const onProgress = (): void => {
+              armStall();
+              callOptions?.onProgress?.();
+            };
+            armStall();
+            try {
+              vectors.push(
+                ...(await handle.embed({ items: batch }, callAc.signal, onProgress)).vectors,
+              );
+            } catch (err) {
+              if (stalled) {
+                await adapter.supervisor!.stop(spec).catch(() => undefined);
+                await finishCall({
+                  ...localBase,
+                  ending: 'headers: first byte stalls',
+                  nums: { waitMs: stallMs },
+                });
+              }
+              throw err;
+            } finally {
+              if (timer !== undefined) clearTimeout(timer);
+              signal?.removeEventListener('abort', onCallerAbort);
+            }
           }
           await end('body: decoded success');
           return makeResult(job, spec, { vectors } as unknown as MC.ModelJobOutputMap[J], started, {

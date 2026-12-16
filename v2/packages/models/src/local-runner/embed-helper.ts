@@ -35,7 +35,19 @@ const keepAlive = (...values: readonly unknown[]): void => {
   gcPin = [];
 };
 const emitFrame = (payload: Record<string, unknown>): void => {
-  writeSync(1, `${FRAME_SEPARATOR}${JSON.stringify(payload)}\n`);
+  const buf = Buffer.from(`${FRAME_SEPARATOR}${JSON.stringify(payload)}\n`, 'utf8');
+  let offset = 0;
+  while (offset < buf.byteLength) {
+    try {
+      const n = writeSync(1, buf, offset, buf.byteLength - offset);
+      if (n <= 0) throw new Error('stdout closed while writing embed frame');
+      offset += n;
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      if (code === 'EAGAIN' || code === 'EINTR') continue;
+      throw err;
+    }
+  }
 };
 function emitFatal(reason: string, code = 'runner_fatal'): never {
   emitFrame({ fatal: reason, code });

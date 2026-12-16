@@ -6,7 +6,7 @@ import type { ChildProcess } from 'node:child_process';
 import { constants, type Stats } from 'node:fs';
 import { lstat, open, readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { accountHelperFolder } from '../account-files.ts';
+import { accountHelperFolder, accountOriginalPath } from '../account-files.ts';
 import type {
   ConnectorHelperRunResult,
   ConnectorLocal,
@@ -215,10 +215,16 @@ export function validateBatchLocalAttachments(opts: {
   readonly accountId: string;
   readonly dataDir?: string;
   readonly localSpec?: SourceLocalSpec;
+  readonly itemIdFor?: (externalId: string) => string;
 }):
-  | { readonly ok: true; readonly helperRels: ReadonlyMap<NormalizedItem, string> }
+  | {
+      readonly ok: true;
+      readonly helperRels: ReadonlyMap<NormalizedItem, string>;
+      readonly missingLocalItems: ReadonlySet<NormalizedItem>;
+    }
   | { readonly ok: false; readonly errors: readonly BatchValidationError[] } {
   const helperRels = new Map<NormalizedItem, string>();
+  const missingLocalItems = new Set<NormalizedItem>();
   const errors: BatchValidationError[] = [];
   const pushErr = (id: string, msg: string): void => {
     errors.push({ external_id: id, message: `attachment_ref.local_path ${msg}` });
@@ -236,11 +242,26 @@ export function validateBatchLocalAttachments(opts: {
       createDirs: false,
       leaf: 'file',
     });
-    if (target.ok || target.notFound) {
+    if (target.ok) {
       helperRels.set(item, localPath);
+      continue;
+    }
+    if (target.notFound) {
+      const destExists =
+        opts.itemIdFor !== undefined &&
+        walkPathUnderDataDir(
+          opts.dataDir,
+          accountOriginalPath(opts.dataDir, opts.accountId, opts.itemIdFor(item.external_id)),
+          { createDirs: false, leaf: 'file' },
+        ).ok;
+      if (destExists || opts.itemIdFor === undefined) {
+        helperRels.set(item, localPath);
+      } else {
+        missingLocalItems.add(item);
+      }
       continue;
     }
     pushErr(item.external_id, target.failure.message);
   }
-  return errors.length > 0 ? { ok: false, errors } : { ok: true, helperRels };
+  return errors.length > 0 ? { ok: false, errors } : { ok: true, helperRels, missingLocalItems };
 }

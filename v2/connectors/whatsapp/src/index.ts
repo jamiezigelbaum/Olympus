@@ -230,12 +230,23 @@ export function createWhatsAppConnector(): M.Connector {
         }
         if (items.length > 0 || norm.hasChatName || norm.items.length === 0) {
           const step = batchCap > 0 ? batchCap : Math.max(1, items.length);
+          const convs = norm.conversations;
+          const convsOverflow = convs.length > step;
+          if (convsOverflow) {
+            for (let ci = 0; ci < convs.length && !ctx.signal.aborted; ci += step) {
+              await ctx.emit({
+                conversations: convs.slice(ci, ci + step),
+                items: [],
+                done: false,
+              });
+            }
+          }
           for (let off = 0; off < (items.length || 1) && !ctx.signal.aborted; off += step) {
             const slice = items.slice(off, off + step);
             const tail =
               off + step >= items.length ? { cursor: {}, done: fi === files.length - 1 } : {};
             const head =
-              off === 0 && norm.conversations.length ? { conversations: norm.conversations } : {};
+              off === 0 && !convsOverflow && convs.length ? { conversations: convs } : {};
             await ctx.emit({ ...head, items: slice, ...tail });
             total += slice.length;
           }

@@ -1957,9 +1957,25 @@ def media_identity_tag(message: Any, kind: str) -> str:
 
 
 def remove_other_media_versions(target: Path, message_id: str) -> None:
-    """The message's files of an earlier attachment, once the current one is in place."""
+    """The message's files of an earlier attachment, once the current one is in place.
+
+    Leaves any version still referenced by an un-ingested spool file in place so
+    the Olympus connector can drain older spool files before cleaning them up.
+    """
+    spool_root = target.parent.parent.parent
+    pending_spool = ""
+    try:
+        chunks: list[str] = []
+        for spool_file in spool_root.glob("*.jsonl"):
+            if spool_file.is_file() and not spool_file.name.startswith("."):
+                chunks.append(spool_file.read_text(encoding="utf-8", errors="ignore"))
+        pending_spool = "\n".join(chunks)
+    except OSError:
+        pending_spool = ""
     for entry in target.parent.iterdir():
         if entry.name != target.name and entry.name.startswith(f"{message_id}.") and entry.is_file():
+            if pending_spool and entry.name in pending_spool:
+                continue
             try:
                 entry.unlink()
             except OSError:

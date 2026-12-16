@@ -7,6 +7,7 @@ import {
   DEFAULT_LIMITS,
   ModelCallError,
   isModelCallError,
+  type EmbedJobInput,
   type Limits,
   type ModelJob,
   type ModelProvider,
@@ -14,10 +15,12 @@ import {
 } from '@olympus/memory-core';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 import {
+  createLocalProvider,
   createModelRouter,
   createServerProvider,
   createTinfoilProvider,
   createVeniceProvider,
+  LocalRunnerSupervisor,
   ModelsConfigError,
   parseModelsYaml,
   TRUST_LABELS,
@@ -738,5 +741,75 @@ describe('ModelRouter', () => {
     } finally {
       await noUsageServer.close();
     }
+  });
+
+  test('embed-stdio stall watchdog terminates a wedged helper and recovers on the next call', async () => {
+    const registry = parseModelsYaml(ROUTER_TEST_YAML);
+    const stallLimits = { ...DEFAULT_LIMITS, HELPER_COMMAND_STALL_MS: 80 };
+    let spawns = 0;
+    let stops = 0;
+    const supervisor = new LocalRunnerSupervisor({
+      limits: stallLimits,
+      modelPathResolver: () => '/tmp/unused.litertlm',
+      runners: {
+        'embed-stdio': async () => {
+          spawns += 1;
+          const spawnNum = spawns;
+          let alive = true;
+          return {
+            kind: 'embed-stdio',
+            isAlive: () => alive,
+            embed(input: EmbedJobInput, signal?: AbortSignal) {
+              if (spawnNum === 1) {
+                // Simulate a wedged embed-helper that never responds until aborted.
+                return new Promise((_res, rej) => {
+                  signal?.addEventListener('abort', () => rej(new Error('aborted')), {
+                    once: true,
+                  });
+                });
+              }
+              return Promise.resolve({
+                vectors: input.items.map((item) => ({
+                  id: item.id,
+                  vector: new Float32Array(768),
+                  dim: 768,
+                })),
+              });
+            },
+            async stop() {
+              alive = false;
+              stops += 1;
+            },
+          };
+        },
+      },
+    });
+    const router = createModelRouter({
+      registry,
+      limits: stallLimits,
+      providers: [createLocalProvider({ supervisor, limits: stallLimits })],
+    });
+
+    let caught: unknown;
+    try {
+      await router.run('embed', { items: [{ id: 'c1', text: 'hello', task: 'document' }] });
+    } catch (err) {
+      caught = err;
+    }
+    expect(isModelCallError(caught)).toBe(true);
+    if (isModelCallError(caught)) {
+      expect(caught.kind).toBe('stalled');
+      expect(caught.retryable).toBe(true);
+    }
+    expect(stops).toBe(1);
+
+    // Subsequent embed call spawns a fresh helper and succeeds.
+    const ok = await router.run('embed', {
+      items: [{ id: 'c2', text: 'world', task: 'document' }],
+    });
+    expect(spawns).toBe(2);
+    expect(ok.output.vectors).toHaveLength(1);
+    expect(ok.output.vectors[0]!.id).toBe('c2');
+    await supervisor.stopAll();
   });
 });

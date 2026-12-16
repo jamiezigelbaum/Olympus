@@ -366,6 +366,12 @@ export function runAccountSync(
             .catch(() => null);
           return makeEntry(current, 'cap_reached', now, res.items_emitted);
         }
+        console.error(
+          '[olympus-queue] sync failed on',
+          current.source,
+          res.outcome,
+          res.message ?? '',
+        );
         const fail = await recordSyncFailure(
           deps,
           current,
@@ -381,6 +387,12 @@ export function runAccountSync(
         err instanceof InvalidBatchError ? 'item_bad' : 'transient';
       if (err instanceof InvalidBatchError) {
         console.error('[olympus-queue] sync invalid batch on', account.source, err.message);
+      } else {
+        console.error(
+          '[olympus-queue] sync error on',
+          account.source,
+          err instanceof Error ? err.message : String(err),
+        );
       }
       const fail = await recordSyncFailure(deps, account, code, 0);
       updated = fail.updated;

@@ -408,7 +408,11 @@ export function normalizeSpoolFile(
         [rTgt, rep].filter((v): v is string => Boolean(v)).map((v) => msgExtId(baseChat, v)),
       ),
     ];
-    const folderIds = addFolders(m, fmap);
+    const rawFolderIds = addFolders(m, fmap);
+    const folderIds =
+      maxParticipants !== undefined && rawFolderIds.length > maxParticipants
+        ? rawFolderIds.slice(0, maxParticipants)
+        : rawFolderIds;
     const metadata: Rec = {};
     for (const k of META_KEYS) {
       const val = m[k] !== undefined ? m[k] : env[k];

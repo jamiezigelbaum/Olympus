@@ -321,43 +321,45 @@ export async function runPrepareStage(ctx: StageContext): Promise<boolean> {
       if (ctx.signal.aborted || item.status !== 'live' || item.extract_status !== 'pending') {
         continue;
       }
-      if (item.body_text !== null) {
-        await writeExtract(ctx, { item_id: item.id, extract_status: 'ready' });
-        ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
-        continue;
-      }
-      if (item.names_only) {
-        await skipExtract(ctx, item.id, 'names_only');
-        ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
-        continue;
-      }
-      const resolved = await resolveExtractFile(ctx, item, originalsById.get(item.id));
-      if (ctx.signal.aborted) break;
-      if (resolved.kind === 'skip') {
-        await skipExtract(ctx, item.id, resolved.reason);
-        ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
-        continue;
-      }
-      if (resolved.kind === 'retry') {
-        await ctx.recordFailure(item.id, 'extract', resolved.code);
-        continue;
-      }
-      if (resolved.kind === 'failed') {
-        await writeExtract(ctx, {
-          item_id: item.id,
-          extract_status: 'failed',
-          extract_error: resolved.error,
-        });
-        ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
-        continue;
-      }
       try {
-        await processExtractFile(ctx, item, resolved.file);
-        ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
+        if (item.body_text !== null) {
+          await writeExtract(ctx, { item_id: item.id, extract_status: 'ready' });
+          ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
+          continue;
+        }
+        if (item.names_only) {
+          await skipExtract(ctx, item.id, 'names_only');
+          ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
+          continue;
+        }
+        const resolved = await resolveExtractFile(ctx, item, originalsById.get(item.id));
+        if (ctx.signal.aborted) break;
+        if (resolved.kind === 'skip') {
+          await skipExtract(ctx, item.id, resolved.reason);
+          ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
+          continue;
+        }
+        if (resolved.kind === 'retry') {
+          await ctx.recordFailure(item.id, 'extract', resolved.code);
+          continue;
+        }
+        if (resolved.kind === 'failed') {
+          await writeExtract(ctx, {
+            item_id: item.id,
+            extract_status: 'failed',
+            extract_error: resolved.error,
+          });
+          ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
+          continue;
+        }
+        try {
+          await processExtractFile(ctx, item, resolved.file);
+          ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
+        } finally {
+          await resolved.file.release?.();
+        }
       } catch (err) {
         await handleStageErr(ctx, 'extract', [item.id], err);
-      } finally {
-        await resolved.file.release?.();
       }
     }
   });

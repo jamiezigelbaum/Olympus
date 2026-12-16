@@ -138,41 +138,96 @@ function toSortItem(item: ScopedItem): SortStageItem | null {
   };
 }
 
+const JUDGE_SHORT_ITEM_MAX_CHARS = 2_000; // number-ok: short items batched together per judge call
+
 export async function runJudgeStage(ctx: StageContext): Promise<boolean> {
   const inputs = (await loadPending(ctx, 'judge'))
     .map(toSortItem)
     .filter((x): x is SortStageItem => x !== null);
   if (inputs.length === 0) return false;
   return withStageFlight(ctx, 'judge', inputs.length, async () => {
-    for (const item of inputs) {
-      if (ctx.signal.aborted) break;
-      const startedAt = ctx.nowMs();
-      try {
-        const res = await ctx.sortStage.sort([item], { signal: ctx.signal });
-        let handled = false;
-        for (const v of res.verdicts) {
-          if (v.item_id !== item.item_id) continue;
-          handled = true;
-          await ctx.store.recordJudgeVerdict({ ...v, judged_at: ctx.nowMs() });
-          ctx.recordCompleted?.('judge', 1, Math.max(1, ctx.nowMs() - startedAt));
-        }
-        for (const u of res.undecided) {
-          if (u.item_id !== item.item_id) continue;
-          handled = true;
-          await ctx.recordFailure(u.item_id, 'judge', 'model_bad_output');
-        }
-        if (!handled) {
-          await ctx.recordFailure(item.item_id, 'judge', 'model_bad_output');
-        }
-      } catch (err) {
-        await handleStageErr(ctx, 'judge', [item.item_id], err);
-        if (
-          err instanceof WorkerDiedError ||
-          (isModelCallError(err) && err.kind !== 'provider_error')
-        ) {
-          break;
+    const judgeOneByOne = async (list: readonly SortStageItem[]): Promise<boolean> => {
+      for (const item of list) {
+        if (ctx.signal.aborted) return false;
+        const startedAt = ctx.nowMs();
+        try {
+          const res = await ctx.sortStage.sort([item], { signal: ctx.signal });
+          let handled = false;
+          for (const v of res.verdicts) {
+            if (v.item_id !== item.item_id) continue;
+            handled = true;
+            await ctx.store.recordJudgeVerdict({ ...v, judged_at: ctx.nowMs() });
+            ctx.recordCompleted?.('judge', 1, Math.max(1, ctx.nowMs() - startedAt));
+          }
+          for (const u of res.undecided) {
+            if (u.item_id !== item.item_id) continue;
+            handled = true;
+            await ctx.recordFailure(u.item_id, 'judge', 'model_bad_output');
+          }
+          if (!handled) {
+            await ctx.recordFailure(item.item_id, 'judge', 'model_bad_output');
+          }
+        } catch (err) {
+          await handleStageErr(ctx, 'judge', [item.item_id], err);
+          if (
+            err instanceof WorkerDiedError ||
+            (isModelCallError(err) && err.kind !== 'provider_error')
+          ) {
+            return false;
+          }
         }
       }
+      return true;
+    };
+
+    const shortItems = inputs.filter((i) => i.body_text.length <= JUDGE_SHORT_ITEM_MAX_CHARS);
+    const longItems = inputs.filter((i) => i.body_text.length > JUDGE_SHORT_ITEM_MAX_CHARS);
+
+    if (shortItems.length >= 2) {
+      const startedAt = ctx.nowMs();
+      try {
+        const res = await ctx.sortStage.sort(shortItems, { signal: ctx.signal });
+        const handled = new Set<string>();
+        let verdictCount = 0;
+        for (const v of res.verdicts) {
+          if (handled.has(v.item_id)) continue;
+          handled.add(v.item_id);
+          verdictCount += 1;
+          await ctx.store.recordJudgeVerdict({ ...v, judged_at: ctx.nowMs() });
+        }
+        if (verdictCount > 0) {
+          ctx.recordCompleted?.('judge', verdictCount, Math.max(1, ctx.nowMs() - startedAt));
+        }
+        for (const u of res.undecided) {
+          if (handled.has(u.item_id)) continue;
+          handled.add(u.item_id);
+          await ctx.recordFailure(u.item_id, 'judge', 'model_bad_output');
+        }
+        for (const item of shortItems) {
+          if (!handled.has(item.item_id)) {
+            await ctx.recordFailure(item.item_id, 'judge', 'model_bad_output');
+          }
+        }
+      } catch (err) {
+        if (err instanceof WorkerDiedError || (isModelCallError(err) && err.kind === 'cancelled')) {
+          await handleStageErr(
+            ctx,
+            'judge',
+            shortItems.map((i) => i.item_id),
+            err,
+          );
+          return;
+        }
+        const ok = await judgeOneByOne(shortItems);
+        if (!ok) return;
+      }
+    } else if (shortItems.length === 1) {
+      const ok = await judgeOneByOne(shortItems);
+      if (!ok) return;
+    }
+
+    if (!ctx.signal.aborted && longItems.length > 0) {
+      await judgeOneByOne(longItems);
     }
   });
 }
@@ -231,10 +286,17 @@ export async function runEmbedStage(ctx: StageContext): Promise<boolean> {
           // Group drafts by anchor item and commit each anchor immediately after embedding its
           // chunks, so preemption mid-batch never discards already-embedded items.
           const byAnchor = new Map<string, PreparedChunkDraft[]>();
+          const draftMembers = new Set<string>();
           for (const d of drafts) {
             const list = byAnchor.get(d.anchorItemId) ?? [];
             list.push(d);
             byAnchor.set(d.anchorItemId, list);
+            for (const m of d.members) draftMembers.add(m.item_id);
+          }
+          for (const it of items) {
+            if (!draftMembers.has(it.item_id)) {
+              await ctx.recordFailure(it.item_id, 'embed', 'internal');
+            }
           }
           for (const [anchorId, anchorDrafts] of byAnchor) {
             const anchorStarted = ctx.nowMs();
