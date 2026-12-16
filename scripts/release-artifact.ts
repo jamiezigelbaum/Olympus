@@ -103,6 +103,7 @@ for (const file of [
   'docs/UPGRADE_V1_TO_V2.md',
   'v2/docs/USER_CONNECTOR_KIT.md',
   'openclaw.plugin.json',
+  'assets/icon.png',
   'index.js',
   'dist/index.js',
   'bin/olympus',

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.1 - 2026-12-16
+
+### Security & packaging fixes
+
+- **Hardened `olympus_export` symlink checks (`@olympus/olympus`):** Rejects symlinks at every path segment (including the final file target and dangling symlinks), enforces case-insensitive protected workspace roots (`.git`, `.openclaw`, `SOUL.md`, `AGENTS.md`, etc.), re-verifies parent `realpath` after directory creation, and opens export files with `O_NOFOLLOW` to prevent TOCTOU symlink writes outside the agent workspace.
+- **Packaged plugin icon (`assets/icon.png`):** Includes the approved 512×512 crowned mountain & summit palace icon in the OpenClaw / ClawHub package tarball (`olympus-2.0.1.tgz`).
+- **Installer & site polish:** Updated post-install instructions to link to `https://olympusplugin.ai/install` and removed the stale `open-private.js` script on `/open/private/`.
+
 ## 2.0.0 - 2026-12-14
 
 Olympus 2.0 is a ground-up architectural rebuild of Olympus on one unified SQLite spine, strict package boundaries, OS-sandboxed local extraction, passkey-protected local controls, and a clean five-verb surface across OpenClaw, MCP, CLI, and remote relay apps.

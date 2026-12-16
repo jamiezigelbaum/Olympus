@@ -3,7 +3,8 @@
 // the engine via checkApproval and carries only approval ids; execute awaits any in-flight
 // decision by host tool-call id and calls SurfaceClient directly.
 
-import { mkdir, realpath, stat, writeFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, mkdir, open, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
@@ -133,13 +134,39 @@ function buildApprovalCheck(
 const PROTECTED_WORKSPACE_ROOTS = new Set([
   '.git',
   '.gitignore',
-  'AGENTS.md',
-  'SOUL.md',
-  'IDENTITY.md',
-  'USER.md',
-  'HEARTBEAT.md',
+  '.openclaw',
+  '.env',
+  'agents.md',
+  'soul.md',
+  'identity.md',
+  'user.md',
+  'heartbeat.md',
   'skills',
 ]);
+
+function isProtectedWorkspaceRoot(segment: string): boolean {
+  return PROTECTED_WORKSPACE_ROOTS.has(segment.toLowerCase());
+}
+
+function isEnoent(err: unknown): boolean {
+  return (err as { code?: unknown } | null)?.code === 'ENOENT';
+}
+
+function isEexist(err: unknown): boolean {
+  return (err as { code?: unknown } | null)?.code === 'EEXIST';
+}
+
+function assertRelativeWithinWorkspace(wsReal: string, targetPath: string): string {
+  const rel = relative(wsReal, targetPath);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error('output_path escapes the agent workspace.');
+  }
+  const topSeg = rel.split(sep)[0] ?? '';
+  if (!topSeg || isProtectedWorkspaceRoot(topSeg)) {
+    throw new Error(`Refused to write inside protected workspace path "${topSeg}".`);
+  }
+  return rel;
+}
 
 function resolveAgentWorkspace(
   openClawConfig: unknown,
@@ -168,11 +195,11 @@ function resolveAgentWorkspace(
   return null;
 }
 
-async function resolveSafeWorkspaceExportPath(
+export async function resolveSafeWorkspaceExportPath(
   workspaceDir: string,
   rawOutputPath: unknown,
   filename: string,
-): Promise<{ readonly absPath: string; readonly relPath: string }> {
+): Promise<{ readonly wsReal: string; readonly absPath: string; readonly relPath: string }> {
   const safeName =
     filename
       .replace(/[\\/\0\r\n]+/g, '_')
@@ -190,39 +217,102 @@ async function resolveSafeWorkspaceExportPath(
   let candidate = resolve(wsReal, relInput);
   if (trailingSlash) {
     candidate = join(candidate, safeName);
-  } else {
+  }
+  let rel = assertRelativeWithinWorkspace(wsReal, candidate);
+  const segments = rel.split(sep);
+  let cur = wsReal;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i] ?? '';
+    if (!seg || seg === '.' || seg === '..') {
+      throw new Error('output_path contains an invalid path segment.');
+    }
+    cur = join(cur, seg);
+    let st: Awaited<ReturnType<typeof lstat>>;
     try {
-      if ((await stat(candidate)).isDirectory()) candidate = join(candidate, safeName);
-    } catch {
-      // Destination does not exist yet; treat as file path.
+      st = await lstat(cur);
+    } catch (err) {
+      if (isEnoent(err)) break;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error('output_path cannot traverse or target a symlink.');
+    }
+    const isLast = i === segments.length - 1;
+    if (!isLast) {
+      if (!st.isDirectory()) {
+        throw new Error('output_path parent is not a directory.');
+      }
+      continue;
+    }
+    if (st.isDirectory()) {
+      candidate = join(candidate, safeName);
+      rel = assertRelativeWithinWorkspace(wsReal, candidate);
+      try {
+        const finalSt = await lstat(candidate);
+        if (finalSt.isSymbolicLink()) {
+          throw new Error('output_path cannot traverse or target a symlink.');
+        }
+        if (!finalSt.isFile()) {
+          throw new Error('output_path must target a regular file.');
+        }
+      } catch (err) {
+        if (!isEnoent(err)) throw err;
+      }
+    } else if (!st.isFile()) {
+      throw new Error('output_path must target a regular file.');
     }
   }
-  const rel = relative(wsReal, candidate);
-  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+  return { wsReal, absPath: candidate, relPath: rel };
+}
+
+export async function writeWorkspaceExportFile(
+  dest: { readonly wsReal: string; readonly absPath: string; readonly relPath: string },
+  bytes: Uint8Array,
+): Promise<void> {
+  const parentRel = relative(dest.wsReal, dirname(dest.absPath));
+  if (parentRel.startsWith('..') || isAbsolute(parentRel)) {
     throw new Error('output_path escapes the agent workspace.');
   }
-  const topSeg = rel.split(sep)[0] ?? '';
-  if (PROTECTED_WORKSPACE_ROOTS.has(topSeg)) {
-    throw new Error(`Refused to write inside protected workspace path "${topSeg}".`);
-  }
-  // Walk up to nearest existing ancestor and verify realpath does not escape via symlink.
-  let probe = dirname(candidate);
-  while (true) {
-    try {
-      const ancReal = await realpath(probe);
-      const ancRel = relative(wsReal, ancReal);
-      if (ancRel.startsWith('..') || isAbsolute(ancRel)) {
-        throw new Error('output_path traverses a symlink outside the agent workspace.');
+  if (parentRel) {
+    const parentSegments = parentRel.split(sep);
+    if (isProtectedWorkspaceRoot(parentSegments[0] ?? '')) {
+      throw new Error(
+        `Refused to write inside protected workspace path "${parentSegments[0] ?? ''}".`,
+      );
+    }
+    let cur = dest.wsReal;
+    for (const seg of parentSegments) {
+      cur = join(cur, seg);
+      try {
+        await mkdir(cur, { mode: 0o700 });
+      } catch (err) {
+        if (!isEexist(err)) throw err;
       }
-      break;
-    } catch (err) {
-      if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
-      const parent = dirname(probe);
-      if (parent === probe) break;
-      probe = parent;
+      const st = await lstat(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error('output_path cannot traverse a symlink or non-directory.');
+      }
     }
   }
-  return { absPath: candidate, relPath: rel };
+  const parentReal = await realpath(dirname(dest.absPath));
+  if (parentReal !== dest.wsReal) {
+    assertRelativeWithinWorkspace(dest.wsReal, parentReal);
+  }
+  const flags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_TRUNC |
+    (fsConstants.O_NOFOLLOW ?? 0);
+  const fh = await open(dest.absPath, flags, 0o600);
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) {
+      throw new Error('output_path must target a regular file.');
+    }
+    await fh.writeFile(bytes);
+  } finally {
+    await fh.close();
+  }
 }
 
 function formatSearchResult(result: SearchResult): OpenClawToolResult {
@@ -681,8 +771,7 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
                 args.output_path,
                 exported.filename,
               );
-              await mkdir(dirname(dest.absPath), { recursive: true });
-              await writeFile(dest.absPath, exported.bytes, { mode: 0o600 });
+              await writeWorkspaceExportFile(dest, exported.bytes);
               const payload = {
                 item_id: exported.item_id || itemId,
                 saved_path: dest.absPath,
