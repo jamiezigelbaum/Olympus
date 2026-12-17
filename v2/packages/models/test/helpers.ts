@@ -87,8 +87,8 @@ export function defaultOpenAIHandler(req: RecordedRequest, res: ServerResponse):
             type: 'choice',
             name: 'level',
             probabilities: [
-              { value: 'Private', probability: 0.85 },
-              { value: 'Secure', probability: 0.15 },
+              { value: 'Internal', probability: 0.85 },
+              { value: 'Confidential', probability: 0.15 },
             ],
           },
         ],
