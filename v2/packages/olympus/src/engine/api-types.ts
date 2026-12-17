@@ -13,6 +13,7 @@ import type {
   IngestionAuditReport,
   IngestEnvelope,
   ItemFilter,
+  JudgePriorityTarget,
   Level,
   LimitName,
   LimitsResponse,
@@ -165,9 +166,12 @@ export type ManageSetupOp = {
     | 'update_now'
     | 'backup'
     | 'export_all'
+    | 'prioritize_judge'
     | 'tunnel_info';
   readonly source?: string;
   readonly account_id?: string;
+  readonly conversation_id?: string;
+  readonly conversation?: string;
   readonly display_name?: string;
   readonly remove_accounts?: boolean;
   readonly limit_name?: LimitName;
@@ -192,6 +196,10 @@ export type ManageSetupOp = {
   readonly dry_run?: boolean;
   readonly max_items?: number;
   readonly limit?: number;
+  readonly after?: number;
+  readonly before?: number;
+  readonly top_level_only?: boolean;
+  readonly clear?: boolean;
 };
 
 export type ManagePeopleOp = {
@@ -461,6 +469,7 @@ export interface StatusInProgress {
   readonly judge_per_min?: number | null;
   readonly embed_per_min?: number | null;
   readonly total_per_min?: number | null;
+  readonly judge_priority?: readonly JudgePriorityTarget[];
 }
 
 export interface StatusAvailableConnector {

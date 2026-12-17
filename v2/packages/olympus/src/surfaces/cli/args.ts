@@ -13,6 +13,7 @@ const VALUE_FLAGS = new Set([
   'port',
   'source',
   'account-id',
+  'conversation',
   'conversation-id',
   'conversation-query',
   'folder',
@@ -68,6 +69,7 @@ const BOOL_FLAGS = new Set([
   'uninstall',
   'status',
   'open-settings',
+  'clear',
 ]);
 
 const STRING_FILTERS: readonly [string, keyof ItemFilter][] = [

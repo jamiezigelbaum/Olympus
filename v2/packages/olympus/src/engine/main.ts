@@ -194,6 +194,7 @@ function createLifecycleExecutor(
     readonly port: number;
     readonly limits: Limits;
     readonly store: Store;
+    readonly elevatedScope: ReadScope;
     readonly credentials: CredentialStore;
     readonly nowMs: () => number;
   },
@@ -205,7 +206,7 @@ function createLifecycleExecutor(
     handles(op: ManageOperation): boolean {
       return op.action === 'setup' && LIFECYCLE_OPS.has(op.op);
     },
-    async execute(op, _caller, tap) {
+    async execute(op, caller, tap) {
       if (op.action !== 'setup' || !LIFECYCLE_OPS.has(op.op)) {
         throw new EngineApiError('bad_request', 'Unsupported lifecycle operation.');
       }
@@ -312,17 +313,41 @@ function createLifecycleExecutor(
           },
         };
       }
+      const outDir = op.out_dir?.trim() ?? '';
+      if (!outDir || !isAbsolute(outDir) || outDir.includes('\0')) {
+        throw new EngineApiError('bad_request', 'export_all requires a valid absolute out_dir.');
+      }
+      const filter = {
+        ...(op.source?.trim() ? { source: op.source.trim() } : {}),
+        ...(op.account_id?.trim() ? { account_id: op.account_id.trim() } : {}),
+        ...(op.conversation_id?.trim() ? { conversation_id: op.conversation_id.trim() } : {}),
+        ...(op.folder_id?.trim() ? { folder: op.folder_id.trim() } : {}),
+        ...(op.after !== undefined ? { after: op.after } : {}),
+        ...(op.before !== undefined ? { before: op.before } : {}),
+        ...(op.top_level_only !== undefined ? { top_level_only: op.top_level_only } : {}),
+      };
+      const hasScopedFilter = Object.keys(filter).length > 0;
+      const allowSecureExport =
+        caller.surface === 'cli' ||
+        caller.surface === 'dashboard' ||
+        caller.is_secure_model_agent === true;
       const res = await exportAllData({
         store: execDeps.store,
-        outDir: op.out_dir ?? '',
+        outDir,
+        ...(allowSecureExport ? { scope: execDeps.elevatedScope } : {}),
+        ...(hasScopedFilter ? { filter } : {}),
         nowMs: execDeps.nowMs,
       });
+      const modeDetail =
+        res.scope_mode === 'non_secret'
+          ? `non-Secret (${res.pending_judge_items} pending judge)`
+          : `Private-only (${res.withheld_secure_items} Secure/pending bodies withheld)`;
       return {
         status: 'settled',
         outcome: {
           status: 'done',
           action: 'setup',
-          summary: `Exported ${res.items} non-Secret item(s) to ${res.out_dir}.`,
+          summary: `Exported ${res.items} ${modeDetail} item(s) to ${res.out_dir} (sha256: ${res.items_sha256.slice(0, 12)}).`, // number-ok: 12-hex checksum prefix
           detail: res as unknown as Readonly<Record<string, unknown>>,
         },
       };

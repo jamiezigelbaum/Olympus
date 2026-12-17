@@ -8,6 +8,7 @@ import type { Extractor } from '../contracts/extractor.ts';
 import { isModelCallError, type ModelRouter } from '../contracts/model-provider.ts';
 import type { SortStage, SortStageItem } from '../contracts/sort-stage.ts';
 import type { ScopedItem, Store, UpsertChunkInput } from '../contracts/store.ts';
+import { JUDGE_SHORT_ITEM_MAX_CHARS } from '../contracts/store-types.ts';
 import type { Limits } from '../limits.ts';
 import type { OwnedDir } from '../owned-dir.ts';
 import { LEVEL_SECRET, type ReadScope, type WorkStage } from '../types.ts';
@@ -33,6 +34,7 @@ export interface StageContext {
   readonly recordFailure: (itemId: string, stage: WorkStage, err: unknown) => Promise<void>;
   readonly onPreempted: () => void;
   readonly batchLimit?: () => number;
+  readonly pickNextJudgePending?: () => Promise<readonly { readonly item_id: string }[]>;
   readonly pickNextEmbedPending?: (
     limit: number,
   ) => Promise<readonly { readonly item_id: string }[]>;
@@ -138,12 +140,22 @@ function toSortItem(item: ScopedItem): SortStageItem | null {
   };
 }
 
-const JUDGE_SHORT_ITEM_MAX_CHARS = 2_000; // number-ok: short items batched together per judge call
-
 export async function runJudgeStage(ctx: StageContext): Promise<boolean> {
-  const inputs = (await loadPending(ctx, 'judge'))
-    .map(toSortItem)
-    .filter((x): x is SortStageItem => x !== null);
+  const picked = ctx.pickNextJudgePending ? await ctx.pickNextJudgePending() : null;
+  const loaded =
+    picked !== null
+      ? picked.length > 0
+        ? orderByParent(
+            await ctx.store.getItems(
+              ctx.elevatedScope,
+              picked.map((p) => p.item_id),
+            ),
+            (i) => i.id,
+            (i) => i.parent_item_id,
+          )
+        : []
+      : await loadPending(ctx, 'judge');
+  const inputs = loaded.map(toSortItem).filter((x): x is SortStageItem => x !== null);
   if (inputs.length === 0) return false;
   return withStageFlight(ctx, 'judge', inputs.length, async () => {
     const judgeOneByOne = async (list: readonly SortStageItem[]): Promise<boolean> => {

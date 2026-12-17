@@ -42,6 +42,7 @@ export {
   type DeleteSourceOutcome,
   type ExportAllOptions,
   type ExportAllResult,
+  type ExportScopeMode,
   type UninstallOptions,
   type UninstallResult,
 } from './data-ops.ts';

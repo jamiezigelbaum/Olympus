@@ -45,6 +45,7 @@ import type {
   NextPendingWorkOptions,
   OwnerRuleChange,
   OwnerRuleChangeCheck,
+  PendingJudgeScope,
   PendingWorkItem,
   PruneFilteredItemsInput,
   PruneFilteredItemsResult,
@@ -304,6 +305,7 @@ export interface Store {
     options: NextPendingWorkOptions,
   ): Promise<readonly PendingWorkItem[]>;
   countPendingWork?(stage: WorkStage): Promise<number>;
+  countPendingJudge?(scope: PendingJudgeScope): Promise<number>;
   recordWorkFailure(input: RecordWorkFailureInput): Promise<WorkFailure>;
   clearWorkFailure(itemId: string, stage: WorkStage): Promise<void>;
   listWorkFailures(filter?: {

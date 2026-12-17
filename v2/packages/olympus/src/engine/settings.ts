@@ -49,6 +49,7 @@ const ENGINE_SETUP_OPS = new Set<ManageSetupOp['op']>([
   'open_dashboard_link',
   'set_policy',
   'set_limit',
+  'prioritize_judge',
 ]);
 
 export interface SettingsExecutorDeps {
@@ -291,6 +292,9 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
               total_per_min: tp.total_per_min,
             }
           : {}),
+        ...(qs.judge_priority && qs.judge_priority.length > 0
+          ? { judge_priority: qs.judge_priority }
+          : {}),
       },
       spending,
       models: deps.models.listJobAssignments(),
@@ -303,6 +307,62 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
   };
 
   const executeSetup = async (op: ManageSetupOp, tap: TapProof): Promise<ManageExecution> => {
+    if (op.op === 'prioritize_judge') {
+      if (tap === 'check') return { status: 'no_tap_needed' };
+      if (op.clear) {
+        const cleared = deps.queue.clearJudgePriority ? deps.queue.clearJudgePriority() : [];
+        return {
+          status: 'settled',
+          outcome: {
+            status: 'done',
+            action: 'setup',
+            summary:
+              cleared.length > 0
+                ? `Cleared ${cleared.length} judge priority target(s).`
+                : 'No active judge priority targets.',
+            detail: { cleared },
+          },
+        };
+      }
+      if (!deps.queue.prioritizeJudge) {
+        throw new EngineApiError(
+          'engine_unavailable',
+          'Queue does not support judge prioritization',
+        );
+      }
+      const conversationId = op.conversation_id?.trim() || undefined;
+      const accountId = op.account_id?.trim() || undefined;
+      const source = op.source?.trim() || undefined;
+      if (!conversationId && !accountId && !source) {
+        throw new EngineApiError(
+          'bad_request',
+          'prioritize_judge requires conversation, conversation_id, account_id, source, or clear: true.',
+        );
+      }
+      const res = await deps.queue.prioritizeJudge({
+        ...(conversationId ? { conversation_id: conversationId } : {}),
+        ...(accountId ? { account_id: accountId } : {}),
+        ...(source ? { source } : {}),
+      });
+      const scopeDesc = conversationId
+        ? `conversation ${conversationId}`
+        : accountId
+          ? `account ${accountId}`
+          : `source ${source}`;
+      return {
+        status: 'settled',
+        outcome: {
+          status: 'done',
+          action: 'setup',
+          summary: `Prioritized judging for ${scopeDesc} (${res.pending_in_scope} pending item(s)).`,
+          detail: {
+            pending_in_scope: res.pending_in_scope,
+            targets: res.targets,
+          },
+        },
+      };
+    }
+
     if (op.op === 'open_dashboard_link') {
       if (tap === 'check') return { status: 'no_tap_needed' };
       const link = await deps.unlock.createOneTimeLink('/', false);

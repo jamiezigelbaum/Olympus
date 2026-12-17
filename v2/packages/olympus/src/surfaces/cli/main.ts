@@ -89,6 +89,7 @@ const KNOWN_COMMANDS = new Set([
   'export',
   'backup',
   'export-all',
+  'prioritize-judge',
   'delete',
   'folder-mode',
   'prune',
@@ -97,7 +98,7 @@ const KNOWN_COMMANDS = new Set([
   'push',
 ]);
 const USAGE =
-  'Usage: olympus <setup|sign-in|status|doctor|list|read|search|answer|export|backup|export-all|delete|folder-mode|prune|update|tunnel|push> [options] [--json]\n';
+  'Usage: olympus <setup|sign-in|status|doctor|list|read|search|answer|export|backup|export-all|prioritize-judge|delete|folder-mode|prune|update|tunnel|push> [options] [--json]\n';
 const LIMITS_UNAVAILABLE_NOTE = 'Engine is not answering with limits; defaults are not shown.';
 
 const VERB_HELP: Readonly<
@@ -513,9 +514,64 @@ export async function runCli(
         if (!out) {
           return { exitCode: 2, stdout: '', stderr: 'export-all requires --out <dir>\n' };
         }
+        const parsedFilter = parseItemFilter(p);
+        const source = optStr('source');
+        const accountId = optStr('account-id');
+        const conversation = optStr('conversation');
+        const conversationId = optStr('conversation-id');
+        const folder = optStr('folder');
+        const folderId = optStr('folder-id');
         return finish(
           await client.manage(
-            { action: 'setup', op: 'export_all', out_dir: resolve(out) },
+            {
+              action: 'setup',
+              op: 'export_all',
+              out_dir: resolve(out),
+              ...(source ? { source } : {}),
+              ...(accountId ? { account_id: accountId } : {}),
+              ...(conversation ? { conversation } : {}),
+              ...(conversationId ? { conversation_id: conversationId } : {}),
+              ...(folder ? { folder } : {}),
+              ...(folderId ? { folder_id: folderId } : {}),
+              ...(parsedFilter?.after !== undefined ? { after: parsedFilter.after } : {}),
+              ...(parsedFilter?.before !== undefined ? { before: parsedFilter.before } : {}),
+              ...(p.bools.has('top-level-only')
+                ? { top_level_only: p.bools.get('top-level-only') }
+                : {}),
+            },
+            turn,
+            callId,
+          ),
+          (m) => `${m.summary}\n`,
+        );
+      }
+      case 'prioritize-judge': {
+        const clear = p.bools.get('clear') === true;
+        const source = optStr('source');
+        const accountId = optStr('account-id');
+        const conversationId = optStr('conversation-id');
+        const conversation =
+          optStr('conversation') ??
+          (!clear && !source && !accountId && !conversationId ? p.positionals[0] : undefined);
+        if (!clear && !source && !accountId && !conversationId && !conversation) {
+          return {
+            exitCode: 2,
+            stdout: '',
+            stderr:
+              'Usage: olympus prioritize-judge [--conversation <name> | --conversation-id <id> | --source <src> | --account-id <id> | --clear]\n',
+          };
+        }
+        return finish(
+          await client.manage(
+            {
+              action: 'setup',
+              op: 'prioritize_judge',
+              ...(clear ? { clear: true } : {}),
+              ...(source ? { source } : {}),
+              ...(accountId ? { account_id: accountId } : {}),
+              ...(conversation ? { conversation } : {}),
+              ...(conversationId ? { conversation_id: conversationId } : {}),
+            },
             turn,
             callId,
           ),

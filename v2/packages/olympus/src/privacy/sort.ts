@@ -3,6 +3,7 @@
 // and short-circuits on the first Secure verdict.
 
 import {
+  JUDGE_SHORT_ITEM_MAX_CHARS,
   LEVEL_PRIVATE,
   LEVEL_SECURE,
   ModelCallError,
@@ -29,8 +30,7 @@ const CHARS_PER_TOKEN = 1.2; // number-ok: conservative tokenizer headroom for d
 // Cap single sort windows well below 131k-token quadratic prefill cliffs so dense JSON/docs
 // finish in ~15-45s instead of stalling past MODEL_FIRST_BYTE_STALL_MS on single-slot servers.
 const SORT_MAX_WINDOW_CHARS = 48_000; // number-ok: max single-window user payload chars
-const SHORT_BATCH_MAX_ITEM_CHARS = 2_000; // number-ok: short single-window item threshold for multi-item batching
-const SHORT_BATCH_MAX_PAYLOAD_CHARS = 12_000; // number-ok: conservative serialized payload budget per multi-item sort batch
+const SHORT_BATCH_MAX_PAYLOAD_CHARS = 24_000; // number-ok: serialized payload budget per multi-item sort batch (~32-40 short messages; local models stay capped by context window)
 
 function maxUserPayloadChars(
   spec: ModelSpec | null,
@@ -293,7 +293,7 @@ export const createSortStage: CreateSortStage = (deps) => ({
     for (const entry of prepared) {
       if (
         entry.windows.length === 1 &&
-        entry.item.body_text.length <= SHORT_BATCH_MAX_ITEM_CHARS &&
+        entry.item.body_text.length <= JUDGE_SHORT_ITEM_MAX_CHARS &&
         batchPayloadCap > 0 &&
         serializedUserLength(entry.windows[0]!) <= batchPayloadCap
       ) {

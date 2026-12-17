@@ -536,11 +536,24 @@ export type ApplyOwnerRuleChangeResult =
   | { readonly status: 'needs_tap' }
   | { readonly status: 'not_found' };
 
+export type JudgeWorkLane = 'short' | 'long';
+
+export const JUDGE_SHORT_ITEM_MAX_CHARS = 2_000; // number-ok: short single-window item threshold for judge lane & batching
+
+export interface PendingJudgeScope {
+  readonly source?: string;
+  readonly account_id?: string;
+  readonly conversation_id?: string;
+}
+
 export interface NextPendingWorkOptions {
   readonly limit: number;
   readonly now_ms: number;
   readonly priority_item_ids?: readonly string[];
   readonly source?: string;
+  readonly account_id?: string;
+  readonly conversation_id?: string;
+  readonly lane?: JudgeWorkLane;
 }
 
 export interface PendingWorkItem {

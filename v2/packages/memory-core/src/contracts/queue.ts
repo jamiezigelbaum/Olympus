@@ -78,6 +78,19 @@ export interface QueueThroughput {
   readonly estimated_remaining_ms: number | null;
 }
 
+export interface JudgePriorityTarget {
+  readonly conversation_id?: string;
+  readonly account_id?: string;
+  readonly source?: string;
+  readonly label?: string;
+  readonly requested_at: number;
+}
+
+export interface PrioritizeJudgeResult {
+  readonly targets: readonly JudgePriorityTarget[];
+  readonly pending_in_scope: number;
+}
+
 export interface QueueStatus {
   readonly state: QueueState;
   readonly stages: Readonly<Record<WorkStage, QueueStageCounts>>;
@@ -89,6 +102,7 @@ export interface QueueStatus {
   readonly journal_clear_owed_since: number | null;
   readonly pacing?: QueuePacingStatus;
   readonly throughput?: QueueThroughput;
+  readonly judge_priority?: readonly JudgePriorityTarget[];
 }
 
 export interface Queue {
@@ -100,6 +114,10 @@ export interface Queue {
   ): Promise<FreshnessReport>;
   status(): Promise<QueueStatus>;
   reconcileIngestion?(options?: { readonly force?: boolean }): Promise<ReconcileIngestionResult>;
+  prioritizeJudge?(
+    target: Omit<JudgePriorityTarget, 'requested_at'>,
+  ): Promise<PrioritizeJudgeResult>;
+  clearJudgePriority?(): readonly JudgePriorityTarget[];
   withConnector<T>(
     account_id: string,
     fn: (connector: Connector, ctx: ConnectorContext) => Promise<T>,

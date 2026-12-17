@@ -1,20 +1,28 @@
 // Data lifecycle operations: export all (non-Secret), delete source (with media & credential
 // release), delete all, and uninstall (M4, Plan §3.3, R43, R50).
 
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   rmdirSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import {
   createPrivateReadScope,
+  LEVEL_PRIVATE,
+  LEVEL_SECURE,
+  type ConversationParticipant,
   type CredentialStore,
   type DeleteSourceDataResult,
+  type ItemFilter,
   type ReadScope,
   type Store,
 } from '@olympus/memory-core';
@@ -43,10 +51,13 @@ const KNOWN_DATA_SUBDIRS = [
   'extract-work',
 ] as const;
 
+export type ExportScopeMode = 'non_secret' | 'private_only';
+
 export interface ExportAllOptions {
   readonly store: Store;
   readonly outDir: string;
   readonly scope?: ReadScope;
+  readonly filter?: ItemFilter;
   readonly nowMs?: () => number;
 }
 
@@ -54,12 +65,19 @@ export interface ExportAllResult {
   readonly out_dir: string;
   readonly manifest_path: string;
   readonly items_path: string;
+  readonly items_sha256: string;
+  readonly scope_mode: ExportScopeMode;
   readonly accounts: number;
   readonly folders: number;
   readonly conversations: number;
   readonly items: number;
+  readonly private_items: number;
+  readonly secure_items: number;
+  readonly pending_judge_items: number;
+  readonly withheld_secure_items: number;
   readonly rules: number;
   readonly secret_excluded: true;
+  readonly filter?: ItemFilter;
 }
 
 async function drainPages<T>(
@@ -77,69 +95,154 @@ async function drainPages<T>(
   return out;
 }
 
+function hasFilter(filter: ItemFilter | undefined): filter is ItemFilter {
+  return Boolean(filter && Object.values(filter).some((v) => v !== undefined));
+}
+
 export async function exportAllData(options: ExportAllOptions): Promise<ExportAllResult> {
-  if (!options.outDir || !isAbsolute(options.outDir))
+  if (!options.outDir || !isAbsolute(options.outDir) || options.outDir.includes('\0'))
     throw new Error('exportAllData requires an absolute outDir');
   const scope = options.scope ?? createPrivateReadScope('lifecycle-export');
+  const scopeMode: ExportScopeMode = scope.maxLevel >= LEVEL_SECURE ? 'non_secret' : 'private_only';
+  const filter = hasFilter(options.filter) ? options.filter : undefined;
   const outDir = resolve(options.outDir);
   mkdirSync(outDir, { recursive: true, mode: DIR_MODE });
 
-  const accounts = await options.store.listAccounts();
+  const allAccounts = await options.store.listAccounts();
+  const filterSources =
+    filter?.source === undefined
+      ? null
+      : new Set(Array.isArray(filter.source) ? filter.source : [filter.source]);
+  const accounts = allAccounts.filter((a) => {
+    if (filter?.account_id && a.id !== filter.account_id) return false;
+    if (filterSources && !filterSources.has(a.source)) return false;
+    return true;
+  });
   const folders = await drainPages(async (cursor) => {
-    const p = await options.store.listFolders(scope, { limit: EXPORT_PAGE_LIMIT, cursor });
+    const p = await options.store.listFolders(scope, {
+      ...(filter ? { filter } : {}),
+      limit: EXPORT_PAGE_LIMIT,
+      cursor,
+    });
     return { rows: p.folders, next: p.next_cursor };
   });
   const conversations = await drainPages(async (cursor) => {
-    const p = await options.store.listConversations(scope, { limit: EXPORT_PAGE_LIMIT, cursor });
+    const p = await options.store.listConversations(scope, {
+      ...(filter ? { filter } : {}),
+      limit: EXPORT_PAGE_LIMIT,
+      cursor,
+    });
     return { rows: p.conversations, next: p.next_cursor };
   });
+  let participants: readonly ConversationParticipant[] | undefined;
+  let rosterComplete: boolean | undefined;
+  if (filter?.conversation_id && options.store.listParticipants) {
+    const collected: ConversationParticipant[] = [];
+    for (let cursor: string | undefined; ; ) {
+      const p = await options.store.listParticipants(scope, {
+        filter: { conversation_id: filter.conversation_id },
+        limit: EXPORT_PAGE_LIMIT,
+        cursor,
+      });
+      if (rosterComplete === undefined && p.roster_complete !== undefined) {
+        rosterComplete = p.roster_complete;
+      }
+      collected.push(...p.participants);
+      if (!p.next_cursor) break;
+      cursor = p.next_cursor;
+    }
+    participants = collected;
+  }
   const rules = await drainPages(async (cursor) => {
     const p = await options.store.listOwnerRules(null, { limit: EXPORT_PAGE_LIMIT, cursor });
     return { rows: p.rules, next: p.next_cursor };
   });
-  const items = await drainPages(async (cursor) => {
-    const p = await options.store.listItems(scope, {
-      limit: EXPORT_PAGE_LIMIT,
-      cursor,
-      sort: 'newest_saved',
-    });
-    return { rows: p.items, next: p.next_cursor };
-  });
 
   const manifestPath = join(outDir, 'export.json');
   const itemsPath = join(outDir, 'items.jsonl');
+  const sort = filter?.conversation_id ? 'oldest_authored' : 'newest_saved';
+  const hasher = createHash('sha256');
+  let itemCount = 0;
+  let privateItems = 0;
+  let secureItems = 0;
+  let pendingJudgeItems = 0;
+  let withheldSecureItems = 0;
+
+  const fd = openSync(itemsPath, 'w', FILE_MODE);
+  try {
+    for (let cursor: string | undefined; ; ) {
+      const page = await options.store.listItems(scope, {
+        ...(filter ? { filter } : {}),
+        limit: EXPORT_PAGE_LIMIT,
+        cursor,
+        sort,
+      });
+      if (page.items.length > 0) {
+        let chunk = '';
+        for (const item of page.items) {
+          itemCount += 1;
+          if (item.tier_source === 'pending') pendingJudgeItems += 1;
+          else if (item.tier > LEVEL_PRIVATE) secureItems += 1;
+          else privateItems += 1;
+          if (item.content_withheld) withheldSecureItems += 1;
+          chunk += `${JSON.stringify(item)}\n`;
+        }
+        const buf = Buffer.from(chunk, 'utf8');
+        hasher.update(buf);
+        writeSync(fd, buf);
+      }
+      if (!page.next_cursor) break;
+      cursor = page.next_cursor;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  chmodSync(itemsPath, FILE_MODE);
+  const itemsSha256 = hasher.digest('hex');
+
   const manifest = {
-    format_version: 1,
+    format_version: 2,
     exported_at: (options.nowMs ?? Date.now)(),
     secret_excluded: true,
-    note: 'Secret items are excluded from all exports.',
+    scope_mode: scopeMode,
+    ...(filter ? { filter } : {}),
+    note:
+      scopeMode === 'non_secret'
+        ? 'Secret items are excluded from all exports. Private, Secure, and pending-judge items are included with tier and tier_source preserved.'
+        : 'Secret items are excluded. Secure and pending-judge item bodies are withheld for this caller.',
+    items_sha256: itemsSha256,
+    item_count: itemCount,
+    private_items: privateItems,
+    secure_items: secureItems,
+    pending_judge_items: pendingJudgeItems,
+    withheld_secure_items: withheldSecureItems,
     accounts,
     folders,
     conversations,
+    ...(participants !== undefined ? { participants } : {}),
+    ...(rosterComplete !== undefined ? { roster_complete: rosterComplete } : {}),
     rules,
-    item_count: items.length,
   };
   writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { mode: FILE_MODE });
   chmodSync(manifestPath, FILE_MODE);
-  writeFileSync(
-    itemsPath,
-    items.length > 0 ? `${items.map((i) => JSON.stringify(i)).join('\n')}\n` : '',
-    {
-      mode: FILE_MODE,
-    },
-  );
-  chmodSync(itemsPath, FILE_MODE);
 
   return {
     out_dir: outDir,
     manifest_path: manifestPath,
     items_path: itemsPath,
+    items_sha256: itemsSha256,
+    scope_mode: scopeMode,
     accounts: accounts.length,
     folders: folders.length,
     conversations: conversations.length,
-    items: items.length,
+    items: itemCount,
+    private_items: privateItems,
+    secure_items: secureItems,
+    pending_judge_items: pendingJudgeItems,
+    withheld_secure_items: withheldSecureItems,
     rules: rules.length,
     secret_excluded: true,
+    ...(filter ? { filter } : {}),
   };
 }
 

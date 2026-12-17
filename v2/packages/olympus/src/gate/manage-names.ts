@@ -60,7 +60,10 @@ export async function resolveManageTargets(
   const labels: string[] = [];
   const pairs: readonly (readonly [string, string, readonly CandidateKind[] | 'id_only'])[] =
     action === 'setup'
-      ? [['folder_id', 'folder', ['folder']]]
+      ? [
+          ['folder_id', 'folder', ['folder']],
+          ['conversation_id', 'conversation', ['conversation']],
+        ]
       : action === 'privacy'
         ? [
             ['item_id', 'item', ['item']],

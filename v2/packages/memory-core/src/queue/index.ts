@@ -11,6 +11,8 @@ import type { Extractor } from '../contracts/extractor.ts';
 import { isModelCallError, type ModelRouter } from '../contracts/model-provider.ts';
 import type {
   CreateQueue,
+  JudgePriorityTarget,
+  PrioritizeJudgeResult,
   Queue,
   QueueDeps,
   QueueStageCounts,
@@ -162,6 +164,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     probe: deps.probeHostPacing,
   });
   let currentBatchLimit = Math.max(1, limits.JUDGE_BATCH_SIZE);
+  let currentPacingMode: 'full' | 'trickle' = 'full';
 
   let state: QueueState = 'idle';
   let accepting = true;
@@ -284,6 +287,9 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   };
 
   const wakeJudge = (): void => {
+    judgeShortEmptyUntil.clear();
+    judgeLongEmptyUntil.clear();
+    judgeSourcesCache = null;
     if (judgeWakeResolve) {
       const fn = judgeWakeResolve;
       judgeWakeResolve = null;
@@ -427,6 +433,161 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
 
   const localStageList = [runScreenStage, runPrepareStage, runEmbedStage] as const;
 
+  // Fair cross-source + short/long lane scheduling for background judge, plus on-demand priority
+  // targets (e.g. a specific conversation) so giant multi-window docs never starve chat messages.
+  const JUDGE_SOURCES_TTL_MS = 60_000; // number-ok: 60s refresh for active judge source list
+  const JUDGE_EMPTY_COOLDOWN_MS = 60_000; // number-ok: 60s skip cooldown for sources empty in a lane
+  const JUDGE_SHORT_TO_LONG_RATIO = 4; // number-ok: 4 fast short-item turns per 1 long-item turn
+  const JUDGE_SHORT_BATCH_MULTIPLIER = 4; // number-ok: fetch 4x JUDGE_BATCH_SIZE short items in full mode
+  const JUDGE_SHORT_BATCH_MIN = 32; // number-ok: pack at least 32 tiny messages per call in full mode
+  const JUDGE_SHORT_BATCH_MAX = 40; // number-ok: cap short-item judge batch size
+  const JUDGE_PRIORITY_MAX_TARGETS = 10; // number-ok: bounded active priority judge queue
+  let judgeSourcesCache: { readonly at: number; readonly sources: readonly string[] } | null = null;
+  let judgeShortRrCursor = 0;
+  let judgeLongRrCursor = 0;
+  let judgeShortStreak = 0;
+  let priorityShortStreak = 0;
+  const judgeShortEmptyUntil = new Map<string, number>();
+  const judgeLongEmptyUntil = new Map<string, number>();
+  const judgePriorityTargets: JudgePriorityTarget[] = [];
+
+  const shortJudgeBatchLimit = (): number =>
+    currentPacingMode === 'trickle'
+      ? Math.max(1, currentBatchLimit)
+      : Math.min(
+          JUDGE_SHORT_BATCH_MAX,
+          Math.max(JUDGE_SHORT_BATCH_MIN, currentBatchLimit * JUDGE_SHORT_BATCH_MULTIPLIER),
+        );
+
+  const priorityTargetKey = (t: Omit<JudgePriorityTarget, 'requested_at'>): string =>
+    `${t.conversation_id ?? ''}\0${t.account_id ?? ''}\0${t.source ?? ''}`;
+
+  async function pickJudgeFromPriority(
+    now: number,
+  ): Promise<readonly { readonly item_id: string }[] | null> {
+    if (judgePriorityTargets.length === 0) return null;
+    const shortLimit = shortJudgeBatchLimit();
+    for (let i = 0; i < judgePriorityTargets.length; ) {
+      const target = judgePriorityTargets[i]!;
+      const scopeOpts = {
+        ...(target.conversation_id ? { conversation_id: target.conversation_id } : {}),
+        ...(target.account_id ? { account_id: target.account_id } : {}),
+        ...(target.source ? { source: target.source } : {}),
+      };
+      const preferLong = priorityShortStreak >= JUDGE_SHORT_TO_LONG_RATIO;
+      const firstLane = preferLong ? 'long' : 'short';
+      const secondLane = preferLong ? 'short' : 'long';
+      const firstLimit = firstLane === 'short' ? shortLimit : 1;
+      const secondLimit = secondLane === 'short' ? shortLimit : 1;
+
+      const firstRows = await deps.store.nextPendingWork('judge', {
+        ...scopeOpts,
+        lane: firstLane,
+        limit: firstLimit,
+        now_ms: now,
+      });
+      if (firstRows.length > 0) {
+        priorityShortStreak = firstLane === 'short' ? priorityShortStreak + 1 : 0;
+        return firstRows;
+      }
+      const secondRows = await deps.store.nextPendingWork('judge', {
+        ...scopeOpts,
+        lane: secondLane,
+        limit: secondLimit,
+        now_ms: now,
+      });
+      if (secondRows.length > 0) {
+        priorityShortStreak = secondLane === 'short' ? priorityShortStreak + 1 : 0;
+        return secondRows;
+      }
+      // Target has no ready items right now: drop it if fully drained, otherwise skip past it
+      // for this tick while waiting on retry backoff.
+      const remaining = deps.store.countPendingJudge
+        ? await deps.store.countPendingJudge(scopeOpts)
+        : 0;
+      if (remaining === 0) {
+        judgePriorityTargets.splice(i, 1);
+        priorityShortStreak = 0;
+      } else {
+        i += 1;
+      }
+    }
+    return null;
+  }
+
+  async function pickJudgeLaneRoundRobin(
+    sources: readonly string[],
+    lane: 'short' | 'long',
+    limit: number,
+    now: number,
+  ): Promise<readonly { readonly item_id: string }[]> {
+    const emptyUntil = lane === 'short' ? judgeShortEmptyUntil : judgeLongEmptyUntil;
+    const startCursor = lane === 'short' ? judgeShortRrCursor : judgeLongRrCursor;
+    for (let i = 0; i < sources.length; i += 1) {
+      const idx = (startCursor + i) % sources.length;
+      const src = sources[idx]!;
+      const coolUntil = emptyUntil.get(src) ?? 0;
+      if (coolUntil > now) continue;
+      const rows = await deps.store.nextPendingWork('judge', {
+        limit,
+        now_ms: now,
+        source: src,
+        lane,
+      });
+      const nextCursor = (idx + 1) % sources.length;
+      if (lane === 'short') judgeShortRrCursor = nextCursor;
+      else judgeLongRrCursor = nextCursor;
+      if (rows.length > 0) return rows;
+      emptyUntil.set(src, now + JUDGE_EMPTY_COOLDOWN_MS);
+    }
+    return [];
+  }
+
+  async function pickNextJudgePending(): Promise<readonly { readonly item_id: string }[]> {
+    const now = nowMs();
+    const priorityRows = await pickJudgeFromPriority(now);
+    if (priorityRows && priorityRows.length > 0) return priorityRows;
+
+    if (!judgeSourcesCache || now - judgeSourcesCache.at >= JUDGE_SOURCES_TTL_MS) {
+      const accounts = await deps.store.listAccounts();
+      const sources = [...new Set(accounts.map((a) => a.source))].sort();
+      judgeSourcesCache = { at: now, sources };
+    }
+    const sources = judgeSourcesCache.sources;
+    if (sources.length > 0) {
+      const shortLimit = shortJudgeBatchLimit();
+      const preferLong = judgeShortStreak >= JUDGE_SHORT_TO_LONG_RATIO;
+      if (preferLong) {
+        const longRows = await pickJudgeLaneRoundRobin(sources, 'long', 1, now);
+        if (longRows.length > 0) {
+          judgeShortStreak = 0;
+          return longRows;
+        }
+        const shortRows = await pickJudgeLaneRoundRobin(sources, 'short', shortLimit, now);
+        if (shortRows.length > 0) {
+          judgeShortStreak += 1;
+          return shortRows;
+        }
+      } else {
+        const shortRows = await pickJudgeLaneRoundRobin(sources, 'short', shortLimit, now);
+        if (shortRows.length > 0) {
+          judgeShortStreak += 1;
+          return shortRows;
+        }
+        const longRows = await pickJudgeLaneRoundRobin(sources, 'long', 1, now);
+        if (longRows.length > 0) {
+          judgeShortStreak = 0;
+          return longRows;
+        }
+      }
+      return [];
+    }
+    return deps.store.nextPendingWork('judge', {
+      limit: Math.max(1, currentBatchLimit),
+      now_ms: now,
+    });
+  }
+
   // Fair cross-source round-robin for background embed so smaller/older sources (e.g. bookmarks,
   // highlights) embed alongside large chat/email backfills instead of starving behind sort_ts DESC.
   const EMBED_SOURCES_TTL_MS = 60_000; // number-ok: 60s refresh for active embed source list
@@ -446,8 +607,9 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     }
     const sources = embedSourcesCache.sources;
     if (sources.length > 1) {
+      const startCursor = embedRrCursor;
       for (let i = 0; i < sources.length; i += 1) {
-        const idx = (embedRrCursor + i) % sources.length;
+        const idx = (startCursor + i) % sources.length;
         const src = sources[idx]!;
         const coolUntil = embedEmptyUntil.get(src) ?? 0;
         if (coolUntil > now) continue;
@@ -480,6 +642,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       preemptedCount += 1;
     },
     batchLimit: () => currentBatchLimit,
+    pickNextJudgePending,
     pickNextEmbedPending,
   });
 
@@ -505,6 +668,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       try {
         const pace = await pacing.current();
         currentBatchLimit = pace.batchLimit;
+        currentPacingMode = pace.status.mode;
         const worked = await runJudgeStage(ctx);
         if (signal.aborted || state !== 'running') break;
         if (worked) {
@@ -771,6 +935,47 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
 
     reconcileIngestion: (options) => runReconcileIngestion(options),
 
+    async prioritizeJudge(
+      target: Omit<JudgePriorityTarget, 'requested_at'>,
+    ): Promise<PrioritizeJudgeResult> {
+      const normalized: JudgePriorityTarget = {
+        ...(target.conversation_id?.trim()
+          ? { conversation_id: target.conversation_id.trim() }
+          : {}),
+        ...(target.account_id?.trim() ? { account_id: target.account_id.trim() } : {}),
+        ...(target.source?.trim() ? { source: target.source.trim() } : {}),
+        ...(target.label?.trim() ? { label: target.label.trim() } : {}),
+        requested_at: nowMs(),
+      };
+      if (!normalized.conversation_id && !normalized.account_id && !normalized.source) {
+        throw new Error('prioritizeJudge requires conversation_id, account_id, or source');
+      }
+      const key = priorityTargetKey(normalized);
+      const existingIdx = judgePriorityTargets.findIndex((t) => priorityTargetKey(t) === key);
+      if (existingIdx >= 0) judgePriorityTargets.splice(existingIdx, 1);
+      judgePriorityTargets.unshift(normalized);
+      if (judgePriorityTargets.length > JUDGE_PRIORITY_MAX_TARGETS) {
+        judgePriorityTargets.length = JUDGE_PRIORITY_MAX_TARGETS;
+      }
+      priorityShortStreak = 0;
+      const pendingInScope = deps.store.countPendingJudge
+        ? await deps.store.countPendingJudge(normalized)
+        : 0;
+      wakeJudge();
+      return {
+        targets: [...judgePriorityTargets],
+        pending_in_scope: pendingInScope,
+      };
+    },
+
+    clearJudgePriority(): readonly JudgePriorityTarget[] {
+      const previous = [...judgePriorityTargets];
+      judgePriorityTargets.length = 0;
+      priorityShortStreak = 0;
+      wakeJudge();
+      return previous;
+    },
+
     withConnector: (accountId, fn) => runWithConnector(syncDeps(), accountId, fn),
 
     withPendingConnector: (source, part, pendingAccountId, fn) =>
@@ -807,6 +1012,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
         journal_clear_owed_since: journalClearOwedSince,
         pacing: (await pacing.current()).status,
         throughput: computeThroughput(stages, now),
+        ...(judgePriorityTargets.length > 0 ? { judge_priority: [...judgePriorityTargets] } : {}),
       };
     },
   };

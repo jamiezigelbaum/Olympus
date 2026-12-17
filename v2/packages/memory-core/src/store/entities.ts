@@ -6,6 +6,7 @@ import type {
   IdentityKey,
   JoinPeopleResult,
   NextPendingWorkOptions,
+  PendingJudgeScope,
   PendingWorkItem,
   RecordSpendingInput,
   RecordWorkFailureInput,
@@ -15,6 +16,7 @@ import type {
   UpsertIdentityInput,
   UpsertPersonInput,
 } from '../contracts/store.ts';
+import { JUDGE_SHORT_ITEM_MAX_CHARS } from '../contracts/store-types.ts';
 import type { Limits } from '../limits.ts';
 import {
   ACCOUNT_ERROR_CODES,
@@ -511,78 +513,142 @@ export function createStoreEntities(
       }
       const fetchLimit = limit + seen.size;
       const sourceFilter = opts.source?.trim();
-      const rows =
-        stage === 'embed' && sourceFilter
-          ? db
-              .prepare(
-                `SELECT ${cols}
-                   FROM items i INDEXED BY idx_items_source_authored_dated
-                   JOIN work_owed w ON w.stage = 'embed' AND w.item_id = i.id
-                  WHERE i.source = ? AND i.status = 'live' AND i.tier != ${LEVEL_SECRET}
-                    AND w.parked = 0 AND w.ready_at <= ?
-                  ORDER BY (i.authored_at IS NULL) ASC, COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC
-                  LIMIT ?`,
-                'queue_embed_by_source',
-              )
-              .all<Record<string, unknown>>(fetchLimit, sourceFilter, opts.now_ms, fetchLimit)
-          : stage === 'embed'
-            ? db
-                .prepare(
-                  `WITH cand(item_id, sort_ts) AS (
-                     SELECT item_id, sort_ts FROM (
-                       SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_now
-                       WHERE stage = 'embed' AND parked = 0 AND ready_at = 0
-                       ORDER BY sort_ts DESC, item_id DESC LIMIT ?
-                     )
-                     UNION
-                     SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_retry
-                     WHERE stage = 'embed' AND parked = 0 AND ready_at > 0 AND ready_at <= ?
-                     UNION
-                     SELECT item_id, sort_ts FROM (
-                       SELECT item_id, sort_ts FROM embed_rechunk_owed INDEXED BY idx_embed_rechunk_owed_now
-                       WHERE parked = 0 AND ready_at = 0
-                       ORDER BY sort_ts DESC, item_id DESC LIMIT ?
-                     )
-                     UNION
-                     SELECT item_id, sort_ts FROM embed_rechunk_owed INDEXED BY idx_embed_rechunk_owed_retry
-                     WHERE parked = 0 AND ready_at > 0 AND ready_at <= ?
-                   )
-                   SELECT ${cols} FROM cand JOIN items i ON i.id = cand.item_id
-                   ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
-                  'queue_embed',
-                )
-                .all<Record<string, unknown>>(
-                  fetchLimit,
-                  fetchLimit,
-                  opts.now_ms,
-                  fetchLimit,
-                  opts.now_ms,
-                  fetchLimit,
-                )
-            : db
-                .prepare(
-                  `WITH cand(item_id, sort_ts) AS (
-                   SELECT item_id, sort_ts FROM (
-                     SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_now
-                     WHERE stage = ? AND parked = 0 AND ready_at = 0
-                     ORDER BY sort_ts DESC, item_id DESC LIMIT ?
-                   )
-                   UNION ALL
-                   SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_retry
-                   WHERE stage = ? AND parked = 0 AND ready_at > 0 AND ready_at <= ?
-                 )
-                 SELECT ${cols} FROM cand JOIN items i ON i.id = cand.item_id
-                 ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
-                  `queue_${stage}`,
-                )
-                .all<Record<string, unknown>>(
-                  fetchLimit,
-                  stage,
-                  fetchLimit,
-                  stage,
-                  opts.now_ms,
-                  fetchLimit,
-                );
+      const convFilter = opts.conversation_id?.trim();
+      const accountFilter = opts.account_id?.trim();
+      const judgeLane = stage === 'judge' ? opts.lane : undefined;
+      const hasJudgeScope =
+        stage === 'judge' && Boolean(convFilter || accountFilter || sourceFilter);
+      let rows: Record<string, unknown>[];
+      if (hasJudgeScope) {
+        const laneClause =
+          judgeLane === 'short'
+            ? `AND (i.body_chars > ${JUDGE_SHORT_ITEM_MAX_CHARS}) = 0`
+            : judgeLane === 'long'
+              ? `AND (i.body_chars > ${JUDGE_SHORT_ITEM_MAX_CHARS}) = 1`
+              : '';
+        const baseJudgePred =
+          `i.status = 'live' AND i.tier != ${LEVEL_SECRET} AND i.extract_status = 'ready' ` +
+          "AND i.tier_source = 'pending' AND i.screened_hash = i.body_hash";
+        const extraClauses: string[] = [];
+        const params: (string | number)[] = [];
+        let indexHint: string;
+        let stmtTag: string;
+        if (convFilter) {
+          indexHint = 'idx_items_judge_conv_lane';
+          stmtTag = 'queue_judge_by_conv';
+          extraClauses.push('i.conversation_id = ?', 'i.conversation_id IS NOT NULL');
+          params.push(convFilter);
+          if (accountFilter) {
+            extraClauses.push('i.account_id = ?');
+            params.push(accountFilter);
+          }
+          if (sourceFilter) {
+            extraClauses.push('i.source = ?');
+            params.push(sourceFilter);
+          }
+        } else if (accountFilter) {
+          indexHint = 'idx_items_judge_account_lane';
+          stmtTag = 'queue_judge_by_account';
+          extraClauses.push('i.account_id = ?');
+          params.push(accountFilter);
+          if (sourceFilter) {
+            extraClauses.push('i.source = ?');
+            params.push(sourceFilter);
+          }
+        } else {
+          indexHint = 'idx_items_judge_source_lane';
+          stmtTag = 'queue_judge_by_source';
+          extraClauses.push('i.source = ?');
+          params.push(sourceFilter!);
+        }
+        const laneTag = judgeLane ? `_${judgeLane}` : '';
+        rows = db
+          .prepare(
+            `SELECT ${cols}
+               FROM items i INDEXED BY ${indexHint}
+               JOIN work_owed w ON w.stage = 'judge' AND w.item_id = i.id
+              WHERE ${extraClauses.join(' AND ')}
+                AND ${baseJudgePred}
+                ${laneClause}
+                AND w.parked = 0 AND w.ready_at <= ?
+              ORDER BY COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC
+              LIMIT ?`,
+            `${stmtTag}${laneTag}`,
+          )
+          .all<Record<string, unknown>>(fetchLimit, ...params, opts.now_ms, fetchLimit);
+      } else if (stage === 'embed' && sourceFilter) {
+        rows = db
+          .prepare(
+            `SELECT ${cols}
+               FROM items i INDEXED BY idx_items_source_authored_dated
+               JOIN work_owed w ON w.stage = 'embed' AND w.item_id = i.id
+              WHERE i.source = ? AND i.status = 'live' AND i.tier != ${LEVEL_SECRET}
+                AND w.parked = 0 AND w.ready_at <= ?
+              ORDER BY (i.authored_at IS NULL) ASC, COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC
+              LIMIT ?`,
+            'queue_embed_by_source',
+          )
+          .all<Record<string, unknown>>(fetchLimit, sourceFilter, opts.now_ms, fetchLimit);
+      } else if (stage === 'embed') {
+        rows = db
+          .prepare(
+            `WITH cand(item_id, sort_ts) AS (
+               SELECT item_id, sort_ts FROM (
+                 SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_now
+                 WHERE stage = 'embed' AND parked = 0 AND ready_at = 0
+                 ORDER BY sort_ts DESC, item_id DESC LIMIT ?
+               )
+               UNION
+               SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_retry
+               WHERE stage = 'embed' AND parked = 0 AND ready_at > 0 AND ready_at <= ?
+               UNION
+               SELECT item_id, sort_ts FROM (
+                 SELECT item_id, sort_ts FROM embed_rechunk_owed INDEXED BY idx_embed_rechunk_owed_now
+                 WHERE parked = 0 AND ready_at = 0
+                 ORDER BY sort_ts DESC, item_id DESC LIMIT ?
+               )
+               UNION
+               SELECT item_id, sort_ts FROM embed_rechunk_owed INDEXED BY idx_embed_rechunk_owed_retry
+               WHERE parked = 0 AND ready_at > 0 AND ready_at <= ?
+             )
+             SELECT ${cols} FROM cand JOIN items i ON i.id = cand.item_id
+             ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
+            'queue_embed',
+          )
+          .all<Record<string, unknown>>(
+            fetchLimit,
+            fetchLimit,
+            opts.now_ms,
+            fetchLimit,
+            opts.now_ms,
+            fetchLimit,
+          );
+      } else {
+        rows = db
+          .prepare(
+            `WITH cand(item_id, sort_ts) AS (
+             SELECT item_id, sort_ts FROM (
+               SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_now
+               WHERE stage = ? AND parked = 0 AND ready_at = 0
+               ORDER BY sort_ts DESC, item_id DESC LIMIT ?
+             )
+             UNION ALL
+             SELECT item_id, sort_ts FROM work_owed INDEXED BY idx_work_owed_retry
+             WHERE stage = ? AND parked = 0 AND ready_at > 0 AND ready_at <= ?
+           )
+           SELECT ${cols} FROM cand JOIN items i ON i.id = cand.item_id
+           ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
+            `queue_${stage}`,
+          )
+          .all<Record<string, unknown>>(
+            fetchLimit,
+            stage,
+            fetchLimit,
+            stage,
+            opts.now_ms,
+            fetchLimit,
+          );
+      }
       for (const r of rows) {
         const id = String(r.id);
         if (!seen.has(id)) {
@@ -617,6 +683,68 @@ export function createStoreEntities(
           'queue_count_stage',
         )
         .get<{ cnt: number }>(stage);
+      return Number(row?.cnt ?? 0);
+    },
+
+    async countPendingJudge(scope: PendingJudgeScope): Promise<number> {
+      const convFilter = scope.conversation_id?.trim();
+      const accountFilter = scope.account_id?.trim();
+      const sourceFilter = scope.source?.trim();
+      if (!convFilter && !accountFilter && !sourceFilter) {
+        const row = db
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM work_owed WHERE stage = 'judge' AND parked = 0",
+            'queue_count_judge_all',
+          )
+          .get<{ cnt: number }>();
+        return Number(row?.cnt ?? 0);
+      }
+      const baseJudgePred =
+        `i.status = 'live' AND i.tier != ${LEVEL_SECRET} AND i.extract_status = 'ready' ` +
+        "AND i.tier_source = 'pending' AND i.screened_hash = i.body_hash";
+      const extraClauses: string[] = [];
+      const params: string[] = [];
+      let indexHint: string;
+      let stmtTag: string;
+      if (convFilter) {
+        indexHint = 'idx_items_judge_conv_lane';
+        stmtTag = 'queue_count_judge_conv';
+        extraClauses.push('i.conversation_id = ?', 'i.conversation_id IS NOT NULL');
+        params.push(convFilter);
+        if (accountFilter) {
+          extraClauses.push('i.account_id = ?');
+          params.push(accountFilter);
+        }
+        if (sourceFilter) {
+          extraClauses.push('i.source = ?');
+          params.push(sourceFilter);
+        }
+      } else if (accountFilter) {
+        indexHint = 'idx_items_judge_account_lane';
+        stmtTag = 'queue_count_judge_acct';
+        extraClauses.push('i.account_id = ?');
+        params.push(accountFilter);
+        if (sourceFilter) {
+          extraClauses.push('i.source = ?');
+          params.push(sourceFilter);
+        }
+      } else {
+        indexHint = 'idx_items_judge_source_lane';
+        stmtTag = 'queue_count_judge_src';
+        extraClauses.push('i.source = ?');
+        params.push(sourceFilter!);
+      }
+      const row = db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+             FROM items i INDEXED BY ${indexHint}
+             JOIN work_owed w ON w.stage = 'judge' AND w.item_id = i.id
+            WHERE ${extraClauses.join(' AND ')}
+              AND ${baseJudgePred}
+              AND w.parked = 0`,
+          stmtTag,
+        )
+        .get<{ cnt: number }>(...params);
       return Number(row?.cnt ?? 0);
     },
 
