@@ -340,6 +340,26 @@ export function formatSearchPlain(res: SearchResult): string {
   return `${lines.join('\n')}\n`;
 }
 
+export function formatManagePlain(res: ManageResult, sessionId?: string): string {
+  const approval = 'approval_required' in res ? res.approval_required : undefined;
+  if (approval) {
+    const lines = [
+      `Owner approval required: ${approval.summary}`,
+      `Approve in dashboard: ${approval.approval_url}`,
+      `Approval ID: ${approval.approval_id}`,
+    ];
+    if (sessionId) {
+      lines.push(`After approving, re-run with: --session-id ${sessionId}`);
+    }
+    return `${lines.join('\n')}\n`;
+  }
+  const lines = [res.summary];
+  if ('candidates' in res && Array.isArray(res.candidates) && res.candidates.length > 0) {
+    lines.push(...formatCandidates(res.candidates));
+  }
+  return `${lines.join('\n')}\n`;
+}
+
 export function formatAnswerPlain(res: AnswerResult): string {
   const lines: string[] = [];
   if (res.approval_required) {

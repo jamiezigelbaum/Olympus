@@ -32,6 +32,7 @@ const VALUE_FLAGS = new Set([
   'limit',
   'cursor',
   'call-id',
+  'session-id',
   'item-id',
   'last-n',
   'order',

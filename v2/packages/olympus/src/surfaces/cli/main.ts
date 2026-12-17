@@ -46,6 +46,7 @@ import {
   formatDoctorPlain,
   formatJson,
   formatListPlain,
+  formatManagePlain,
   formatReadPlain,
   formatSearchPlain,
   formatSetupErrorPlain,
@@ -295,12 +296,13 @@ export async function runCli(
 
     const client = getClient();
     const turn: TurnFacts = {
-      session_id: options.sessionId ?? `cli_${randomUUID()}`,
+      session_id: flagStr(p, 'session-id') ?? options.sessionId ?? `cli_${randomUUID()}`,
       session_kind: 'cli',
       sender_is_owner: true,
       supports_direct_send: false,
       approval_channel: 'approval_page',
     };
+    const formatManage = (m: ManageResult): string => formatManagePlain(m, turn.session_id);
     const optStr = (k: string): string | undefined => flagStr(p, k) || undefined;
     const optFilter = (): ItemFilter | undefined => {
       const f = parseItemFilter(p);
@@ -506,7 +508,7 @@ export async function runCli(
             turn,
             callId,
           ),
-          (m) => `${m.summary}\n`,
+          formatManage,
         );
       }
       case 'export-all': {
@@ -542,7 +544,7 @@ export async function runCli(
             turn,
             callId,
           ),
-          (m) => `${m.summary}\n`,
+          formatManage,
         );
       }
       case 'prioritize-judge': {
@@ -575,7 +577,7 @@ export async function runCli(
             turn,
             callId,
           ),
-          (m) => `${m.summary}\n`,
+          formatManage,
         );
       }
       case 'delete': {
@@ -600,7 +602,7 @@ export async function runCli(
             turn,
             callId,
           ),
-          (m) => `${m.summary}\n`,
+          formatManage,
         );
       }
       case 'folder-mode': {
@@ -638,7 +640,7 @@ export async function runCli(
             turn,
             callId,
           ),
-          (m) => `${m.summary}\n`,
+          formatManage,
         );
       }
       case 'prune': {
@@ -671,15 +673,12 @@ export async function runCli(
             turn,
             callId,
           ),
-          (m) => `${m.summary}\n`,
+          formatManage,
         );
       }
       case 'update': {
         const op = p.bools.get('now') ? 'update_now' : 'check_update';
-        return finish(
-          await client.manage({ action: 'setup', op }, turn, callId),
-          (m) => `${m.summary}\n`,
-        );
+        return finish(await client.manage({ action: 'setup', op }, turn, callId), formatManage);
       }
       case 'tunnel': {
         const sshHost = optStr('ssh-host') ?? p.positionals[0];

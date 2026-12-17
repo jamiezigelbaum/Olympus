@@ -221,30 +221,36 @@ describe('scoped export_all surface gating and prioritize_judge end-to-end', () 
         });
         expect(clearCli.exitCode).toBe(0);
 
-        // 2. CLI scoped export_all requires owner tap, then exports non-Secret (including pending_judge)
+        // 2. CLI scoped export-all prints approval URL + --session-id, then exports non-Secret on re-run
         const cliOutDir = join(root, 'out-cli');
-        const cliTurn = {
-          session_kind: 'cli' as const,
-          session_id: 'cli-export-1',
-          sender_is_owner: true,
-          approval_channel: 'approval_page' as const,
-          supports_direct_send: false,
-        };
-        const cliFirst = await cliClient.manage(
-          { action: 'setup', op: 'export_all', out_dir: cliOutDir, conversation: 'Happy 5th' },
-          cliTurn,
+        const cliFirst = await runCli(
+          ['export-all', '--out', cliOutDir, '--conversation', 'Happy 5th', '--top-level-only'],
+          { client: cliClient },
         );
-        expect(cliFirst.status).toBe('done');
-        expect(cliFirst.status === 'done' && cliFirst.approval_required?.approval_id).toBeTruthy();
-        await approveById(
-          cliFirst.status === 'done' ? cliFirst.approval_required!.approval_id : '',
-        );
+        expect(cliFirst.exitCode).toBe(0);
+        expect(cliFirst.stdout).toContain('Owner approval required:');
+        expect(cliFirst.stdout).toContain('Approve in dashboard:');
+        const approvalMatch = /Approval ID:\s*(\S+)/.exec(cliFirst.stdout);
+        const sessionMatch = /--session-id\s+(\S+)/.exec(cliFirst.stdout);
+        expect(approvalMatch?.[1]).toBeTruthy();
+        expect(sessionMatch?.[1]).toBeTruthy();
+        await approveById(approvalMatch![1]!);
 
-        const cliSecond = await cliClient.manage(
-          { action: 'setup', op: 'export_all', out_dir: cliOutDir, conversation: 'Happy 5th' },
-          cliTurn,
+        const cliSecond = await runCli(
+          [
+            'export-all',
+            '--out',
+            cliOutDir,
+            '--conversation',
+            'Happy 5th',
+            '--top-level-only',
+            '--session-id',
+            sessionMatch![1]!,
+          ],
+          { client: cliClient },
         );
-        expect(cliSecond.status).toBe('done');
+        expect(cliSecond.exitCode).toBe(0);
+        expect(cliSecond.stdout).toContain('Exported 2 non-Secret');
         const cliJsonl = readFileSync(join(cliOutDir, 'items.jsonl'), 'utf8');
         expect(cliJsonl).toContain('PENDING_BODY_HAPPY_5TH');
         expect(cliJsonl).toContain('PRIVATE_BODY_HAPPY_5TH');
