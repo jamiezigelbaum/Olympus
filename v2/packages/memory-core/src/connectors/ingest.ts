@@ -19,6 +19,7 @@ import {
   type ExtractErrorCode,
   type ExtractStatus,
   type FolderCard,
+  type GroupingKind,
   type ItemPersonRole,
   type ReadScope,
   type SyncMode,
@@ -220,23 +221,46 @@ export async function commitNormalizedBatch(
     return found;
   };
 
-  const resolveFolderId = async (tx: Store, externalId: string): Promise<string | null> => {
+  const resolveFolderId = async (
+    tx: Store,
+    externalId: string,
+    createGroupingKind?: GroupingKind,
+  ): Promise<string | null> => {
     const cached = folderMap.get(externalId);
     if (cached !== undefined) return cached;
     if (tx.findFolder) {
       const found = (await tx.findFolder(accountId, externalId))?.id ?? null;
-      if (found) folderMap.set(externalId, found);
-      return found;
+      if (found) {
+        folderMap.set(externalId, found);
+        return found;
+      }
+    } else {
+      const candidate = hashExternalEntityId('folder', accountId, externalId);
+      const res = await tx.listFolders(scope, {
+        filter: { account_id: accountId, folder: candidate },
+        limit: 1,
+      });
+      const rows = Array.isArray(res) ? (res as readonly FolderCard[]) : res.folders;
+      const found = rows.find((row) => row.folder_id === candidate)?.folder_id ?? null;
+      if (found) {
+        folderMap.set(externalId, found);
+        return found;
+      }
     }
-    const candidate = hashExternalEntityId('folder', accountId, externalId);
-    const res = await tx.listFolders(scope, {
-      filter: { account_id: accountId, folder: candidate },
-      limit: 1,
-    });
-    const rows = Array.isArray(res) ? (res as readonly FolderCard[]) : res.folders;
-    const found = rows.find((row) => row.folder_id === candidate)?.folder_id ?? null;
-    if (found) folderMap.set(externalId, found);
-    return found;
+    if (createGroupingKind) {
+      const placeholder = await tx.upsertFolder({
+        id: hashExternalEntityId('folder', accountId, externalId),
+        account_id: accountId,
+        external_id: externalId,
+        grouping_kind: createGroupingKind,
+        name: externalId,
+        parent_folder_id: null,
+        metadata_json: JSON.stringify({ placeholder: true }),
+      });
+      folderMap.set(externalId, placeholder.id);
+      return placeholder.id;
+    }
+    return null;
   };
 
   const runWrites = async () => {
@@ -308,7 +332,7 @@ export async function commitNormalizedBatch(
 
       for (const f of orderExternal(batch.folders)) {
         const parentFolderId = f.parent_external_id
-          ? await resolveFolderId(tx, f.parent_external_id)
+          ? await resolveFolderId(tx, f.parent_external_id, f.grouping_kind)
           : null;
         const saved = await tx.upsertFolder({
           id: hashExternalEntityId('folder', accountId, f.external_id),
@@ -331,7 +355,7 @@ export async function commitNormalizedBatch(
         if (item.folder_external_ids && item.folder_external_ids.length > 0) {
           const fids: string[] = [];
           for (const ext of item.folder_external_ids) {
-            const fid = await resolveFolderId(tx, ext);
+            const fid = await resolveFolderId(tx, ext, 'folder');
             if (fid !== null) {
               fids.push(fid);
               referencedFolderIds.add(fid);

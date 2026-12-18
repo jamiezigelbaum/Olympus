@@ -99,11 +99,16 @@ export function createEvernoteConnector(options: EvernoteConnectorOptions = {}):
     if (res.outcome !== 'ok') {
       throw new Error(`Evernote identify failed (${res.outcome}): ${res.message}`);
     }
-    const parsed = JSON.parse(res.bodyText) as {
-      id?: string | number;
-      username?: string;
-      name?: string;
-    };
+    let parsed: { id?: string | number; username?: string; name?: string };
+    try {
+      parsed = JSON.parse(res.bodyText) as {
+        id?: string | number;
+        username?: string;
+        name?: string;
+      };
+    } catch {
+      throw new Error('Evernote identify failed (item_bad): Invalid Evernote user JSON');
+    }
     return {
       external_account_id: String(parsed.id ?? 'evernote-owner'),
       display_name: parsed.name || parsed.username || 'Evernote',
@@ -115,8 +120,11 @@ export function createEvernoteConnector(options: EvernoteConnectorOptions = {}):
       return { outcome: 'item_bad', items_emitted: 0, message: `Unsupported part: ${ctx.partId}` };
     }
     const cur = await ctx.getCursor();
-    let afterUsn = typeof cur.high_water_usn === 'number' ? cur.high_water_usn : 0;
+    const startUsn = typeof cur.high_water_usn === 'number' ? cur.high_water_usn : 0;
+    let pendingUsn =
+      typeof cur.pending_high_water_usn === 'number' ? cur.pending_high_water_usn : startUsn;
     let pageCursor = typeof cur.page_cursor === 'string' ? cur.page_cursor : undefined;
+    const maxBatch = Math.max(1, ctx.limits.PUSH_BATCH_MAX_ITEMS);
     let total = 0;
 
     for (;;) {
@@ -124,11 +132,18 @@ export function createEvernoteConnector(options: EvernoteConnectorOptions = {}):
         return { outcome: 'transient', items_emitted: total, message: 'Aborted' };
       }
       const u = new URL('sync', base);
-      if (afterUsn > 0) u.searchParams.set('after_usn', String(afterUsn));
+      if (startUsn > 0) u.searchParams.set('after_usn', String(startUsn));
       if (pageCursor) u.searchParams.set('cursor', pageCursor);
       const res = await ctx.http({ method: 'GET', url: u.toString(), signal: ctx.signal });
       if (res.outcome !== 'ok') {
-        return { outcome: res.outcome, items_emitted: total, message: res.message };
+        return {
+          outcome: res.outcome,
+          items_emitted: total,
+          message: res.message,
+          ...(res.outcome === 'rate_limited' && res.retryAfterMs !== undefined
+            ? { retry_after_ms: res.retryAfterMs }
+            : {}),
+        };
       }
       let page: EvernoteSyncPage;
       try {
@@ -172,19 +187,42 @@ export function createEvernoteConnector(options: EvernoteConnectorOptions = {}):
         };
       });
 
-      if (typeof page.high_water_usn === 'number' && page.high_water_usn > afterUsn) {
-        afterUsn = page.high_water_usn;
+      if (typeof page.high_water_usn === 'number' && page.high_water_usn > pendingUsn) {
+        pendingUsn = page.high_water_usn;
       }
       pageCursor = page.next_cursor ?? undefined;
       const done = !pageCursor;
-      await ctx.emit({
-        items,
-        ...(folders.length ? { folders } : {}),
-        cursor: done
-          ? { high_water_usn: afterUsn }
-          : { high_water_usn: afterUsn, page_cursor: pageCursor },
-        done,
-      });
+      const nextCursor: Record<string, unknown> = done
+        ? { high_water_usn: pendingUsn }
+        : { high_water_usn: startUsn, pending_high_water_usn: pendingUsn, page_cursor: pageCursor };
+      const folderBatches: Core.NormalizedFolder[][] = [];
+      for (let i = 0; i < folders.length; i += maxBatch) {
+        folderBatches.push(folders.slice(i, i + maxBatch));
+      }
+      for (let fi = 0; fi + 1 < folderBatches.length; fi += 1) {
+        await ctx.emit({ items: [], folders: folderBatches[fi], done: false });
+      }
+      const tailFolders =
+        folderBatches.length > 0 ? folderBatches[folderBatches.length - 1] : undefined;
+      if (items.length === 0) {
+        await ctx.emit({
+          items: [],
+          ...(tailFolders?.length ? { folders: tailFolders } : {}),
+          cursor: nextCursor,
+          done,
+        });
+      } else {
+        for (let i = 0, b = 0; i < items.length; i += maxBatch, b += 1) {
+          const slice = items.slice(i, i + maxBatch);
+          const isLastSlice = i + maxBatch >= items.length;
+          const batchFolders = b === 0 ? tailFolders : undefined;
+          await ctx.emit({
+            items: slice,
+            ...(batchFolders?.length ? { folders: batchFolders } : {}),
+            ...(isLastSlice ? { cursor: nextCursor, done } : {}),
+          });
+        }
+      }
       total += items.length;
       if (done) break;
     }

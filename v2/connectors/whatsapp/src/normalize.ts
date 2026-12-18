@@ -84,12 +84,12 @@ function parseRecordFile(bytes: Uint8Array): readonly RawBridgeEvent[] | null {
     const events: RawBridgeEvent[] = [];
     for (const raw of text.split('\n')) {
       const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
-      if (!line.trim()) return null;
+      if (!line.trim()) continue;
       const rec = asRecord(JSON.parse(line));
       if (!rec || !isKnownRecord(rec)) return null;
       events.push(rec as RawBridgeEvent);
     }
-    return events;
+    return events.length > 0 ? events : null;
   } catch {
     return null;
   }

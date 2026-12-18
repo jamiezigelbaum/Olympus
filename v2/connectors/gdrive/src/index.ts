@@ -1,13 +1,13 @@
 // Google Drive Connector: docs part (Drive API v3, declarative OAuth 2.0 + PKCE).
 // Never handles credentials, never calls global fetch, never reads process.env.
-import type * as Core from '@olympus/memory-core';
+import * as Core from '@olympus/memory-core';
 import * as N from './normalize.ts';
 
 const GDRIVE_DEFAULT_API_BASE = 'https://www.googleapis.com/drive/v3';
 const GDRIVE_API_MAX_PAGE_SIZE = 1000;
 const GDRIVE_DEFAULT_PAGE_SIZE = 100;
 const FILE_FIELDS =
-  'id,name,mimeType,parents,modifiedTime,createdTime,size,trashed,webViewLink,owners(displayName,emailAddress)';
+  'id,name,mimeType,parents,modifiedTime,createdTime,size,trashed,webViewLink,md5Checksum,version,owners(displayName,emailAddress)';
 const FILES_LIST_FIELDS = `nextPageToken,files(${FILE_FIELDS})`;
 const CHANGES_LIST_FIELDS = `nextPageToken,newStartPageToken,changes(fileId,removed,file(${FILE_FIELDS}))`;
 
@@ -65,6 +65,21 @@ const isFail = (e: unknown): e is FailBox => Boolean(e && typeof e === 'object' 
 const bad = (message: string, status = 0): FailBox => ({
   [FAIL]: { outcome: 'item_bad', status, message },
 });
+function isExpiredPageToken(e: unknown): boolean {
+  if (!isFail(e)) return false;
+  const f = e[FAIL];
+  if (f.status === 410) return true;
+  if (f.status === 400) {
+    const lower = f.message.toLowerCase();
+    return (
+      lower.includes('pagetoken') ||
+      lower.includes('page token') ||
+      lower.includes('invalid value') ||
+      lower.includes('invalidstartpagetoken')
+    );
+  }
+  return false;
+}
 
 export function createGDriveConnector(options: GDriveConnectorOptions = {}): Core.Connector {
   const apiBase = (options.apiBaseUrl ?? GDRIVE_DEFAULT_API_BASE).replace(/\/+$/, '');
@@ -140,14 +155,23 @@ export function createGDriveConnector(options: GDriveConnectorOptions = {}): Cor
     let [total, skipped] = [0, 0];
     const pageSz = Math.max(1, Math.min(configuredPageSize, ctx.limits.PUSH_BATCH_MAX_ITEMS));
     const extractMaxBytes = ctx.limits.EXTRACT_MAX_FILE_BYTES;
-    const toItem = async (file: N.Rec, ownerEmail?: string) =>
+    const resolveParentsSyncMode = async (file: N.Rec): Promise<Core.SyncMode | null> => {
+      if (!ctx.getFolderSyncMode) return null;
+      const parents = N.asStrings(file.parents);
+      if (parents.length === 0) return null;
+      const modes: (Core.SyncMode | null)[] = [];
+      for (const pid of parents) modes.push(await ctx.getFolderSyncMode(pid));
+      return Core.resolveEffectiveSyncMode(modes);
+    };
+    const toItem = async (file: N.Rec, ownerEmail?: string, namesOnly = false) =>
       N.buildFileItem({
         file,
         apiBase,
         nowMs: ctx.nowMs(),
         extractMaxBytes,
         ownerEmail,
-        ...(await fetchFileContent(ctx, file)),
+        namesOnly,
+        ...(namesOnly ? {} : await fetchFileContent(ctx, file)),
       });
 
     try {
@@ -155,16 +179,29 @@ export function createGDriveConnector(options: GDriveConnectorOptions = {}): Cor
       const ownerEmail = N.str(cur.owner_email)?.toLowerCase();
       const baseCursor = ownerEmail ? { owner_email: ownerEmail } : {};
       let pageToken = N.str(cur.pageToken);
+      let didReset = cur.did_reset === true;
 
       if (pageToken) {
+        let tokenExpired = false;
         for (;;) {
-          const payload = await getJson(ctx, 'changes', {
-            pageToken,
-            includeRemoved: 'true',
-            spaces: 'drive',
-            pageSize: String(pageSz),
-            fields: CHANGES_LIST_FIELDS,
-          });
+          let payload: N.Rec;
+          try {
+            payload = await getJson(ctx, 'changes', {
+              pageToken,
+              includeRemoved: 'true',
+              spaces: 'drive',
+              pageSize: String(pageSz),
+              fields: CHANGES_LIST_FIELDS,
+            });
+          } catch (e) {
+            if (isExpiredPageToken(e) && !didReset) {
+              tokenExpired = true;
+              didReset = true;
+              pageToken = undefined;
+              break;
+            }
+            throw e;
+          }
           const [folders, items]: [Core.NormalizedFolder[], Core.NormalizedItem[]] = [[], []];
           for (const ch of N.asRecs(payload.changes)) {
             const file = N.asRec(ch.file);
@@ -179,7 +216,12 @@ export function createGDriveConnector(options: GDriveConnectorOptions = {}): Cor
             } else if (file && mime === N.SHORTCUT_MIME) {
               skipped += 1;
             } else if (file) {
-              items.push(await toItem(file, ownerEmail));
+              const folderMode = await resolveParentsSyncMode(file);
+              if (folderMode === 'skip') {
+                skipped += 1;
+                continue;
+              }
+              items.push(await toItem(file, ownerEmail, folderMode === 'names_only'));
             }
           }
           const nextToken = N.str(payload.nextPageToken);
@@ -194,15 +236,19 @@ export function createGDriveConnector(options: GDriveConnectorOptions = {}): Cor
           if (!nextToken) break;
           pageToken = nextToken;
         }
-      } else {
+        if (tokenExpired) {
+          // Fall through to full files bootstrap crawl below.
+        }
+      }
+      if (!pageToken) {
         const overlapStop = ctx.limits.CONNECTOR_OVERLAP_STOP_ITEMS;
-        let startPageToken = N.str(cur.pendingStartPageToken);
+        let startPageToken = didReset ? undefined : N.str(cur.pendingStartPageToken);
         if (!startPageToken) {
           startPageToken = N.str((await getJson(ctx, 'changes/startPageToken', {})).startPageToken);
           if (!startPageToken) throw bad('Missing startPageToken from Drive API');
         }
-        let filesToken = N.str(cur.filesPageToken);
-        let consec = N.num(cur.consecutiveKnown) ?? 0;
+        let filesToken = didReset ? undefined : N.str(cur.filesPageToken);
+        let consec = didReset ? 0 : (N.num(cur.consecutiveKnown) ?? 0);
 
         for (;;) {
           const payload = await getJson(ctx, 'files', {
@@ -228,7 +274,7 @@ export function createGDriveConnector(options: GDriveConnectorOptions = {}): Cor
               skipped += 1;
               continue;
             }
-            if (await ctx.isKnownExternalId(fileId)) {
+            if (!didReset && (await ctx.isKnownExternalId(fileId))) {
               consec += 1;
               skipped += 1;
               if (consec >= overlapStop) {
@@ -238,7 +284,12 @@ export function createGDriveConnector(options: GDriveConnectorOptions = {}): Cor
               continue;
             }
             consec = 0;
-            items.push(await toItem(file, ownerEmail));
+            const folderMode = await resolveParentsSyncMode(file);
+            if (folderMode === 'skip') {
+              skipped += 1;
+              continue;
+            }
+            items.push(await toItem(file, ownerEmail, folderMode === 'names_only'));
           }
 
           const done = !nextFilesToken;
@@ -249,6 +300,7 @@ export function createGDriveConnector(options: GDriveConnectorOptions = {}): Cor
                 pendingStartPageToken: startPageToken,
                 filesPageToken: nextFilesToken,
                 consecutiveKnown: consec,
+                ...(didReset ? { did_reset: true } : {}),
               };
           await ctx.emit({ ...(folders.length ? { folders } : {}), items, cursor, done });
           total += items.length;

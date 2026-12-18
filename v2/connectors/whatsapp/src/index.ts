@@ -202,6 +202,31 @@ export function createWhatsAppConnector(): M.Connector {
       const batchCap = ctx.limits.PUSH_BATCH_MAX_ITEMS;
       const partId = ctx.partId || 'messages';
       let [total, skipped] = [0, 0];
+      let mediaNames: Set<string> | null = null;
+      const mediaFileExists = async (lp: string): Promise<boolean | null> => {
+        if (!localRelInside(lp, N.MEDIA_DIR)) return false;
+        const prefix = `${N.MEDIA_DIR}/`;
+        const relInside = lp.slice(prefix.length);
+        if (!relInside.includes('/')) {
+          if (mediaNames === null) {
+            const mList = await local.list(N.MEDIA_DIR);
+            if (mList.outcome === 'ok') {
+              mediaNames = new Set(
+                mList.entries.filter((e) => e.kind === 'file').map((e) => e.name),
+              );
+            } else if (mList.outcome === 'item_bad') {
+              mediaNames = new Set();
+            } else {
+              return null;
+            }
+          }
+          return mediaNames.has(relInside);
+        }
+        const probe = await local.read(lp);
+        if (probe.outcome === 'ok') return true;
+        if (probe.outcome === 'item_bad') return false;
+        return null;
+      };
 
       for (let fi = 0; fi < files.length && !ctx.signal.aborted; fi += 1) {
         const file = files[fi]!;
@@ -209,12 +234,15 @@ export function createWhatsAppConnector(): M.Connector {
         const readRes = await local.read(rel);
         if (readRes.outcome !== 'ok') return syncErr(readRes, total, skipped);
         const norm = N.normalizeRecordFile(readRes.bytes, partId, ctx.limits.PUSH_BATCH_MAX_ITEMS);
-        if (!norm)
-          return syncErr(
-            { outcome: 'item_bad', message: `Invalid WhatsApp record file: ${file}` },
-            total,
-            skipped,
-          );
+        if (!norm) {
+          console.error(`[olympus-whatsapp] skipping malformed spool file: ${file}`);
+          const rmBad = await local.remove(rel);
+          if (rmBad.outcome !== 'ok' && rmBad.outcome !== 'item_bad') {
+            return syncErr(rmBad, total, skipped);
+          }
+          skipped += 1;
+          continue;
+        }
         skipped += norm.skipped;
         const items: M.NormalizedItem[] = [];
         for (const item of norm.items) {
@@ -222,9 +250,15 @@ export function createWhatsAppConnector(): M.Connector {
           if (isLive && (await ctx.isKnownExternalId(item.external_id))) {
             const lp = item.attachment_ref?.local_path;
             if (!lp) continue;
-            const probe = await local.read(lp);
-            if (probe.outcome === 'item_bad') continue;
-            if (probe.outcome !== 'ok') return syncErr(probe, total, skipped);
+            const exists = await mediaFileExists(lp);
+            if (exists === false) continue;
+            if (exists === null) {
+              return syncErr(
+                { outcome: 'transient', message: `Failed to check media file: ${lp}` },
+                total,
+                skipped,
+              );
+            }
           }
           items.push(item);
         }

@@ -154,6 +154,7 @@ export function createReadwiseConnector(options: ReadwiseConnectorOptions = {}):
           folders.push({ external_id: folderId, grouping_kind: 'folder', name: category });
         }
         for (const hl of book.highlights ?? []) {
+          if (hl.id === undefined || hl.id === null || String(hl.id).trim() === '') continue;
           const ts = parseIsoMs(hl.updated_at ?? hl.highlighted_at, now);
           if (ts > maxUpdatedMs) maxUpdatedMs = ts;
           const extId = `hl:${hl.id}`;
@@ -225,10 +226,19 @@ export function createReadwiseConnector(options: ReadwiseConnectorOptions = {}):
       for (let i = 0; i < folders.length; i += maxBatch) {
         folderBatches.push(folders.slice(i, i + maxBatch));
       }
+      for (let fi = 0; fi + 1 < folderBatches.length; fi += 1) {
+        await ctx.emit({
+          items: [],
+          folders: folderBatches[fi],
+          done: false,
+        });
+      }
+      const tailFolders =
+        folderBatches.length > 0 ? folderBatches[folderBatches.length - 1] : undefined;
       if (items.length === 0) {
         await ctx.emit({
           items: [],
-          ...(folderBatches[0]?.length ? { folders: folderBatches[0] } : {}),
+          ...(tailFolders?.length ? { folders: tailFolders } : {}),
           cursor: nextCursor,
           done,
         });
@@ -236,7 +246,7 @@ export function createReadwiseConnector(options: ReadwiseConnectorOptions = {}):
         for (let i = 0, b = 0; i < items.length; i += maxBatch, b += 1) {
           const slice = items.slice(i, i + maxBatch);
           const isLastSlice = i + maxBatch >= items.length;
-          const batchFolders = b === 0 ? folderBatches[0] : undefined;
+          const batchFolders = b === 0 ? tailFolders : undefined;
           await ctx.emit({
             items: slice,
             ...(batchFolders?.length ? { folders: batchFolders } : {}),

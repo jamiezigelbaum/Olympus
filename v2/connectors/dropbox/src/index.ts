@@ -139,7 +139,7 @@ export function createDropboxConnector(options: DropboxConnectorOptions = {}): C
       const savedCursor = await ctx.getCursor();
       let dropboxCursor = N.str(savedCursor.dropbox_cursor);
       let bootstrapDone = savedCursor.bootstrap_done === true;
-      let didReset = false;
+      let didReset = savedCursor.did_reset === true;
       for (;;) {
         const isBootstrap = !bootstrapDone;
         const body = dropboxCursor
@@ -179,7 +179,7 @@ export function createDropboxConnector(options: DropboxConnectorOptions = {}): C
               skipped += 1;
               continue;
             }
-            if (isBootstrap && (await ctx.isKnownExternalId(id))) {
+            if (isBootstrap && !didReset && (await ctx.isKnownExternalId(id))) {
               skipped += 1;
               continue;
             }
@@ -236,13 +236,20 @@ export function createDropboxConnector(options: DropboxConnectorOptions = {}): C
         await ctx.emit({
           ...(items.length <= maxBatch && remFolders.length > 0 ? { folders: remFolders } : {}),
           items: remItems,
-          cursor: { dropbox_cursor: page.cursor, bootstrap_done: nextBootstrapDone },
+          cursor: {
+            dropbox_cursor: page.cursor,
+            bootstrap_done: nextBootstrapDone,
+            ...(didReset && page.hasMore ? { did_reset: true } : {}),
+          },
           done: !page.hasMore,
         });
         total += items.length;
         dropboxCursor = page.cursor;
         bootstrapDone = nextBootstrapDone;
-        if (!page.hasMore) break;
+        if (!page.hasMore) {
+          didReset = false;
+          break;
+        }
       }
       return {
         outcome: 'ok',

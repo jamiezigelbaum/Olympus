@@ -15,6 +15,7 @@ import {
 } from '../src/index.ts';
 import { fetchOriginalForItemDetailed } from '../src/connectors/fetch-original.ts';
 import { createConnectorHttp } from '../src/connectors/http.ts';
+import { commitNormalizedBatch } from '../src/connectors/ingest.ts';
 import { oauthAccessKey, oauthRefreshKey } from '../src/connectors/oauth.ts';
 import { createQueue } from '../src/queue/index.ts';
 import { createSecretScreen } from '../src/secrets/index.ts';
@@ -536,6 +537,105 @@ describe('Wave 1 ingestion hardening', () => {
         ).toBe('too_large');
       } finally {
         globalThis.fetch = origFetch;
+        await store.close();
+      }
+    });
+  });
+
+  test('commitNormalizedBatch creates deterministic folder placeholders for out-of-order items and hydrates them when folders arrive', async () => {
+    await withTempDir('olympus-w2-folders-', async (dataDir) => {
+      const scope = createElevatedReadScope({
+        maxLevel: LEVEL_SECURE,
+        callerId: 'test-w2-folders',
+        reason: 'verify-out-of-order-folders',
+      });
+      const store = await openStore(dataDir, {
+        limits: DEFAULT_LIMITS,
+        secretScreen: createSecretScreen(),
+      });
+      try {
+        const acct = await store.upsertAccount({
+          source: 'cloud-files',
+          part: 'files',
+          external_account_id: 'acct-f1',
+          display_name: 'Cloud Files',
+          status: 'active',
+        });
+
+        // Batch 1: item arrives BEFORE its parent folder exists.
+        const r1 = await commitNormalizedBatch(
+          {
+            items: [
+              {
+                part: 'files',
+                external_id: 'doc-1',
+                media_kind: 'document',
+                title: 'Budget.txt',
+                body_text: 'Q4 budget',
+                saved_at: 1_700_000_000_000,
+                folder_external_ids: ['fld-late'],
+                status: 'live',
+              },
+            ],
+            done: false,
+          },
+          {
+            store,
+            accountId: acct.id,
+            source: 'cloud-files',
+            defaultPart: 'files',
+            limits: DEFAULT_LIMITS,
+            mode: 'connector',
+            dataDir,
+            readScope: scope,
+          },
+        );
+        expect(r1.validationFailed).toBe(false);
+        expect(r1.accepted).toBe(1);
+
+        const placeholder = await store.findFolder!(acct.id, 'fld-late');
+        expect(placeholder).not.toBeNull();
+        expect(placeholder?.name).toBe('fld-late');
+
+        // Batch 2: real folder arrives later with its own parent_external_id.
+        const r2 = await commitNormalizedBatch(
+          {
+            folders: [
+              {
+                external_id: 'fld-late',
+                grouping_kind: 'folder',
+                name: 'Finance',
+                path: '/Root/Finance',
+                parent_external_id: 'fld-root',
+              },
+            ],
+            items: [],
+            done: true,
+          },
+          {
+            store,
+            accountId: acct.id,
+            source: 'cloud-files',
+            defaultPart: 'files',
+            limits: DEFAULT_LIMITS,
+            mode: 'connector',
+            dataDir,
+            readScope: scope,
+          },
+        );
+        expect(r2.validationFailed).toBe(false);
+
+        const hydrated = await store.findFolder!(acct.id, 'fld-late');
+        const rootPlaceholder = await store.findFolder!(acct.id, 'fld-root');
+        expect(hydrated?.id).toBe(placeholder?.id);
+        expect(hydrated?.name).toBe('Finance');
+        expect(hydrated?.parent_folder_id).toBe(rootPlaceholder?.id);
+        const itemsInFinance = await store.listItems(scope, {
+          filter: { account_id: acct.id, folder: hydrated!.id },
+          limit: 10,
+        });
+        expect(itemsInFinance.items.map((i) => i.title)).toEqual(['Budget.txt']);
+      } finally {
         await store.close();
       }
     });

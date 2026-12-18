@@ -92,22 +92,23 @@ async function emitChunked(
   f: readonly Folder[],
   c: readonly Conv[],
   items: readonly Item[],
-  cursor: N.Rec,
+  cursor: N.Rec | undefined,
   done: boolean,
 ) {
   const max = Math.max(1, ctx.limits.PUSH_BATCH_MAX_ITEMS);
+  const curOpt = cursor !== undefined ? { cursor } : {};
   if (f.length <= max && c.length <= max && items.length <= max) {
     const opt = { ...(f.length ? { folders: f } : {}), ...(c.length ? { conversations: c } : {}) };
-    await ctx.emit({ ...opt, items, cursor, done });
+    await ctx.emit({ ...opt, items, ...curOpt, done });
     return items.length;
   }
   for (let i = 0; i < f.length; i += max)
     await ctx.emit({ folders: f.slice(i, i + max), items: [], done: false });
   for (let i = 0; i < c.length; i += max)
     await ctx.emit({ conversations: c.slice(i, i + max), items: [], done: false });
-  if (!items.length) return (await ctx.emit({ items: [], cursor, done }), 0);
+  if (!items.length) return (await ctx.emit({ items: [], ...curOpt, done }), 0);
   for (let i = 0; i < items.length; i += max) {
-    const tail = i + max >= items.length ? { cursor, done } : { done: false };
+    const tail = i + max >= items.length ? { ...curOpt, done } : { done: false };
     await ctx.emit({ items: items.slice(i, i + max), ...tail });
   }
   return items.length;
@@ -287,11 +288,34 @@ export function createGmailConnector(options: GmailConnectorOptions = {}): Core.
           hTok = N.str(page.nextPageToken);
         } while (hTok);
         if (!expired) {
-          const out = { items: [] as Item[], convs: new Map<string, Conv>() };
-          skipped += await fetchMessagesParallel(ctx, [...up], owner, out);
-          for (const mid of del) out.items.push(N.makeDeletedTombstone(mid, ctx.nowMs()));
-          const c = latestHid ? { historyId: latestHid } : {};
-          total += await emitChunked(ctx, labels, [...out.convs.values()], out.items, c, true);
+          const upIds = [...up];
+          const delIds = [...del];
+          const histChunkSize = Math.max(1, Number(sz));
+          const finalCursor = latestHid ? { historyId: latestHid } : {};
+          let histLabels: readonly Core.NormalizedFolder[] = labels;
+          if (upIds.length === 0) {
+            const tombItems = delIds.map((mid) => N.makeDeletedTombstone(mid, ctx.nowMs()));
+            total += await emitChunked(ctx, histLabels, [], tombItems, finalCursor, true);
+          } else {
+            for (let off = 0; off < upIds.length; off += histChunkSize) {
+              const sliceIds = upIds.slice(off, off + histChunkSize);
+              const isLast = off + histChunkSize >= upIds.length;
+              const out = { items: [] as Item[], convs: new Map<string, Conv>() };
+              skipped += await fetchMessagesParallel(ctx, sliceIds, owner, out);
+              if (isLast) {
+                for (const mid of delIds) out.items.push(N.makeDeletedTombstone(mid, ctx.nowMs()));
+              }
+              total += await emitChunked(
+                ctx,
+                histLabels,
+                [...out.convs.values()],
+                out.items,
+                isLast ? finalCursor : undefined,
+                isLast,
+              );
+              histLabels = [];
+            }
+          }
           const sk = skipped > 0 ? { items_skipped: skipped } : {};
           return { outcome: 'ok', items_emitted: total, ...sk };
         }

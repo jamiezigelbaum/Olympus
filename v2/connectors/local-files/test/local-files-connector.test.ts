@@ -652,16 +652,32 @@ describe('Local Files connector semantics', () => {
       expect(r4.outcome).toBe('transient');
       expect(r4.message).toBe('root unreadable');
 
-      // Case 5: malformed JSONL fails with item_bad and leaves file untouched.
+      // Case 5: malformed JSONL is removed/skipped so it cannot poison-pill subsequent valid batches.
       writeFileSync(join(helperDir, 'spool', '0001.jsonl'), '{not valid json\n');
+      writeFileSync(
+        join(helperDir, 'spool', '0002.jsonl'),
+        `${JSON.stringify({
+          kind: 'file',
+          external_id: 'lf:ok-1',
+          path: '/Work/ok.txt',
+          name: 'ok.txt',
+          folder_path: '/Work',
+          size_bytes: 5,
+          modified_ms: 1_700_000_000_000,
+          body_text: 'hello',
+        })}\n`,
+      );
       const badJson = createScriptedConnectorContext('local-files', {
         partId: 'files',
         local: LOCAL_FILES_SOURCE_DESCRIPTOR.local!,
         localHandler: makeLocalHandler(helperDir),
       });
       const r5 = await localFilesConnector.sync(badJson.ctx);
-      expect(r5.outcome).toBe('item_bad');
-      expect(existsSync(join(helperDir, 'spool', '0001.jsonl'))).toBe(true);
+      expect(r5.outcome).toBe('ok');
+      expect(r5.items_emitted).toBe(1);
+      expect(r5.items_skipped).toBe(1);
+      expect(existsSync(join(helperDir, 'spool', '0001.jsonl'))).toBe(false);
+      expect(existsSync(join(helperDir, 'spool', '0002.jsonl'))).toBe(false);
 
       // Case 6: unsupported part or missing ctx.local -> item_bad.
       const badPart = createScriptedConnectorContext('local-files', {

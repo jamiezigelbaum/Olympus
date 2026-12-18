@@ -131,11 +131,13 @@ export function createLocalFilesConnector(): M.Connector {
 
         const norm = normalizeSpoolBatch(readRes.bytes, partId, maxExtractBytes, ctx.nowMs());
         if (!norm) {
-          return syncErr(
-            { outcome: 'item_bad', message: `Invalid local-files batch: ${file}` },
-            total,
-            skipped,
-          );
+          console.error(`[olympus-local-files] skipping malformed spool batch: ${file}`);
+          const rmBad = await local.remove(rel);
+          if (rmBad.outcome !== 'ok' && rmBad.outcome !== 'item_bad') {
+            return syncErr(rmBad, total, skipped);
+          }
+          skipped += 1;
+          continue;
         }
         skipped += norm.skipped;
 

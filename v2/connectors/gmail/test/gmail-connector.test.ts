@@ -1144,4 +1144,63 @@ describe('Gmail live connector', () => {
     const [item] = handle.emittedBatches.flatMap((b) => b.items);
     expect(item?.body_text).toBe('Summary: don’t miss https://example.com/?a=1&b=2');
   });
+
+  test('Wave 2: history sync streams deltas incrementally without advancing historyId on mid-sync 429', async () => {
+    const conn = createGmailConnector({ pageSize: 1 });
+    const handle = createScriptedConnectorContext('gmail', {
+      partId: 'email',
+      initialCursor: { historyId: '100' },
+      http: GMAIL_SOURCE_DESCRIPTOR.http,
+      httpHandler: (req) => {
+        const url = new URL(req.url);
+        if (url.pathname.endsWith('/profile')) {
+          return okJson({ emailAddress: 'owner@example.test', historyId: '200' });
+        }
+        if (url.pathname.endsWith('/labels')) {
+          return okJson({ labels: [{ id: 'INBOX', name: 'INBOX', type: 'system' }] });
+        }
+        if (url.pathname.endsWith('/history')) {
+          return okJson({
+            historyId: '200',
+            history: [
+              { messagesAdded: [{ message: { id: 'm-ok' } }] },
+              { messagesAdded: [{ message: { id: 'm-429' } }] },
+            ],
+          });
+        }
+        if (url.pathname.endsWith('/messages/m-ok')) {
+          return okJson({
+            id: 'm-ok',
+            threadId: 't-ok',
+            labelIds: ['INBOX'],
+            internalDate: '1767225600000',
+            payload: {
+              mimeType: 'text/plain',
+              headers: [
+                { name: 'From', value: 'alice@example.test' },
+                { name: 'Subject', value: 'First delta' },
+              ],
+              body: { data: Buffer.from('saved before 429', 'utf8').toString('base64url') },
+            },
+          });
+        }
+        if (url.pathname.endsWith('/messages/m-429')) {
+          return {
+            outcome: 'rate_limited',
+            status: 429,
+            retryAfterMs: 5_000,
+            message: 'slow down',
+          };
+        }
+        return { outcome: 'item_bad', status: 404, message: 'unexpected' };
+      },
+    });
+    const res = await conn.sync(handle.ctx);
+    expect(res.outcome).toBe('rate_limited');
+    expect(res.items_emitted).toBe(1);
+    expect(handle.emittedBatches).toHaveLength(1);
+    expect(handle.emittedBatches[0]?.items[0]?.external_id).toBe('m-ok');
+    expect(handle.emittedBatches[0]?.cursor).toBeUndefined();
+    expect(await handle.ctx.getCursor()).toEqual({ historyId: '100' });
+  });
 });

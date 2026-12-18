@@ -146,8 +146,10 @@ export function buildFileItem(params: {
   readonly bodyText?: string | null;
   readonly ownerEmail?: string;
   readonly skipNote?: string;
+  readonly namesOnly?: boolean;
 }): Core.NormalizedItem {
-  const { file, apiBase, nowMs, extractMaxBytes, bodyText, ownerEmail, skipNote } = params;
+  const { file, apiBase, nowMs, extractMaxBytes, bodyText, ownerEmail, skipNote, namesOnly } =
+    params;
   const id = str(file.id)!;
   const name = str(file.name) ?? null;
   const rawMime = str(file.mimeType) ?? 'application/octet-stream';
@@ -160,6 +162,7 @@ export function buildFileItem(params: {
   let attachmentRef: Core.NormalizedAttachmentRef | undefined;
   let tooLarge: boolean | undefined;
   const eligible =
+    namesOnly !== true &&
     bodyText === undefined &&
     !mime.startsWith(WORKSPACE_MIME_PREFIX) &&
     (isBinaryExtractableMime(mime) || isPlainTextMime(mime));
@@ -179,6 +182,8 @@ export function buildFileItem(params: {
   const metadata = compact({
     mime_type: rawMime,
     size_bytes: sizeBytes,
+    content_hash: str(file.md5Checksum),
+    rev: str(file.version),
     content_skipped: skipNote,
     too_large: tooLarge,
   });

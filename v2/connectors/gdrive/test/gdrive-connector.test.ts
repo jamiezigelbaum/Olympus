@@ -834,4 +834,79 @@ describe('Google Drive connector', () => {
     expect(rateRes.retry_after_ms).toBe(30_000);
     expect(rateRes.items_emitted).toBe(0);
   });
+
+  test('Wave 2: expired pageToken (410) resets cleanly, respects folder sync_mode, and records content_hash/rev', async () => {
+    const exported: string[] = [];
+    const handle = createScriptedConnectorContext('gdrive', {
+      partId: 'docs',
+      initialCursor: { pageToken: 'tok-expired' },
+      knownExternalIds: new Set(['doc-known-1']),
+      http: GDRIVE_SOURCE_DESCRIPTOR.http,
+      httpHandler: (req) => {
+        const url = new URL(req.url);
+        if (url.pathname === '/drive/v3/changes') {
+          return { outcome: 'item_bad', status: 410, message: 'pageToken expired' };
+        }
+        if (url.pathname === '/drive/v3/changes/startPageToken') {
+          return okJson({ startPageToken: 'tok-fresh-200' });
+        }
+        if (url.pathname === '/drive/v3/files') {
+          return okJson({
+            files: [
+              {
+                id: 'doc-known-1',
+                name: 'Edited.pdf',
+                mimeType: 'application/pdf',
+                parents: ['fld-full'],
+                size: '2048',
+                md5Checksum: 'abc123md5',
+                version: '7',
+              },
+              {
+                id: 'doc-names',
+                name: 'ArchiveDoc',
+                mimeType: 'application/vnd.google-apps.document',
+                parents: ['fld-names'],
+              },
+              {
+                id: 'doc-skip',
+                name: 'Ignored.pdf',
+                mimeType: 'application/pdf',
+                parents: ['fld-skip'],
+                size: '1024',
+              },
+            ],
+          });
+        }
+        if (url.pathname.includes('/export')) {
+          exported.push(url.pathname);
+          return okText('should not be exported for names_only');
+        }
+        return { outcome: 'item_bad', status: 404, message: `Unexpected ${url.pathname}` };
+      },
+    });
+    const ctxWithModes = {
+      ...handle.ctx,
+      getFolderSyncMode: async (id: string) => {
+        if (id === 'fld-skip') return 'skip' as const;
+        if (id === 'fld-names') return 'names_only' as const;
+        if (id === 'fld-full') return 'full' as const;
+        return null;
+      },
+    };
+    const res = await gdriveConnector.sync(ctxWithModes);
+    expect(res.outcome).toBe('ok');
+    expect(res.items_emitted).toBe(2);
+    expect(res.items_skipped).toBe(1);
+    expect(exported).toHaveLength(0);
+    expect(await handle.ctx.getCursor()).toEqual({ pageToken: 'tok-fresh-200' });
+    const items = handle.emittedBatches.flatMap((b) => b.items);
+    const edited = items.find((i) => i.external_id === 'doc-known-1')!;
+    expect(edited.metadata?.content_hash).toBe('abc123md5');
+    expect(edited.metadata?.rev).toBe('7');
+    expect(edited.attachment_ref).toBeDefined();
+    const names = items.find((i) => i.external_id === 'doc-names')!;
+    expect(names.body_text).toBeNull();
+    expect(names.attachment_ref).toBeUndefined();
+  });
 });

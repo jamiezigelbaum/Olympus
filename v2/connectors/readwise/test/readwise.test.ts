@@ -87,4 +87,49 @@ describe('@olympus/connector-readwise (M3)', () => {
     expect(batches[1]?.items[0]?.status).toBe('deleted');
     expect(typeof cursor.updated_after).toBe('string');
   });
+
+  test('Wave 2: emits all folderBatches when folders exceed PUSH_BATCH_MAX_ITEMS and skips malformed highlights', async () => {
+    const conn = createReadwiseConnector({ apiBaseUrl: 'https://readwise.io/api/v2' });
+    const batches: NormalizedBatch[] = [];
+    const res = await conn.sync({
+      sourceId: 'readwise',
+      accountId: 'acct-rw2',
+      partId: 'highlights',
+      limits: { ...DEFAULT_LIMITS, PUSH_BATCH_MAX_ITEMS: 2 },
+      signal: new AbortController().signal,
+      nowMs: () => 1_700_000_000_000,
+      getCursor: async () => ({}),
+      isKnownExternalId: async () => false,
+      http: async () => ({
+        outcome: 'ok',
+        status: 200,
+        headers: {},
+        bodyText: JSON.stringify({
+          nextPageCursor: null,
+          results: [
+            {
+              user_book_id: 1,
+              title: 'B1',
+              category: 'books',
+              highlights: [
+                { id: undefined, text: 'missing id' },
+                { id: 101, text: 'valid 1' },
+              ],
+            },
+            { user_book_id: 2, title: 'B2', category: 'articles', highlights: [] },
+            { user_book_id: 3, title: 'B3', category: 'podcasts', highlights: [] },
+          ],
+        }),
+      }),
+      emit: async (b) => {
+        batches.push(b);
+        return { accepted: b.items.length };
+      },
+    });
+    expect(res.outcome).toBe('ok');
+    expect(res.items_emitted).toBe(1);
+    const allFolders = batches.flatMap((b) => b.folders ?? []).map((f) => f.external_id);
+    expect(allFolders).toEqual(['cat:books', 'cat:articles', 'cat:podcasts']);
+    expect(batches.every((b) => (b.folders?.length ?? 0) <= 2 && b.items.length <= 2)).toBe(true);
+  });
 });

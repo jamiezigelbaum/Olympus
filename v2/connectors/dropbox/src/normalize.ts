@@ -159,13 +159,18 @@ export function buildFileItem(
   if (parentPath) ensureFolderChain(parentPath, folders);
   const namesOnly = options?.namesOnly === true;
   const size = nonNegInt(entry.size);
-  const mime = entry.is_downloadable !== false ? BINARY_MIME[extOf(name)] : undefined;
+  const ext = extOf(name);
+  const isTextExt = TEXT_EXTS.has(ext);
+  const mime =
+    entry.is_downloadable !== false
+      ? (BINARY_MIME[ext] ?? (isTextExt ? 'text/plain' : undefined))
+      : undefined;
   const tooLarge =
     !namesOnly &&
     bodyText === undefined &&
     size !== undefined &&
-    ((mime !== undefined && size > maxExtractBytes) ||
-      (TEXT_EXTS.has(extOf(name)) && size > maxExtractBytes));
+    mime !== undefined &&
+    size > maxExtractBytes;
   const attachment_ref: Core.NormalizedAttachmentRef | undefined =
     !namesOnly && bodyText === undefined && mime && (size ?? 0) <= maxExtractBytes
       ? {
@@ -174,6 +179,12 @@ export function buildFileItem(
           filename: name,
           ...(size !== undefined ? { size_bytes: size } : {}),
         }
+      : undefined;
+  const contentSkipped =
+    !namesOnly && bodyText === undefined && !attachment_ref && !tooLarge
+      ? entry.is_downloadable === false
+        ? 'not_downloadable'
+        : 'unsupported'
       : undefined;
   const [clientMs, serverMs] = [parseTs(entry.client_modified), parseTs(entry.server_modified)];
   const canonical_url = normPath
@@ -187,6 +198,7 @@ export function buildFileItem(
     size_bytes: size,
     is_downloadable: typeof entry.is_downloadable === 'boolean' ? entry.is_downloadable : undefined,
     too_large: tooLarge ? true : undefined,
+    content_skipped: contentSkipped,
   });
   return {
     part,

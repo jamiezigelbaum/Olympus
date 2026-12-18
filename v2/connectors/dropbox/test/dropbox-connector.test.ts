@@ -919,4 +919,58 @@ describe('Dropbox live connector', () => {
     expect(oldPdf.attachment_ref).toBeUndefined();
     expect(workMd.body_text).toBe('clean plan text');
   });
+
+  test('Wave 2: post-409 cursor reset re-emits known files, 2-64 MiB text gets attachment_ref, unsupported ext sets content_skipped', async () => {
+    const handle = createScriptedConnectorContext('dropbox', {
+      partId: 'files',
+      initialCursor: { dropbox_cursor: 'cur-stale', bootstrap_done: true },
+      knownExternalIds: new Set(['id:edited-known']),
+      http: DROPBOX_SOURCE_DESCRIPTOR.http,
+      httpHandler: (req) => {
+        const url = new URL(req.url);
+        if (url.pathname === '/2/files/list_folder/continue') {
+          return { outcome: 'item_bad', status: 409, message: 'Request rejected (409): reset/.' };
+        }
+        if (url.pathname === '/2/files/list_folder') {
+          return okJson({
+            cursor: 'cur-fresh',
+            has_more: false,
+            entries: [
+              {
+                '.tag': 'file',
+                id: 'id:edited-known',
+                name: 'big.log',
+                path_display: '/Work/big.log',
+                path_lower: '/work/big.log',
+                rev: 'rev-2',
+                size: 3 * 1024 * 1024, // 3 MiB (> 2 MiB inline ceiling, <= 64 MiB extract limit)
+                is_downloadable: true,
+              },
+              {
+                '.tag': 'file',
+                id: 'id:book-epub',
+                name: 'book.epub',
+                path_display: '/Work/book.epub',
+                path_lower: '/work/book.epub',
+                rev: 'rev-1',
+                size: 1024,
+                is_downloadable: true,
+              },
+            ],
+          });
+        }
+        return { outcome: 'item_bad', status: 404, message: 'unexpected' };
+      },
+    });
+    const res = await dropboxConnector.sync(handle.ctx);
+    expect(res.outcome).toBe('ok');
+    expect(res.items_emitted).toBe(2);
+    const items = handle.emittedBatches.flatMap((b) => b.items);
+    const bigLog = items.find((i) => i.external_id === 'id:edited-known')!;
+    expect(bigLog.attachment_ref?.mime_type).toBe('text/plain');
+    expect(bigLog.metadata?.content_skipped).toBeUndefined();
+    const epub = items.find((i) => i.external_id === 'id:book-epub')!;
+    expect(epub.attachment_ref).toBeUndefined();
+    expect(epub.metadata?.content_skipped).toBe('unsupported');
+  });
 });

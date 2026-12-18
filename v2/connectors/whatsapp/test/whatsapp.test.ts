@@ -426,4 +426,33 @@ describe('WhatsApp connector LH fixture replay (Plan 8, 9, R42, W1, W2)', () => 
       expect(validated.status).toBe('auth_expired');
     });
   });
+
+  test('Wave 2: tolerates blank JSONL lines and skips/removes poison-pill spool files without blocking valid batches', async () => {
+    await withTempDir('olympus-wa-poison-', async (helperDir) => {
+      mkdirSync(join(helperDir, 'spool'), { recursive: true });
+      writeFileSync(join(helperDir, 'spool', '0001.jsonl'), '{corrupt json\n');
+      writeFileSync(
+        join(helperDir, 'spool', '0002.jsonl'),
+        `\n${JSON.stringify({
+          type: 'message',
+          id: 'wa-valid-1',
+          chat_jid: '15551234567@s.whatsapp.net',
+          sender_jid: '15551234567@s.whatsapp.net',
+          from_me: false,
+          timestamp: 1_700_000_000,
+          text: 'after poison pill',
+        })}\n\n`,
+      );
+      const handle = createScriptedConnectorContext('whatsapp', {
+        partId: 'messages',
+        local: WHATSAPP_DESCRIPTOR.local!,
+        localHandler: makeLocalHandler(helperDir),
+      });
+      const res = await whatsappConnector.sync(handle.ctx);
+      expect(res.outcome).toBe('ok');
+      expect(res.items_emitted).toBe(1);
+      expect(res.items_skipped).toBe(1);
+      expect(handle.emittedBatches.flatMap((b) => b.items)[0]?.external_id).toBe('wa-valid-1');
+    });
+  });
 });
