@@ -27,7 +27,7 @@ import { placeholders } from './filters.ts';
 import { parseItemOriginal, parseJsonObject } from './helpers.ts';
 import { runWriteTx } from './write-path.ts';
 
-export const INGESTION_RECONCILER_VERSION = 3;
+export const INGESTION_RECONCILER_VERSION = 4;
 const MAX_AUTO_REQUEUE_PER_VERSION = 3; // number-ok: bounded automatic unpark retries per extractor_version
 const AUDIT_BUCKET_MAX_ROWS = 2_000; // number-ok: bounded aggregate bucket cap for doctor --ingestion
 
@@ -623,48 +623,53 @@ export function reconcileIngestionTx(
     }
   }
 
-  // 4. Heal parked transient `work_failures` (stage = 'extract') with bounded requeue count per version.
-  const parkedRows = db
-    .prepare(
-      `SELECT wf.item_id, wf.last_error, wf.requeue_count, wf.last_reconciled_version,
-              i.media_kind, i.original
-       FROM work_failures wf
-       JOIN items i ON i.id = wf.item_id
-       WHERE wf.stage = 'extract' AND wf.parked = 1
-         AND i.status = 'live' AND i.tier != ? AND i.extract_status = 'pending'
-       LIMIT ?`,
-      'ing_rec_parked_ext',
-    )
-    .all<{
+  // 4. Heal parked transient `work_failures` (stage = 'extract') with bounded requeue count per version,
+  //    paginated by keyset so large backlogs are never truncated at one STORE_PAGE_ROWS batch.
+  const selectParkedExtStmt = db.prepare(
+    `SELECT wf.item_id, wf.last_error, wf.requeue_count, wf.last_reconciled_version,
+            i.media_kind, i.original
+     FROM work_failures wf
+     JOIN items i ON i.id = wf.item_id
+     WHERE wf.stage = 'extract' AND wf.parked = 1
+       AND i.status = 'live' AND i.tier != ? AND i.extract_status = 'pending'
+       AND wf.item_id > ?
+     ORDER BY wf.item_id ASC
+     LIMIT ?`,
+    'ing_rec_parked_ext',
+  );
+  const unparkWfStmt = db.prepare(
+    `UPDATE work_failures
+     SET parked = 0, attempts = 0, next_attempt_at = 0,
+         requeue_count = ?, last_reconciled_version = ?
+     WHERE item_id = ? AND stage = 'extract'`,
+    'ing_rec_unpark_wf',
+  );
+  const skipUnsupportedStmt = db.prepare(
+    `UPDATE items SET extract_status = 'skipped', extract_error = 'unsupported', updated_at = ?
+     WHERE id = ?`,
+    'ing_rec_park_unsup',
+  );
+  const skipNamesOnlyStmt = db.prepare(
+    `UPDATE items SET extract_status = 'skipped', extract_error = 'names_only', updated_at = ?
+     WHERE id = ?`,
+    'ing_rec_park_no',
+  );
+  let parkedExtAfterId = '';
+  for (;;) {
+    const parkedRows = selectParkedExtStmt.all<{
       item_id: string;
       last_error: WorkFailureCode;
       requeue_count: number;
       last_reconciled_version: string | null;
       media_kind: MediaKind;
       original: string | null;
-    }>(pageSize, LEVEL_SECRET, pageSize);
-
-  if (parkedRows.length > 0) {
-    const unparkWfStmt = db.prepare(
-      `UPDATE work_failures
-       SET parked = 0, attempts = 0, next_attempt_at = 0,
-           requeue_count = ?, last_reconciled_version = ?
-       WHERE item_id = ? AND stage = 'extract'`,
-      'ing_rec_unpark_wf',
-    );
-    const skipUnsupportedStmt = db.prepare(
-      `UPDATE items SET extract_status = 'skipped', extract_error = 'unsupported', updated_at = ?
-       WHERE id = ?`,
-      'ing_rec_park_unsup',
-    );
+    }>(pageSize, LEVEL_SECRET, parkedExtAfterId, pageSize);
+    if (parkedRows.length === 0) break;
+    parkedExtAfterId = parkedRows[parkedRows.length - 1]!.item_id;
     db.transaction(() => {
       for (const row of parkedRows) {
         if (itemHasRestrictedFolder(db, row.item_id, restrictedFolders)) {
-          db.prepare(
-            `UPDATE items SET extract_status = 'skipped', extract_error = 'names_only', updated_at = ?
-             WHERE id = ?`,
-            'ing_rec_park_no',
-          ).run(input.now_ms, row.item_id);
+          skipNamesOnlyStmt.run(input.now_ms, row.item_id);
           deleteExtractWfStmt.run(row.item_id);
           continue;
         }
@@ -683,35 +688,50 @@ export function reconcileIngestionTx(
         parkedUnparked += 1;
       }
     })();
+    if (parkedRows.length < pageSize) break;
   }
 
-  // 4b. Unpark transient `judge` / `embed` work_failures bounded by MAX_AUTO_REQUEUE_PER_VERSION.
-  const parkedDownstream = db
-    .prepare(
-      `SELECT wf.item_id, wf.stage, wf.last_error, wf.requeue_count, wf.last_reconciled_version
-       FROM work_failures wf
-       JOIN items i ON i.id = wf.item_id
-       WHERE wf.stage IN ('judge', 'embed') AND wf.parked = 1
-         AND i.status = 'live' AND i.tier != ?
-       LIMIT ?`,
-      'ing_rec_parked_downstream',
-    )
-    .all<{
+  // 4b. Unpark transient `judge` / `embed` work_failures bounded by MAX_AUTO_REQUEUE_PER_VERSION,
+  //     paginated by (item_id, stage) across the full table.
+  const selectParkedDownstreamStmt = db.prepare(
+    `SELECT wf.item_id, wf.stage, wf.last_error, wf.requeue_count, wf.last_reconciled_version
+     FROM work_failures wf
+     JOIN items i ON i.id = wf.item_id
+     WHERE wf.stage IN ('judge', 'embed') AND wf.parked = 1
+       AND i.status = 'live' AND i.tier != ?
+       AND (wf.item_id > ? OR (wf.item_id = ? AND wf.stage > ?))
+     ORDER BY wf.item_id ASC, wf.stage ASC
+     LIMIT ?`,
+    'ing_rec_parked_downstream',
+  );
+  const unparkStageStmt = db.prepare(
+    `UPDATE work_failures
+     SET parked = 0, attempts = 0, next_attempt_at = 0,
+         requeue_count = ?, last_reconciled_version = ?
+     WHERE item_id = ? AND stage = ?`,
+    'ing_rec_unpark_stage_wf',
+  );
+  let parkedDownAfterId = '';
+  let parkedDownAfterStage = '';
+  for (;;) {
+    const parkedDownstream = selectParkedDownstreamStmt.all<{
       item_id: string;
       stage: WorkStage;
       last_error: WorkFailureCode;
       requeue_count: number;
       last_reconciled_version: string | null;
-    }>(pageSize, LEVEL_SECRET, pageSize);
-
-  if (parkedDownstream.length > 0) {
-    const unparkStageStmt = db.prepare(
-      `UPDATE work_failures
-       SET parked = 0, attempts = 0, next_attempt_at = 0,
-           requeue_count = ?, last_reconciled_version = ?
-       WHERE item_id = ? AND stage = ?`,
-      'ing_rec_unpark_stage_wf',
+    }>(
+      pageSize,
+      LEVEL_SECRET,
+      parkedDownAfterId,
+      parkedDownAfterId,
+      parkedDownAfterStage,
+      pageSize,
     );
+    if (parkedDownstream.length === 0) break;
+    const last = parkedDownstream[parkedDownstream.length - 1]!;
+    parkedDownAfterId = last.item_id;
+    parkedDownAfterStage = last.stage;
     db.transaction(() => {
       for (const row of parkedDownstream) {
         if (!RECOVERABLE_WORK_FAILURE_CODES.has(row.last_error)) continue;
@@ -722,67 +742,148 @@ export function reconcileIngestionTx(
         parkedUnparked += 1;
       }
     })();
+    if (parkedDownstream.length < pageSize) break;
   }
 
   // 5. Version-upgrade re-queue: when extractor_version or reconciler_version changes (or force),
-  //    re-queue recoverable failed items AND newly-supported 'unsupported' skips that have originals.
+  //    loop across ALL pages to heal recoverable failed items (including original=NULL items whose
+  //    connector implements fetchOriginal), misclassified failed videos, newly-supported skips,
+  //    and scanned empty PDFs once a vision (`see`) model is available.
   if (versionChanged || input.force) {
-    const failedCands = db
-      .prepare(
-        `SELECT id, media_kind, extract_error, original
-         FROM items
-         WHERE status = 'live' AND tier != ?
-           AND extract_status = 'failed'
-           AND original IS NOT NULL
-         LIMIT ?`,
-        'ing_rec_ver_failed',
-      )
-      .all<{
+    const selectFailedStmt = db.prepare(
+      `SELECT id, source, media_kind, extract_error, original, metadata_json
+       FROM items
+       WHERE status = 'live' AND tier != ?
+         AND extract_status = 'failed'
+         AND id > ?
+       ORDER BY id ASC
+       LIMIT ?`,
+      'ing_rec_ver_failed',
+    );
+    let failedAfterId = '';
+    for (;;) {
+      const failedCands = selectFailedStmt.all<{
         id: string;
+        source: string;
         media_kind: MediaKind;
         extract_error: ExtractErrorCode | null;
         original: string | null;
-      }>(pageSize, LEVEL_SECRET, pageSize);
-
-    const unsupCands = input.supports
-      ? db
-          .prepare(
-            `SELECT id, media_kind, original
-             FROM items
-             WHERE status = 'live' AND tier != ?
-               AND extract_status = 'skipped' AND extract_error = 'unsupported'
-               AND original IS NOT NULL
-             LIMIT ?`,
-            'ing_rec_ver_unsup',
-          )
-          .all<{ id: string; media_kind: MediaKind; original: string | null }>(
-            pageSize,
-            LEVEL_SECRET,
-            pageSize,
-          )
-      : [];
-
-    if (failedCands.length > 0 || unsupCands.length > 0) {
+        metadata_json: string;
+      }>(pageSize, LEVEL_SECRET, failedAfterId, pageSize);
+      if (failedCands.length === 0) break;
+      failedAfterId = failedCands[failedCands.length - 1]!.id;
       db.transaction(() => {
         for (const row of failedCands) {
-          if (itemHasRestrictedFolder(db, row.id, restrictedFolders)) continue;
+          if (itemHasRestrictedFolder(db, row.id, restrictedFolders)) {
+            skipNamesOnlyStmt.run(input.now_ms, row.id);
+            deleteExtractWfStmt.run(row.id);
+            continue;
+          }
+          if (row.media_kind === 'video') {
+            skipUnsupportedStmt.run(input.now_ms, row.id);
+            deleteExtractWfStmt.run(row.id);
+            continue;
+          }
           const code = row.extract_error ?? 'failed';
           if (!RECOVERABLE_EXTRACT_ERROR_CODES.has(code)) continue;
           if (!capabilityReadyForMedia(row.media_kind, input)) continue;
-          if (input.supports && !supportsOrig(row.original)) continue;
-          requeueItemStmt.run(input.now_ms, row.id);
-          deleteExtractWfStmt.run(row.id);
-          versionUpgradeRequeued += 1;
-        }
-        for (const row of unsupCands) {
-          if (itemHasRestrictedFolder(db, row.id, restrictedFolders)) continue;
-          if (!capabilityReadyForMedia(row.media_kind, input)) continue;
-          if (!supportsOrig(row.original)) continue;
+          if (row.original !== null) {
+            if (input.supports && !supportsOrig(row.original)) continue;
+          } else {
+            const skipReason = classifyNoOriginalSkipReason(
+              row.media_kind,
+              row.metadata_json,
+              limits.EXTRACT_MAX_FILE_BYTES,
+            );
+            if (skipReason === 'too_large' || skipReason === 'unsupported') {
+              setSkipErrStmt.run(skipReason, row.id);
+              deleteExtractWfStmt.run(row.id);
+              continue;
+            }
+            if (!input.can_fetch_original_source?.(row.source)) continue;
+          }
           requeueItemStmt.run(input.now_ms, row.id);
           deleteExtractWfStmt.run(row.id);
           versionUpgradeRequeued += 1;
         }
       })();
+      if (failedCands.length < pageSize) break;
+    }
+
+    if (input.supports) {
+      const selectUnsupStmt = db.prepare(
+        `SELECT id, media_kind, original
+         FROM items
+         WHERE status = 'live' AND tier != ?
+           AND extract_status = 'skipped' AND extract_error = 'unsupported'
+           AND original IS NOT NULL
+           AND id > ?
+         ORDER BY id ASC
+         LIMIT ?`,
+        'ing_rec_ver_unsup',
+      );
+      let unsupAfterId = '';
+      for (;;) {
+        const unsupCands = selectUnsupStmt.all<{
+          id: string;
+          media_kind: MediaKind;
+          original: string | null;
+        }>(pageSize, LEVEL_SECRET, unsupAfterId, pageSize);
+        if (unsupCands.length === 0) break;
+        unsupAfterId = unsupCands[unsupCands.length - 1]!.id;
+        db.transaction(() => {
+          for (const row of unsupCands) {
+            if (itemHasRestrictedFolder(db, row.id, restrictedFolders)) continue;
+            if (!capabilityReadyForMedia(row.media_kind, input)) continue;
+            if (!supportsOrig(row.original)) continue;
+            requeueItemStmt.run(input.now_ms, row.id);
+            deleteExtractWfStmt.run(row.id);
+            versionUpgradeRequeued += 1;
+          }
+        })();
+        if (unsupCands.length < pageSize) break;
+      }
+    }
+
+    if (input.see_available) {
+      const selectEmptyPdfStmt = db.prepare(
+        `SELECT id, original
+         FROM items
+         WHERE status = 'live' AND tier != ?
+           AND extract_status = 'skipped' AND extract_error = 'empty'
+           AND media_kind = 'document'
+           AND original IS NOT NULL
+           AND id > ?
+         ORDER BY id ASC
+         LIMIT ?`,
+        'ing_rec_ver_empty_pdf',
+      );
+      let emptyPdfAfterId = '';
+      for (;;) {
+        const emptyCands = selectEmptyPdfStmt.all<{ id: string; original: string | null }>(
+          pageSize,
+          LEVEL_SECRET,
+          emptyPdfAfterId,
+          pageSize,
+        );
+        if (emptyCands.length === 0) break;
+        emptyPdfAfterId = emptyCands[emptyCands.length - 1]!.id;
+        db.transaction(() => {
+          for (const row of emptyCands) {
+            if (itemHasRestrictedFolder(db, row.id, restrictedFolders)) continue;
+            const orig = parseItemOriginal(row.original);
+            if (!orig) continue;
+            const isPdf =
+              orig.mime_type.toLowerCase() === 'application/pdf' ||
+              Boolean(orig.filename?.toLowerCase().endsWith('.pdf'));
+            if (!isPdf) continue;
+            requeueItemStmt.run(input.now_ms, row.id);
+            deleteExtractWfStmt.run(row.id);
+            versionUpgradeRequeued += 1;
+          }
+        })();
+        if (emptyCands.length < pageSize) break;
+      }
     }
   }
 

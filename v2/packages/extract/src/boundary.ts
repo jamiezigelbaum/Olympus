@@ -11,6 +11,7 @@ export type ExtractErrorCode =
   | 'child_failed'
   | 'sandbox_unavailable'
   | 'unsupported_mime'
+  | 'encrypted_pdf'
   | 'file_too_large'
   | 'file_empty'
   | 'file_not_found'
@@ -28,7 +29,7 @@ export type ExtractErrorCode =
   | 'partial_read';
 
 const ERROR_CODE_SET: ReadonlySet<string> = new Set(
-  'aborted child_stalled child_failed sandbox_unavailable unsupported_mime file_too_large file_empty file_not_found file_unreadable not_a_regular_file path_outside_root disallowed_job text_layer_present invalid_media audio_prep_failed audio_truncated audio_chunk_failed model_call_failed invalid_limit partial_read'.split(
+  'aborted child_stalled child_failed sandbox_unavailable unsupported_mime encrypted_pdf file_too_large file_empty file_not_found file_unreadable not_a_regular_file path_outside_root disallowed_job text_layer_present invalid_media audio_prep_failed audio_truncated audio_chunk_failed model_call_failed invalid_limit partial_read'.split(
     ' ',
   ),
 );

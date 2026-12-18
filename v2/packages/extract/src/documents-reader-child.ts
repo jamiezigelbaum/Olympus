@@ -12,6 +12,13 @@ const ZIP_LFH_SIG = 0x04034b50; // number-ok: ZIP Local File Header signature
 const MAX_ZIP_ENTRIES = 4_096;
 const MAX_XML_ENTRY_BYTES = 16 * 1024 * 1024;
 
+const MAX_UNICODE_CODEPOINT = 0x10ffff; // number-ok: maximum valid Unicode scalar value
+
+function safeFromCodePoint(code: number): string {
+  if (!Number.isInteger(code) || code < 0 || code > MAX_UNICODE_CODEPOINT) return '';
+  return String.fromCodePoint(code);
+}
+
 function decodeXmlEntities(raw: string): string {
   return raw
     .replace(/&amp;/g, '&')
@@ -19,8 +26,8 @@ function decodeXmlEntities(raw: string): string {
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, d: string) => String.fromCodePoint(Number(d)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, h: string) => String.fromCodePoint(parseInt(h, 16)));
+    .replace(/&#(\d+);/g, (_, d: string) => safeFromCodePoint(Number(d)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h: string) => safeFromCodePoint(parseInt(h, 16)));
 }
 
 function xmlToText(xml: string): string {
@@ -97,7 +104,11 @@ function readZipEntryText(buf: Buffer, entry: ZipEntry): string | null {
   const slice = buf.subarray(dataStart, dataEnd);
   if (entry.method === 0) return slice.toString('utf8');
   if (entry.method === 8) {
-    return inflateRawSync(slice, { maxOutputLength: MAX_XML_ENTRY_BYTES }).toString('utf8');
+    try {
+      return inflateRawSync(slice, { maxOutputLength: MAX_XML_ENTRY_BYTES }).toString('utf8');
+    } catch {
+      return null;
+    }
   }
   return null;
 }
@@ -117,7 +128,15 @@ export async function readPlainTextDocument(
   return { status: 'ready', text, partial: false, model_used: null };
 }
 
-function sheetXmlToText(xml: string): string {
+function parseSharedStringsXml(xml: string): string[] {
+  const out: string[] = [];
+  for (const siMatch of xml.matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/gi)) {
+    out.push(xmlToText(siMatch[1] ?? ''));
+  }
+  return out;
+}
+
+function sheetXmlToText(xml: string, sharedStrings: readonly string[]): string {
   const rows: string[] = [];
   for (const rowMatch of xml.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/gi)) {
     const cells: string[] = [];
@@ -125,7 +144,15 @@ function sheetXmlToText(xml: string): string {
       const attrs = cellMatch[1] ?? '';
       const inner = cellMatch[2] ?? '';
       const isSharedStr = /\bt\s*=\s*["']s["']/i.test(attrs);
-      if (isSharedStr) continue;
+      if (isSharedStr) {
+        const valMatch = /<v\b[^>]*>([\s\S]*?)<\/v>/i.exec(inner);
+        const idx = valMatch ? Number(valMatch[1]!.trim()) : Number.NaN;
+        if (Number.isInteger(idx) && idx >= 0 && idx < sharedStrings.length) {
+          const txt = sharedStrings[idx]!;
+          if (txt.length > 0) cells.push(txt);
+        }
+        continue;
+      }
       const inlineMatch = /<is\b[^>]*>([\s\S]*?)<\/is>/i.exec(inner);
       if (inlineMatch) {
         const txt = xmlToText(inlineMatch[1]!);
@@ -151,6 +178,11 @@ export async function readOoxmlDocument(
   const entries = readZipDirectory(buf);
   if (!entries) return { status: 'failed', error: 'child_failed', retryable: false };
 
+  const sharedEntry = entries.find((e) => e.name.toLowerCase() === 'xl/sharedstrings.xml');
+  const sharedStringsXml = sharedEntry ? readZipEntryText(buf, sharedEntry) : null;
+  const sharedStrings = sharedStringsXml ? parseSharedStringsXml(sharedStringsXml) : [];
+  const hasWorksheets = entries.some((e) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(e.name));
+
   const targets = entries
     .filter((e) => {
       const n = e.name.toLowerCase();
@@ -159,7 +191,7 @@ export async function readOoxmlDocument(
         /^word\/(header|footer)\d*\.xml$/.test(n) ||
         /^ppt\/slides\/slide\d+\.xml$/.test(n) ||
         /^ppt\/notesslides\/notesslide\d+\.xml$/.test(n) ||
-        n === 'xl/sharedstrings.xml' ||
+        (!hasWorksheets && n === 'xl/sharedstrings.xml') ||
         /^xl\/worksheets\/sheet\d+\.xml$/.test(n)
       );
     })
@@ -175,7 +207,7 @@ export async function readOoxmlDocument(
     const xml = readZipEntryText(buf, entry);
     if (!xml) continue;
     const isSheet = /^xl\/worksheets\/sheet\d+\.xml$/i.test(entry.name);
-    const text = isSheet ? sheetXmlToText(xml) : xmlToText(xml);
+    const text = isSheet ? sheetXmlToText(xml, sharedStrings) : xmlToText(xml);
     if (text.length > 0) parts.push(text);
   }
   const combined = parts.join('\n\n').replace(/\0/g, '').trim();

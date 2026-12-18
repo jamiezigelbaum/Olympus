@@ -305,13 +305,29 @@ const skipExtract = (ctx: StageContext, itemId: string, reason: string) =>
     extract_error: toExtractErrorCode(reason),
   });
 
+function mergeWithCaption(existingBody: string | null, extractedText: string): string {
+  const caption = existingBody?.trim() ?? '';
+  const extracted = extractedText.trim();
+  if (!caption) return extractedText;
+  if (!extracted) return existingBody!;
+  if (caption.includes(extracted)) return existingBody!;
+  return `${caption}\n\n${extracted}`;
+}
+
+const skipOrKeepCaption = (ctx: StageContext, item: ScopedItem, reason: string) => {
+  if (item.body_text !== null && item.body_text.trim().length > 0) {
+    return writeExtract(ctx, { item_id: item.id, extract_status: 'ready' });
+  }
+  return skipExtract(ctx, item.id, reason);
+};
+
 async function processExtractFile(
   ctx: StageContext,
   item: ScopedItem,
   file: ExtractFileHandle,
 ): Promise<void> {
   if (file.size_bytes > ctx.limits.EXTRACT_MAX_FILE_BYTES) {
-    await skipExtract(ctx, item.id, 'too_large');
+    await skipOrKeepCaption(ctx, item, 'too_large');
     return;
   }
   const ext = ctx.extractors.find((e) => e.supports(file.mime_type, file.filename));
@@ -322,12 +338,12 @@ async function processExtractFile(
       await writeExtract(ctx, {
         item_id: item.id,
         extract_status: 'ready',
-        body_text: res.text,
+        body_text: mergeWithCaption(item.body_text, res.text),
         extract_partial: res.partial,
         extract_model: res.model_used ?? null,
       });
     } else if (res.status === 'skipped') {
-      await skipExtract(ctx, item.id, res.reason);
+      await skipOrKeepCaption(ctx, item, res.reason);
     } else if (res.retryable) {
       await ctx.recordFailure(item.id, 'extract', toRetryableWorkFailureCode(res));
     } else {
@@ -361,12 +377,12 @@ async function processExtractFile(
     await writeExtract(ctx, {
       item_id: item.id,
       extract_status: 'ready',
-      body_text: res.output.text,
+      body_text: mergeWithCaption(item.body_text, res.output.text),
       extract_model: res.model_short_name,
     });
     return;
   }
-  await skipExtract(ctx, item.id, 'unsupported');
+  await skipOrKeepCaption(ctx, item, 'unsupported');
 }
 
 const EXTRACT_FAST_BATCH_MAX_ITEMS = 4; // number-ok: fast local CPU extractors (PDF/OOXML/text) drain quickly without blocking screen/embed
@@ -407,20 +423,21 @@ export async function runPrepareStage(ctx: StageContext, lane?: ExtractWorkLane)
         continue;
       }
       try {
-        if (item.body_text !== null) {
+        const orig = originalsById.get(item.id);
+        if (item.body_text !== null && !orig) {
           await writeExtract(ctx, { item_id: item.id, extract_status: 'ready' });
           ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
           continue;
         }
         if (item.names_only) {
-          await skipExtract(ctx, item.id, 'names_only');
+          await skipOrKeepCaption(ctx, item, 'names_only');
           ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
           continue;
         }
-        const resolved = await resolveExtractFile(ctx, item, originalsById.get(item.id));
+        const resolved = await resolveExtractFile(ctx, item, orig);
         if (ctx.signal.aborted) break;
         if (resolved.kind === 'skip') {
-          await skipExtract(ctx, item.id, resolved.reason);
+          await skipOrKeepCaption(ctx, item, resolved.reason);
           ctx.recordCompleted?.('extract', 1, Math.max(1, ctx.nowMs() - itemStarted));
           continue;
         }

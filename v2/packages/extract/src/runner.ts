@@ -309,7 +309,11 @@ async function extractMediaWithModel(
                   : 'extract_failed') as WorkFailureCode,
               }
             : classifyModelFailure(err, aborted);
-        if (parts.length > 0) {
+        const isTransientInterruption =
+          aborted ||
+          (err instanceof ExtractBoundaryError && err.retryable) ||
+          (isModelCallError(err) && mapped.retryable);
+        if (parts.length > 0 && !isTransientInterruption) {
           return {
             status: 'ready',
             text: parts.join('\n'),
@@ -395,8 +399,12 @@ export function createExtractRunner(options: ExtractRunnerOptions): ExtractRunne
   const bwrapCmd = resolveToolPath(options.bwrapCommand ?? 'bwrap', searchPath);
   const probeCtx = { scratch, bwrapBin: bwrapCmd };
   let cachedSandbox: SandboxResolution | null = null;
-  const getSandbox = (): SandboxResolution =>
-    (cachedSandbox ??= withActiveProbeContext(probeCtx, () => probe(process.platform, probeCtx)));
+  const getSandbox = (): SandboxResolution => {
+    if (cachedSandbox?.ok) return cachedSandbox;
+    const res = withActiveProbeContext(probeCtx, () => probe(process.platform, probeCtx));
+    if (res.ok) cachedSandbox = res;
+    return res;
+  };
   const findReader = (mimeType: string, filename?: string): RegisteredReader | undefined =>
     readers.find((r) =>
       r.supports

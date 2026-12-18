@@ -588,20 +588,24 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
         dataDir: options.dataDir,
         installBinDir: options.installBinDir ?? join(options.dataDir, 'bin'),
         connectors,
-        extractors: (extractDeps) => [
-          createPdfExtractor({
-            limits: extractDeps.limits,
-            scratchRoot: extractDeps.dataDir,
-            searchPath,
-          }),
-          createExtractRunner({
+        extractors: (extractDeps) => {
+          const mediaRunner = createExtractRunner({
             limits: extractDeps.limits,
             scratchRoot: extractDeps.dataDir,
             searchPath,
             models: extractDeps.models,
             readers: createBuiltInDocumentReaders(),
-          }),
-        ],
+          });
+          return [
+            createPdfExtractor({
+              limits: extractDeps.limits,
+              scratchRoot: extractDeps.dataDir,
+              searchPath,
+              pageExtractor: mediaRunner,
+            }),
+            mediaRunner,
+          ];
+        },
       },
     },
 

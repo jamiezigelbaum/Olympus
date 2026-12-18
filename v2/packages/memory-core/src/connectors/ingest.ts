@@ -147,7 +147,7 @@ const orderExternal = <
 
 function inferExtractStatus(item: NormalizedItem): ExtractStatus {
   const hasBody = item.body_text != null;
-  if (item.attachment_ref && !hasBody) return 'pending';
+  if (item.attachment_ref && item.status !== 'deleted') return 'pending';
   return hasBody || !EXTRACT_MEDIA.has(item.media_kind) ? 'ready' : 'pending';
 }
 

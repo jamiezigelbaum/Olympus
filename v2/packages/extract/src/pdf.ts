@@ -1,7 +1,7 @@
-// Wall 1 sandboxed PDF text extractor via pdftotext (Poppler).
-// Runs pdftotext with zero network access, read-only single-file view, and disposable scratch dir.
+// Wall 1 sandboxed PDF text extractor via pdftotext (Poppler), with bounded
+// scanned-PDF OCR fallback via sandboxed pdftoppm + P9 pageExtractor when pdftotext yields 0 chars.
 
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import type { ExtractRequest, ExtractResult, Extractor } from '@olympus/memory-core';
 import { normalizeMime, validateExtractInput } from './boundary.ts';
@@ -17,6 +17,12 @@ import {
 import { assertAbsolutePath, openScratchDir, withScratchDir } from './scratch.ts';
 
 export const PDF_MIME_TYPES: readonly string[] = ['application/pdf'];
+const PDF_OCR_MAX_PAGES = 20; // number-ok: cap scanned-PDF OCR at 20 pages so huge scans never hang
+const PDF_OCR_DPI = 150; // number-ok: crisp 150 DPI rasterization for scanned document OCR
+const PDF_STDERR_CAP = 2048; // number-ok: bounded stderr capture for encrypted-PDF detection
+const PDF_ENCRYPTED_EXIT = 3; // number-ok: Poppler pdftotext exit code 3 = permissions/password error
+const LINUX_SIGNAL_EXIT_MIN = 128; // number-ok: POSIX/bwrap 128 + signal exit code lower bound
+const LINUX_SIGNAL_EXIT_MAX = 192; // number-ok: POSIX/bwrap 128 + signal exit code upper bound
 
 export interface PdfExtractorOptions {
   readonly limits: Pick<ExtractLimits, 'EXTRACT_MAX_FILE_BYTES' | 'EXTRACT_CHILD_STALL_MS'>;
@@ -25,7 +31,10 @@ export interface PdfExtractorOptions {
   readonly allowedRoot?: string;
   readonly sandbox?: SandboxProbe;
   readonly pdftotextCommand?: string;
+  readonly pdftoppmCommand?: string;
   readonly bwrapCommand?: string;
+  /** P9-audited image extractor (e.g. createExtractRunner) used for scanned-PDF page OCR. */
+  readonly pageExtractor?: Pick<Extractor, 'extract'>;
   readonly name?: string;
 }
 
@@ -35,6 +44,24 @@ export function supportsPdf(mimeType: string, filename?: string): boolean {
   return (
     (!norm || norm === 'application/octet-stream') &&
     Boolean(filename && extname(filename).toLowerCase() === '.pdf')
+  );
+}
+
+function isSignalExit(signal: NodeJS.Signals | null, exitCode: number | null): boolean {
+  return (
+    signal !== null ||
+    (exitCode !== null && exitCode >= LINUX_SIGNAL_EXIT_MIN && exitCode <= LINUX_SIGNAL_EXIT_MAX)
+  );
+}
+
+function isEncryptedPdfFailure(exitCode: number | null, stderr: string): boolean {
+  if (exitCode === PDF_ENCRYPTED_EXIT) return true;
+  const lower = stderr.toLowerCase();
+  return (
+    lower.includes('incorrect password') ||
+    lower.includes('command line error: incorrect password') ||
+    lower.includes('encrypted') ||
+    lower.includes('password required')
   );
 }
 
@@ -50,21 +77,27 @@ export function createPdfExtractor(options: PdfExtractorOptions): Extractor {
   const maxFileBytes = options.limits.EXTRACT_MAX_FILE_BYTES;
   const stallMs = options.limits.EXTRACT_CHILD_STALL_MS;
   const pdftotextCmd = resolveToolPath(options.pdftotextCommand ?? 'pdftotext', options.searchPath);
+  const pdftoppmCmd = resolveToolPath(options.pdftoppmCommand ?? 'pdftoppm', options.searchPath);
   const bwrapCmd = resolveToolPath(options.bwrapCommand ?? 'bwrap', options.searchPath);
   const probeCtx = { scratch, bwrapBin: bwrapCmd };
   let cachedSandbox: SandboxResolution | null = null;
-  const getSandbox = (): SandboxResolution =>
-    (cachedSandbox ??= withActiveProbeContext(probeCtx, () => probe(process.platform, probeCtx)));
+  const getSandbox = (): SandboxResolution => {
+    if (cachedSandbox?.ok) return cachedSandbox;
+    const res = withActiveProbeContext(probeCtx, () => probe(process.platform, probeCtx));
+    if (res.ok) cachedSandbox = res;
+    return res;
+  };
 
   return {
     name: options.name ?? 'pdf-extractor',
-    capabilityVersion: 'pdf-extractor:1',
+    capabilityVersion: 'pdf-extractor:2',
     supportedMimeTypes: pdftotextCmd ? PDF_MIME_TYPES : [],
     doctor() {
       const sandbox = getSandbox();
       return {
         platform: process.platform,
         pdftotextPath: pdftotextCmd,
+        pdftoppmPath: pdftoppmCmd,
         bwrapPath: bwrapCmd,
         sandbox: sandbox.ok
           ? { ok: true, backend: sandbox.backend }
@@ -88,6 +121,7 @@ export function createPdfExtractor(options: PdfExtractorOptions): Extractor {
 
       return withScratchDir(scratch, async (scratchDir): Promise<ExtractResult> => {
         const outPath = join(scratchDir, 'out.txt');
+        let stderrText = '';
         const childRes = await runSandboxedChild({
           sandbox,
           scope: { inputPath: checked.realPath, scratchDir },
@@ -96,11 +130,23 @@ export function createPdfExtractor(options: PdfExtractorOptions): Extractor {
           stallMs,
           label: 'pdftotext',
           signal: req.signal,
+          onStderrLine: (line) => {
+            if (stderrText.length < PDF_STDERR_CAP) {
+              stderrText += (stderrText ? '\n' : '') + line;
+            }
+          },
         });
         if (childRes.aborted) return { status: 'failed', error: 'aborted', retryable: true };
         if (childRes.stalled) return { status: 'failed', error: 'child_stalled', retryable: true };
         if (!childRes.ok) {
-          return { status: 'failed', error: 'child_failed', retryable: childRes.signal !== null };
+          if (isEncryptedPdfFailure(childRes.exitCode, stderrText)) {
+            return { status: 'skipped', reason: 'encrypted_pdf' };
+          }
+          return {
+            status: 'failed',
+            error: 'child_failed',
+            retryable: isSignalExit(childRes.signal, childRes.exitCode),
+          };
         }
         let rawText: string;
         try {
@@ -109,8 +155,95 @@ export function createPdfExtractor(options: PdfExtractorOptions): Extractor {
           return { status: 'failed', error: 'child_failed', retryable: false };
         }
         const text = rawText.replace(/\0/g, '').trim();
-        if (text.length === 0) return { status: 'skipped', reason: 'file_empty' };
-        return { status: 'ready', text, partial: false, model_used: null };
+        if (text.length > 0) {
+          return { status: 'ready', text, partial: false, model_used: null };
+        }
+
+        // Scanned / image-only PDF: pdftotext extracted 0 selectable characters.
+        // Fall back to bounded sandboxed rasterization (pdftoppm) routed through the single
+        // P9-audited pageExtractor (extractMediaWithModel) when configured.
+        if (!options.pageExtractor || !pdftoppmCmd) {
+          return { status: 'skipped', reason: 'file_empty' };
+        }
+        const pagePrefix = join(scratchDir, 'page');
+        const renderRes = await runSandboxedChild({
+          sandbox,
+          scope: { inputPath: checked.realPath, scratchDir },
+          command: pdftoppmCmd,
+          args: [
+            '-png',
+            '-r',
+            String(PDF_OCR_DPI),
+            '-f',
+            '1',
+            '-l',
+            String(PDF_OCR_MAX_PAGES),
+            checked.realPath,
+            pagePrefix,
+          ],
+          stallMs,
+          label: 'pdftoppm',
+          signal: req.signal,
+        });
+        if (renderRes.aborted) return { status: 'failed', error: 'aborted', retryable: true };
+        if (renderRes.stalled) return { status: 'failed', error: 'child_stalled', retryable: true };
+        if (!renderRes.ok) {
+          return { status: 'skipped', reason: 'file_empty' };
+        }
+        const entries = (await readdir(scratchDir).catch(() => []))
+          .filter((name) => /^page-\d+\.png$/i.test(name))
+          .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+        if (entries.length === 0) {
+          return { status: 'skipped', reason: 'file_empty' };
+        }
+        const pageTexts: string[] = [];
+        let modelUsed: string | null = null;
+        for (const name of entries) {
+          if (req.signal?.aborted) {
+            return {
+              status: 'failed',
+              error: 'aborted',
+              retryable: true,
+              failure_code: 'cancelled',
+            };
+          }
+          const pagePath = join(scratchDir, name);
+          const st = await stat(pagePath).catch(() => null);
+          if (!st || st.size === 0) continue;
+          const pageRes = await options.pageExtractor.extract({
+            item_id: req.item_id,
+            file_path: pagePath,
+            mime_type: 'image/png',
+            filename: name,
+            size_bytes: st.size,
+            signal: req.signal,
+          });
+          if (pageRes.status === 'ready') {
+            if (pageRes.model_used) modelUsed = pageRes.model_used;
+            const pageText = pageRes.text.trim();
+            if (pageText.length > 0) pageTexts.push(pageText);
+          } else if (pageRes.status === 'failed') {
+            if (pageTexts.length > 0 && !pageRes.retryable) {
+              return {
+                status: 'ready',
+                text: pageTexts.join('\n\n'),
+                partial: true,
+                partial_reason: 'partial_read',
+                model_used: modelUsed,
+              };
+            }
+            return pageRes;
+          }
+        }
+        const combined = pageTexts.join('\n\n').replace(/\0/g, '').trim();
+        if (combined.length === 0) return { status: 'skipped', reason: 'file_empty' };
+        return {
+          status: 'ready',
+          text: combined,
+          partial: entries.length >= PDF_OCR_MAX_PAGES,
+          ...(entries.length >= PDF_OCR_MAX_PAGES ? { partial_reason: 'partial_read' } : {}),
+          model_used: modelUsed,
+        };
       });
     },
   };

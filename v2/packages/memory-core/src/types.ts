@@ -315,6 +315,7 @@ export const EXTRACT_ERROR_CODES = {
   no_file: 'the item names no file to read',
   too_large: 'the file is above EXTRACT_MAX_FILE_BYTES',
   unsupported: 'no extractor reads this kind of file',
+  encrypted_pdf: 'the PDF is password-protected or encrypted',
   empty: 'the file holds nothing to read',
   migrated_unextracted: 'migrated from v1 without extracted text or original',
   // Explicit failure reasons (extract_status = 'failed')
@@ -335,6 +336,7 @@ export const EXTRACT_SKIP_REASON_CODES: ReadonlySet<ExtractErrorCode> = new Set<
   'no_file',
   'too_large',
   'unsupported',
+  'encrypted_pdf',
   'empty',
   'migrated_unextracted',
 ]);

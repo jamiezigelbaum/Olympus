@@ -9,13 +9,15 @@ import { runSandboxedChild } from './sandbox.ts';
 import type { SandboxFileScope, SandboxResolution } from './sandbox.ts';
 
 export const AUDIO_MIME_TYPES: readonly string[] =
-  'audio/wav audio/x-wav audio/wave audio/ogg audio/opus audio/mpeg audio/mp3 audio/mp4 audio/m4a audio/x-m4a audio/aac audio/webm audio/flac audio/x-flac audio/amr'.split(
+  'audio/wav audio/x-wav audio/wave audio/ogg audio/opus audio/mpeg audio/mp3 audio/mp4 audio/m4a audio/x-m4a audio/aac audio/webm audio/flac audio/x-flac audio/amr audio/x-caf audio/caf'.split(
     ' ',
   );
 export const IMAGE_MIME_TYPES: readonly string[] =
   'image/png image/jpeg image/webp image/gif image/bmp image/tiff'.split(' ');
 
-const AUDIO_EXTS = new Set('.wav .wave .ogg .oga .opus .mp3 .m4a .aac .webm .flac .amr'.split(' '));
+const AUDIO_EXTS = new Set(
+  '.wav .wave .ogg .oga .opus .mp3 .m4a .aac .webm .flac .amr .caf'.split(' '),
+);
 const IMAGE_EXTS = new Set('.png .jpg .jpeg .webp .gif .bmp .tif .tiff'.split(' '));
 
 export interface AudioProgress {
@@ -59,9 +61,11 @@ export type ImagePrepOutcome =
   | { readonly ok: true; readonly bytes: Uint8Array; readonly mimeType: 'image/png' }
   | PrepFailure;
 
-const SNIFF_BYTES = 16; // number-ok: magic-byte prefix length for format allowlist
+const SNIFF_BYTES = 256; // number-ok: magic-byte prefix length (supports leading null padding on MP3)
 const FOURCC_OFFSET = 4; // number-ok: ISO BMFF ftyp box tag offset
 const RIFF_TYPE_OFFSET = 8; // number-ok: RIFF/FORM subtype tag offset
+const LINUX_SIGNAL_EXIT_MIN = 128; // number-ok: POSIX/bwrap 128 + signal exit code lower bound
+const LINUX_SIGNAL_EXIT_MAX = 192; // number-ok: POSIX/bwrap 128 + signal exit code upper bound
 const PCM_SAMPLE_RATE = 16000; // number-ok: canonical 16 kHz transcribe rate
 const PCM_BLOCK_ALIGN = 2;
 const PCM_BYTE_RATE = PCM_SAMPLE_RATE * PCM_BLOCK_ALIGN;
@@ -107,6 +111,7 @@ const AUDIO_SIGS: readonly (readonly [string, Buffer, number?, Buffer?])[] = [
   ['amr', bAscii('#!AMR')],
   ['aiff', bAscii('FORM'), RIFF_TYPE_OFFSET, bAscii('AIFF')],
   ['aiff', bAscii('FORM'), RIFF_TYPE_OFFSET, bAscii('AIFC')],
+  ['caf', bAscii('caff')],
   ['mp3', bAscii('ID3')],
 ];
 const SIG_FTYP = bAscii('ftyp');
@@ -147,8 +152,10 @@ export async function sniffMediaDemuxer(
     }
     if (kind === 'audio') {
       if (hasSig(head, SIG_FTYP, FOURCC_OFFSET)) return 'mov';
-      if (head.length >= 2 && head[0] === MPEG_SYNC_HI) {
-        const b1 = head[1]!;
+      let off = 0;
+      while (off < head.length && head[off] === 0) off += 1;
+      if (off + 2 <= head.length && head[off] === MPEG_SYNC_HI) {
+        const b1 = head[off + 1]!;
         if ((b1 & ADTS_MASK) === ADTS_VAL) return 'aac';
         if ((b1 & MPEG_SYNC_MASK) === MPEG_SYNC_MASK && (b1 & MPEG_LAYER_MASK) !== 0) return 'mp3';
       }
@@ -247,10 +254,15 @@ async function runFfmpegStep(
   if (res.aborted) return { ok: false, error: 'aborted', retryable: true };
   if (res.stalled) return { ok: false, error: 'child_stalled', retryable: true };
   if (!res.ok) {
+    const signalKilled =
+      res.signal !== null ||
+      (res.exitCode !== null &&
+        res.exitCode >= LINUX_SIGNAL_EXIT_MIN &&
+        res.exitCode <= LINUX_SIGNAL_EXIT_MAX);
     return {
       ok: false,
       error: failCode,
-      retryable: failCode === 'audio_prep_failed' && res.signal !== null,
+      retryable: failCode === 'audio_prep_failed' && signalKilled,
     };
   }
   return { ok: true };

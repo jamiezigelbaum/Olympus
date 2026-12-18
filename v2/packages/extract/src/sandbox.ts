@@ -110,6 +110,7 @@ export const LINUX_RUNTIME_READS: readonly SandboxReadEntry[] = [
   rt('/usr/lib64', 'tree', '64-bit system shared libraries'),
   rt('/etc/ld.so.cache', 'file', 'ELF dynamic linker cache'),
   rt('/etc/alternatives', 'tree', 'Debian/Ubuntu shared-library symlinks for ffmpeg'),
+  rt('/usr/share/poppler', 'tree', 'Poppler CMap and encoding tables for CJK/international PDFs'),
   rt('/usr/share/zoneinfo', 'tree', 'IANA timezone database for runtime startup'),
   rt('/etc/localtime', 'file', 'system timezone file for runtime startup'),
   rt('/sys/devices/system/cpu', 'tree', 'read-only kernel CPU topology for runtime thread pool'),

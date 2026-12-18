@@ -6,6 +6,7 @@ import {
   createExtractRunner,
   createPdfExtractor,
 } from '@olympus/extract';
+import { sniffMediaDemuxer } from '../src/audio.ts';
 import { DEFAULT_LIMITS } from '@olympus/memory-core';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 
@@ -171,6 +172,120 @@ describe('built-in sandboxed document extractors', () => {
       if (res.status === 'ready') {
         expect(res.text).toContain('Sandboxed PDF Ok');
       }
+    });
+  });
+
+  test('Wave 3: scanned PDF falls back to sandboxed pdftoppm + pageExtractor, OOXML resolves sharedStrings and bad entities, and audio sniffs CAF/padded MP3', async () => {
+    await withTempDir('olympus-w3-extract-', async (dir) => {
+      const scratchRoot = join(dir, 'scratch');
+      const inputsDir = join(dir, 'inputs');
+      await mkdir(scratchRoot, { recursive: true });
+      await mkdir(inputsDir, { recursive: true });
+
+      // 1. OOXML .xlsx resolves sharedStrings inline per row AND tolerates out-of-range XML entities.
+      const runner = createExtractRunner({
+        limits: DEFAULT_LIMITS,
+        scratchRoot,
+        searchPath: HOST_SEARCH_PATH,
+        allowedRoot: inputsDir,
+        readers: createBuiltInDocumentReaders(),
+      });
+      const xlsxBytes = makeMinimalZip([
+        {
+          name: 'xl/sharedStrings.xml',
+          content:
+            '<?xml version="1.0"?><sst><si><t>Revenue&#99999999;</t></si><si><t>Q4</t></si></sst>',
+        },
+        {
+          name: 'xl/worksheets/sheet1.xml',
+          content:
+            '<?xml version="1.0"?><worksheet><sheetData>' +
+            '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>' +
+            '<row r="2"><c r="A2"><v>42000</v></c></row>' +
+            '</sheetData></worksheet>',
+        },
+      ]);
+      const xlsxPath = join(inputsDir, 'sheet.xlsx');
+      await writeFile(xlsxPath, xlsxBytes);
+      const xlsxRes = await runner.extract({
+        item_id: 'item-xlsx',
+        file_path: xlsxPath,
+        filename: 'sheet.xlsx',
+        mime_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        size_bytes: xlsxBytes.byteLength,
+      });
+      expect(xlsxRes.status).toBe('ready');
+      if (xlsxRes.status === 'ready') {
+        expect(xlsxRes.text).toContain('Revenue\tQ4');
+        expect(xlsxRes.text).toContain('42000');
+      }
+
+      // 2. Scanned PDF (valid 1-page blank/image-only PDF with 0 selectable text) uses pdftoppm + pageExtractor.
+      const scannedPdf = [
+        '%PDF-1.4',
+        '1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj',
+        '2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj',
+        '3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>endobj',
+        'xref',
+        '0 4',
+        '0000000000 65535 f ',
+        '0000000009 00000 n ',
+        '0000000058 00000 n ',
+        '0000000115 00000 n ',
+        'trailer<< /Size 4 /Root 1 0 R >>',
+        'startxref',
+        '188',
+        '%%EOF',
+        '',
+      ].join('\n');
+      const scannedPath = join(inputsDir, 'scan.pdf');
+      await writeFile(scannedPath, scannedPdf, 'utf8');
+      let pageCalls = 0;
+      const pdfExtractor = createPdfExtractor({
+        limits: DEFAULT_LIMITS,
+        scratchRoot,
+        searchPath: HOST_SEARCH_PATH,
+        allowedRoot: inputsDir,
+        pageExtractor: {
+          extract: async (req) => {
+            pageCalls += 1;
+            expect(req.mime_type).toBe('image/png');
+            return {
+              status: 'ready',
+              text: 'OCR Scanned Page 1',
+              partial: false,
+              model_used: 'qwen4',
+            };
+          },
+        },
+      });
+      if (pdfExtractor.supports('application/pdf', 'scan.pdf')) {
+        const scanRes = await pdfExtractor.extract({
+          item_id: 'item-scan',
+          file_path: scannedPath,
+          filename: 'scan.pdf',
+          mime_type: 'application/pdf',
+          size_bytes: Buffer.byteLength(scannedPdf),
+        });
+        expect(scanRes.status).toBe('ready');
+        expect(pageCalls).toBe(1);
+        if (scanRes.status === 'ready') {
+          expect(scanRes.text).toBe('OCR Scanned Page 1');
+          expect(scanRes.model_used).toBe('qwen4');
+        }
+      }
+
+      // 3. Audio demuxer sniffing supports Apple .caf and leading-zero-padded MP3.
+      const cafPath = join(inputsDir, 'memo.caf');
+      await writeFile(cafPath, Buffer.concat([Buffer.from('caff', 'ascii'), Buffer.alloc(12)]));
+      expect(await sniffMediaDemuxer(cafPath, 'audio')).toBe('caf');
+
+      const paddedMp3Path = join(inputsDir, 'padded.mp3');
+      await writeFile(
+        paddedMp3Path,
+        Buffer.concat([Buffer.alloc(16, 0), Buffer.from([0xff, 0xfb, 0x90, 0x00])]),
+      );
+      expect(await sniffMediaDemuxer(paddedMp3Path, 'audio')).toBe('mp3');
     });
   });
 });

@@ -640,4 +640,143 @@ describe('Wave 1 ingestion hardening', () => {
       }
     });
   });
+
+  test('Wave 3: captioned media queues extraction and merges caption with extracted text, and reconciler v4 paginates and heals v1 failed items without originals', async () => {
+    await withTempDir('olympus-w3-caption-rec-', async (dataDir) => {
+      const limits = { ...DEFAULT_LIMITS, STORE_PAGE_ROWS: 2 };
+      const scope = createElevatedReadScope({
+        maxLevel: LEVEL_SECURE,
+        callerId: 'test-w3',
+        reason: 'verify-captioned-media-and-reconciler-v4',
+      });
+      const store = await openStore(dataDir, {
+        limits,
+        secretScreen: createSecretScreen(),
+      });
+      try {
+        const acct = await store.upsertAccount({
+          source: 'cloud-files',
+          part: 'files',
+          external_account_id: 'acct-w3',
+          display_name: 'Cloud Files',
+          status: 'active',
+        });
+
+        // 1. Captioned image enters extract_status = 'pending' and merges caption + OCR text.
+        const capRes = await commitNormalizedBatch(
+          {
+            items: [
+              {
+                part: 'files',
+                external_id: 'cap-img-1',
+                media_kind: 'image',
+                title: 'whiteboard.png',
+                body_text: 'Photo from standup',
+                saved_at: 1_700_000_000_000,
+                attachment_ref: {
+                  url: 'https://files.example.test/wb.png',
+                  mime_type: 'image/png',
+                  filename: 'whiteboard.png',
+                  size_bytes: 128,
+                },
+                status: 'live',
+              },
+            ],
+            done: true,
+          },
+          {
+            store,
+            accountId: acct.id,
+            source: 'cloud-files',
+            defaultPart: 'files',
+            limits,
+            mode: 'connector',
+            dataDir,
+            readScope: scope,
+          },
+        );
+        expect(capRes.validationFailed).toBe(false);
+        const capItem = (
+          await store.listItems(scope, { filter: { account_id: acct.id }, limit: 10 })
+        ).items[0]!;
+        expect(capItem.extract_status).toBe('pending');
+        expect(capItem.body_text).toBe('Photo from standup');
+
+        // 2. Reconciler v4 paginates past STORE_PAGE_ROWS=2 across 5 failed items (original=NULL, fetchOriginal supported)
+        //    plus cleans up a misclassified failed video and requeues an empty scanned PDF when see_available=true.
+        const failedIds: string[] = [];
+        for (let i = 0; i < 5; i += 1) {
+          const r = await store.upsertItem({
+            account_id: acct.id,
+            source: 'cloud-files',
+            part: 'files',
+            external_id: `v1-fail-${i}`,
+            media_kind: 'document',
+            title: `k1-${i}.pdf`,
+            extract_status: 'pending',
+          });
+          await store.recordExtractResult({
+            item_id: r.item_id,
+            extract_status: 'failed',
+            extract_error: 'failed',
+          });
+          failedIds.push(r.item_id);
+        }
+        const badVid = await store.upsertItem({
+          account_id: acct.id,
+          source: 'cloud-files',
+          part: 'files',
+          external_id: 'v1-vid-1',
+          media_kind: 'video',
+          title: 'clip.mp4',
+          extract_status: 'pending',
+        });
+        await store.recordExtractResult({
+          item_id: badVid.item_id,
+          extract_status: 'failed',
+          extract_error: 'failed',
+        });
+        const emptyPdf = await store.upsertItem({
+          account_id: acct.id,
+          source: 'cloud-files',
+          part: 'files',
+          external_id: 'scan-pdf-1',
+          media_kind: 'document',
+          title: 'scan.pdf',
+          extract_status: 'pending',
+          original: {
+            kind: 'local',
+            mime_type: 'application/pdf',
+            filename: 'scan.pdf',
+            size_bytes: 512,
+          },
+        });
+        await store.recordExtractResult({
+          item_id: emptyPdf.item_id,
+          extract_status: 'skipped',
+          extract_error: 'empty',
+        });
+
+        const rec = await store.reconcileIngestion!({
+          extractor_version: 'pdf-extractor:2',
+          now_ms: Date.now(),
+          sandbox_available: true,
+          transcribe_available: true,
+          see_available: true,
+          supports: () => true,
+          can_fetch_original_source: (s) => s === 'cloud-files',
+        });
+        expect(rec.version_upgrade_requeued).toBe(6); // all 5 v1 failed docs + 1 empty scanned PDF
+        for (const id of failedIds) {
+          expect((await store.getItem(scope, id))?.extract_status).toBe('pending');
+        }
+        expect((await store.getItem(scope, emptyPdf.item_id))?.extract_status).toBe('pending');
+        const fixedVid = await store.getItem(scope, badVid.item_id);
+        expect(fixedVid?.extract_status).toBe('skipped');
+        expect(fixedVid?.extract_error).toBe('unsupported');
+      } finally {
+        await store.close();
+      }
+    });
+  });
 });
