@@ -1,9 +1,9 @@
 // L15 composition root: wires all Olympus 2.0 packages into one running engine process.
 
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { mkdir, open, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   appleMessagesConnector,
@@ -70,7 +70,7 @@ import {
 } from '../contracts.ts';
 import { createTokenManager } from './tokens.ts';
 import { createGateModule } from '../gate/index.ts';
-import { ENV_DASHBOARD_BASE_URL, resolveInstall } from '../install-defaults.ts';
+import { ENV_DASHBOARD_BASE_URL, resolveInstall, surfaceTokenPath } from '../install-defaults.ts';
 import { createPeopleExecutor, createSortStage, inspectItemPrivacy } from '../privacy/index.ts';
 import { createSourceOperations } from '../sources/index.ts';
 import {
@@ -914,6 +914,28 @@ async function readRecentAuditEntries(
   }
 }
 
+const MCP_TOKEN_DIR_MODE = 0o700; // number-ok: owner-only POSIX directory mode
+const MCP_TOKEN_FILE_MODE = 0o600; // number-ok: owner-only POSIX file mode
+
+/**
+ * The stdio MCP surface (`olympus mcp`) reads `tokens/mcp.token`; nothing else mints it.
+ * The engine holds the data-folder lock, so it issues the token once on start when the file is missing.
+ */
+async function ensureLocalMcpToken(tokens: EngineDaemon['tokens'], dataDir: string): Promise<void> {
+  const tokenPath = surfaceTokenPath(dataDir, 'mcp');
+  if (existsSync(tokenPath)) return;
+  const issued = await tokens.issue({ surface: 'mcp', label: 'Local MCP (stdio)' });
+  await mkdir(dirname(tokenPath), { recursive: true, mode: MCP_TOKEN_DIR_MODE });
+  const handle = await open(tokenPath, 'wx', MCP_TOKEN_FILE_MODE);
+  try {
+    await handle.writeFile(`${issued.token}\n`, 'utf8');
+    await handle.chmod(MCP_TOKEN_FILE_MODE);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function startComposedEngine(options: ComposeEngineOptions): Promise<EngineDaemon> {
   const { deps, stopRunners } = composeEngineDependencies(options);
   let liveDaemon: EngineDaemon | null = null;
@@ -966,6 +988,11 @@ export async function startComposedEngine(options: ComposeEngineOptions): Promis
     deps,
   });
   liveDaemon = daemon;
+  await ensureLocalMcpToken(daemon.tokens, options.dataDir).catch((err: unknown) => {
+    console.error(
+      `[olympus-engine] could not create the local MCP token: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  });
 
   return {
     ...daemon,

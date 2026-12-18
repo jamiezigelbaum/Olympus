@@ -89,6 +89,8 @@ Run the local stdio MCP server:
 ./bin/olympus mcp
 ```
 
+The engine creates the server's owner-only token (`tokens/mcp.token` in the data folder) the first time it starts, so the MCP client config needs only the command. To use an engine on another machine, run it over SSH, for example `ssh <host> 'OLYMPUS_PORT=<port> OLYMPUS_DATA_DIR=<dir> /path/to/olympus/bin/olympus mcp'`.
+
 ### Remote MCP apps (ChatGPT, Claude, Grok, Cursor)
 
 Run the optional relay bridge so your local engine dials `https://mcp.olympusplugin.ai` over an outbound WebSocket (no inbound ports required):
