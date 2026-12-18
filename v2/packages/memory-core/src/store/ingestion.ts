@@ -27,7 +27,7 @@ import { placeholders } from './filters.ts';
 import { parseItemOriginal, parseJsonObject } from './helpers.ts';
 import { runWriteTx } from './write-path.ts';
 
-export const INGESTION_RECONCILER_VERSION = 2;
+export const INGESTION_RECONCILER_VERSION = 3;
 const MAX_AUTO_REQUEUE_PER_VERSION = 3; // number-ok: bounded automatic unpark retries per extractor_version
 const AUDIT_BUCKET_MAX_ROWS = 2_000; // number-ok: bounded aggregate bucket cap for doctor --ingestion
 
@@ -396,6 +396,7 @@ export function reconcileIngestionTx(
   let silentSkipsLabeledNamesOnly = 0;
   let silentSkipsRequeued = 0;
   let silentSkipsLabeledTyped = 0;
+  let promotedNamesOnlyRequeued = 0;
   let mismappedSkipsRequeued = 0;
   let sandboxFailuresRequeued = 0;
   let parkedUnparked = 0;
@@ -485,6 +486,67 @@ export function reconcileIngestionTx(
           );
           setSkipErrStmt.run(reason, row.id);
           silentSkipsLabeledTyped += 1;
+        }
+      }
+    })();
+    if (batch.length < pageSize) break;
+  }
+
+  // 1b. Promote `names_only` skips that are no longer inside a restricted folder
+  //     (e.g. a subfolder overridden to `full` under a `names_only` ancestor).
+  const selectPromotedNamesOnlyStmt = db.prepare(
+    `${RESTRICTED_FOLDERS_CTE}
+     SELECT i.id, i.source, i.media_kind, i.original, i.metadata_json
+     FROM items i
+     WHERE i.status = 'live' AND i.tier != ?
+       AND i.extract_status = 'skipped' AND i.extract_error = 'names_only'
+       AND i.body_text IS NULL
+       AND i.id > ?
+       AND NOT EXISTS (
+         SELECT 1 FROM item_folders ifd
+         JOIN restricted_folders rf ON rf.id = ifd.folder_id
+         WHERE ifd.item_id = i.id
+       )
+     ORDER BY i.id ASC
+     LIMIT ?`,
+    'ing_rec_promoted_names_only',
+  );
+  let promotedAfterId = '';
+  for (;;) {
+    const batch = selectPromotedNamesOnlyStmt.all<{
+      id: string;
+      source: string;
+      media_kind: MediaKind;
+      original: string | null;
+      metadata_json: string;
+    }>(pageSize, LEVEL_SECRET, promotedAfterId, pageSize);
+    if (batch.length === 0) break;
+    promotedAfterId = batch[batch.length - 1]!.id;
+    db.transaction(() => {
+      for (const row of batch) {
+        if (row.original !== null) {
+          if (supportsOrig(row.original)) {
+            requeueItemStmt.run(input.now_ms, row.id);
+            deleteExtractWfStmt.run(row.id);
+            promotedNamesOnlyRequeued += 1;
+          } else {
+            setSkipErrStmt.run('unsupported', row.id);
+          }
+        } else if (row.media_kind === 'video') {
+          setSkipErrStmt.run('unsupported', row.id);
+        } else {
+          const reason = classifyNoOriginalSkipReason(
+            row.media_kind,
+            row.metadata_json,
+            limits.EXTRACT_MAX_FILE_BYTES,
+          );
+          if (reason === 'too_large' || reason === 'unsupported') {
+            setSkipErrStmt.run(reason, row.id);
+          } else if (input.can_fetch_original_source?.(row.source)) {
+            requeueItemStmt.run(input.now_ms, row.id);
+            deleteExtractWfStmt.run(row.id);
+            promotedNamesOnlyRequeued += 1;
+          }
         }
       }
     })();
@@ -759,6 +821,7 @@ export function reconcileIngestionTx(
 
   const totalRequeued =
     silentSkipsRequeued +
+    promotedNamesOnlyRequeued +
     mismappedSkipsRequeued +
     sandboxFailuresRequeued +
     parkedUnparked +
@@ -773,6 +836,7 @@ export function reconcileIngestionTx(
     silent_skips_labeled_names_only: silentSkipsLabeledNamesOnly,
     silent_skips_requeued: silentSkipsRequeued,
     silent_skips_labeled_typed: silentSkipsLabeledTyped,
+    promoted_names_only_requeued: promotedNamesOnlyRequeued,
     mismapped_skips_requeued: mismappedSkipsRequeued,
     sandbox_failures_requeued: sandboxFailuresRequeued,
     parked_unparked: parkedUnparked,

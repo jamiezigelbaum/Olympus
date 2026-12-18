@@ -217,3 +217,120 @@ test('reconcileIngestion heals legacy silent skips, names_only subtrees, parked 
 
     await reopened.close();
   }));
+
+test('reconcileIngestion promotes names_only skips when a subfolder is overridden to full', () =>
+  withTempDir('olympus-ing-promote-', async (dataDir) => {
+    const scope = createElevatedReadScope({
+      maxLevel: LEVEL_SECURE,
+      callerId: 'test-promote',
+      reason: 'verify-names-only-promotion',
+    });
+    const store = await openStore(dataDir, {
+      limits: DEFAULT_LIMITS,
+      secretScreen: createSecretScreen(),
+    });
+    try {
+      const acct = await store.upsertAccount({
+        source: 'cloud-files',
+        part: 'files',
+        external_account_id: 'acct-1',
+        display_name: 'Cloud Files',
+      });
+      const archive = await store.upsertFolder({
+        account_id: acct.id,
+        external_id: '/4 Archive',
+        name: '4 Archive',
+        path: '/4 Archive',
+        sync_mode: 'names_only',
+      });
+      const otter = await store.upsertFolder({
+        account_id: acct.id,
+        external_id: '/4 Archive/Otter',
+        name: 'Otter',
+        path: '/4 Archive/Otter',
+        parent_folder_id: archive.id,
+      });
+      const audioSub = await store.upsertFolder({
+        account_id: acct.id,
+        external_id: '/4 Archive/Otter/original audios',
+        name: 'original audios',
+        path: '/4 Archive/Otter/original audios',
+        parent_folder_id: otter.id,
+        sync_mode: 'names_only',
+      });
+
+      const addSkippedNamesOnly = async (
+        extId: string,
+        folderId: string,
+        opts?: { mediaKind?: 'document' | 'video'; metadata?: Record<string, unknown> },
+      ) => {
+        const res = await store.upsertItem({
+          account_id: acct.id,
+          source: 'cloud-files',
+          part: 'files',
+          external_id: extId,
+          media_kind: opts?.mediaKind ?? 'document',
+          title: `${extId}.pdf`,
+          folder_ids: [folderId],
+          extract_status: 'skipped',
+          ...(opts?.metadata ? { metadata_json: JSON.stringify(opts.metadata) } : {}),
+        });
+        await store.recordExtractResult({
+          item_id: res.item_id,
+          extract_status: 'skipped',
+          extract_error: 'names_only',
+        });
+        return res.item_id;
+      };
+
+      const idPdf1 = await addSkippedNamesOnly('id:otter-1', otter.id);
+      const idPdf2 = await addSkippedNamesOnly('id:otter-2', otter.id, {
+        metadata: { size_bytes: 2048 },
+      });
+      const idTooLarge = await addSkippedNamesOnly('id:otter-big', otter.id, {
+        metadata: { too_large: true, size_bytes: 999_999_999 },
+      });
+      const idVideo = await addSkippedNamesOnly('id:otter-vid', otter.id, {
+        mediaKind: 'video',
+      });
+      const idStillNamesOnly = await addSkippedNamesOnly('id:audio-1', audioSub.id);
+
+      // Promote /4 Archive/Otter to full while /4 Archive and /4 Archive/Otter/original audios remain names_only.
+      await store.setFolderSyncMode!(otter.id, 'full');
+
+      const rec1 = await store.reconcileIngestion!({
+        extractor_version: 'extract-v2:v1',
+        now_ms: Date.now(),
+        sandbox_available: true,
+        transcribe_available: true,
+        see_available: true,
+        can_fetch_original_source: (source) => source === 'cloud-files',
+      });
+
+      assert.equal(rec1.promoted_names_only_requeued, 2);
+      assert.equal((await store.getItem(scope, idPdf1))?.extract_status, 'pending');
+      assert.equal((await store.getItem(scope, idPdf2))?.extract_status, 'pending');
+      assert.equal((await store.getItem(scope, idTooLarge))?.extract_error, 'too_large');
+      assert.equal((await store.getItem(scope, idVideo))?.extract_error, 'unsupported');
+      assert.equal((await store.getItem(scope, idStillNamesOnly))?.extract_status, 'skipped');
+      assert.equal((await store.getItem(scope, idStillNamesOnly))?.extract_error, 'names_only');
+
+      const audit = await store.getIngestionAudit!(scope);
+      assert.equal(audit.accounting_balanced, true);
+      assert.equal(audit.pending_not_in_work_owed, 0);
+      assert.equal(audit.work_owed_not_pending, 0);
+
+      // Idempotent on second pass.
+      const rec2 = await store.reconcileIngestion!({
+        extractor_version: 'extract-v2:v1',
+        now_ms: Date.now(),
+        sandbox_available: true,
+        transcribe_available: true,
+        see_available: true,
+        can_fetch_original_source: (source) => source === 'cloud-files',
+      });
+      assert.equal(rec2.promoted_names_only_requeued, 0);
+    } finally {
+      await store.close();
+    }
+  }));

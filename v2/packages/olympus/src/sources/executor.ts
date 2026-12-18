@@ -36,7 +36,8 @@ export interface SourceOperationsDeps {
   readonly store: Store;
   readonly readScope?: ReadScope;
   readonly credentialStore: CredentialStore;
-  readonly queue: Pick<Queue, 'requestFreshness' | 'withConnector' | 'withPendingConnector'>;
+  readonly queue: Pick<Queue, 'requestFreshness' | 'withConnector' | 'withPendingConnector'> &
+    Partial<Pick<Queue, 'reconcileIngestion'>>;
   readonly limits: Limits;
   readonly connectorRegistry: ConnectorRegistryView;
   readonly dashboardBaseUrl: string;
@@ -446,6 +447,11 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
     const nextMode = rawMode === 'inherit' ? null : rawMode;
     const updated = await deps.store.setFolderSyncMode(folderId, nextMode);
     if (!updated) throw new EngineApiError('not_found', 'Folder not found.');
+    let requeuedItems = 0;
+    if ((nextMode === 'full' || nextMode === null) && deps.queue.reconcileIngestion) {
+      const reconciled = await deps.queue.reconcileIngestion();
+      requeuedItems = reconciled.promoted_names_only_requeued;
+    }
     const label = updated.path || updated.name || updated.external_id;
     const modeLabel = updated.sync_mode ?? 'inherit';
     return settledSetup(`Set sync mode for "${label}" to ${modeLabel}.`, {
@@ -456,6 +462,7 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
         name: updated.name,
         path: updated.path,
         sync_mode: updated.sync_mode,
+        ...(requeuedItems > 0 ? { requeued_items: requeuedItems } : {}),
       },
     });
   }

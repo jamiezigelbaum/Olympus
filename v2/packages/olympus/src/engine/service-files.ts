@@ -338,7 +338,7 @@ function buildIngestionDoctorChecks(ing: DoctorIngestionReport): readonly Doctor
       message:
         `Healed: requeued=${ing.reconciled.total_requeued} ` +
         `(parked=${ing.reconciled.parked_unparked}, sandbox=${ing.reconciled.sandbox_failures_requeued}, ` +
-        `silent=${ing.reconciled.silent_skips_requeued}, mismapped=${ing.reconciled.mismapped_skips_requeued}, ` +
+        `silent=${ing.reconciled.silent_skips_requeued}, promoted=${ing.reconciled.promoted_names_only_requeued}, mismapped=${ing.reconciled.mismapped_skips_requeued}, ` +
         `upgrade=${ing.reconciled.version_upgrade_requeued}), ` +
         `labeled_names_only=${ing.reconciled.silent_skips_labeled_names_only}, ` +
         `labeled_typed=${ing.reconciled.silent_skips_labeled_typed}`,

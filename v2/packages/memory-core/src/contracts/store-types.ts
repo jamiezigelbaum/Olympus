@@ -636,6 +636,7 @@ export interface ReconcileIngestionResult {
   readonly silent_skips_labeled_names_only: number;
   readonly silent_skips_requeued: number;
   readonly silent_skips_labeled_typed: number;
+  readonly promoted_names_only_requeued: number;
   readonly mismapped_skips_requeued: number;
   readonly sandbox_failures_requeued: number;
   readonly parked_unparked: number;
@@ -652,6 +653,7 @@ export interface ReconcileIngestionInput {
   readonly transcribe_available: boolean;
   readonly see_available: boolean;
   readonly supports?: (mimeType: string, filename?: string) => boolean;
+  readonly can_fetch_original_source?: (source: string) => boolean;
   readonly force?: boolean;
 }
 

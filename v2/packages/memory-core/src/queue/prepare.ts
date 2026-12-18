@@ -4,6 +4,7 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { accountOriginalPath } from '../account-files.ts';
+import { fetchOriginalForItem } from '../connectors/fetch-original.ts';
 import { createConnectorHttp } from '../connectors/http.ts';
 import { orderByParent } from '../connectors/ingest.ts';
 import { walkPathUnderDataDir } from '../layout-walk.ts';
@@ -109,16 +110,100 @@ export function sweepExtractWorkDir(dataDir: string): OwnedDir {
   return workDir;
 }
 
+async function writeExtractWorkFile(
+  ctx: StageContext,
+  dataDir: string,
+  bytes: Uint8Array,
+  mimeType: string,
+  filename?: string,
+): Promise<ResolveExtractOutcome> {
+  let workDir: OwnedDir;
+  let leaf: string;
+  try {
+    workDir = ctx.extractWorkDir ?? openExtractWorkDir(dataDir);
+    leaf = workDir.makeLeaf(EXTRACT_WORK_LEAF_PREFIX);
+  } catch (err) {
+    if (err instanceof OwnedDirError) return { kind: 'failed', error: 'work_folder' };
+    throw err;
+  }
+  const tempPath = join(leaf, EXTRACT_WORK_FILENAME);
+  try {
+    await writeFile(tempPath, bytes, { mode: OWNER_FILE_MODE });
+  } catch (err) {
+    workDir.removeLeafFiles(leaf, [EXTRACT_WORK_FILENAME]);
+    if (err instanceof OwnedDirError) return { kind: 'failed', error: 'work_folder' };
+    throw err;
+  }
+  return {
+    kind: 'file',
+    file: {
+      file_path: tempPath,
+      mime_type: mimeType,
+      filename,
+      size_bytes: bytes.byteLength,
+      release: async () => {
+        workDir.removeLeafFiles(leaf, [EXTRACT_WORK_FILENAME]);
+      },
+    },
+  };
+}
+
 async function resolveExtractFile(
   ctx: StageContext,
   item: ScopedItem,
   original: ItemOriginal | undefined,
 ): Promise<ResolveExtractOutcome> {
-  if (!original || !ctx.dataDir) {
+  if (!ctx.dataDir) {
     return {
       kind: 'skip',
       reason: classifyMissingOriginalReason(item, ctx.limits.EXTRACT_MAX_FILE_BYTES),
     };
+  }
+
+  if (!original) {
+    const missingReason = classifyMissingOriginalReason(item, ctx.limits.EXTRACT_MAX_FILE_BYTES);
+    if (missingReason !== 'no_file') {
+      return { kind: 'skip', reason: missingReason };
+    }
+    const connector = ctx.connectorsBySource?.get(item.source);
+    if (!connector?.fetchOriginal) {
+      return { kind: 'skip', reason: 'no_file' };
+    }
+    const parentExternalId =
+      item.parent_item_id !== null
+        ? ((await ctx.store.getItem(ctx.elevatedScope, item.parent_item_id))?.external_id ?? null)
+        : null;
+    const fetched = await fetchOriginalForItem(
+      {
+        store: ctx.store,
+        credentials: ctx.credentialStore,
+        connectorRegistry: ctx.connectorRegistry,
+        connectorsBySource: ctx.connectorsBySource!,
+        limits: ctx.limits,
+        dataDir: ctx.dataDir,
+        helpers: ctx.helpers,
+        spendGuard: ctx.spendGuard,
+        nowMs: ctx.nowMs,
+      },
+      {
+        item,
+        original: null,
+        parent_external_id: parentExternalId,
+        signal: ctx.signal,
+      },
+    );
+    if (ctx.signal.aborted) return { kind: 'retry', code: 'cancelled' };
+    if (!fetched) return { kind: 'retry', code: 'original_missing' };
+    if (fetched.bytes.byteLength > ctx.limits.EXTRACT_MAX_FILE_BYTES) {
+      return { kind: 'skip', reason: 'too_large' };
+    }
+    return writeExtractWorkFile(
+      ctx,
+      ctx.dataDir,
+      fetched.bytes,
+      fetched.mime_type,
+      fetched.filename,
+    );
   }
 
   if (original.kind === 'local') {
@@ -185,35 +270,7 @@ async function resolveExtractFile(
   if (bytes.byteLength > ctx.limits.EXTRACT_MAX_FILE_BYTES) {
     return { kind: 'skip', reason: 'too_large' };
   }
-  let workDir: OwnedDir;
-  let leaf: string;
-  try {
-    workDir = ctx.extractWorkDir ?? openExtractWorkDir(ctx.dataDir);
-    leaf = workDir.makeLeaf(EXTRACT_WORK_LEAF_PREFIX);
-  } catch (err) {
-    if (err instanceof OwnedDirError) return { kind: 'failed', error: 'work_folder' };
-    throw err;
-  }
-  const tempPath = join(leaf, EXTRACT_WORK_FILENAME);
-  try {
-    await writeFile(tempPath, bytes, { mode: OWNER_FILE_MODE });
-  } catch (err) {
-    workDir.removeLeafFiles(leaf, [EXTRACT_WORK_FILENAME]);
-    if (err instanceof OwnedDirError) return { kind: 'failed', error: 'work_folder' };
-    throw err;
-  }
-  return {
-    kind: 'file',
-    file: {
-      file_path: tempPath,
-      mime_type: original.mime_type,
-      filename: original.filename,
-      size_bytes: bytes.byteLength,
-      release: async () => {
-        workDir.removeLeafFiles(leaf, [EXTRACT_WORK_FILENAME]);
-      },
-    },
-  };
+  return writeExtractWorkFile(ctx, ctx.dataDir, bytes, original.mime_type, original.filename);
 }
 
 const writeExtract = (ctx: StageContext, input: RecordExtractResultInput) =>

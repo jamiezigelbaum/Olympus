@@ -628,6 +628,9 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
 
   const makeStageContext = (signal: AbortSignal): StageContext => ({
     ...deps,
+    connectorsBySource,
+    helpers,
+    spendGuard,
     limits,
     extractWorkDir,
     nowMs,
@@ -826,6 +829,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
         silent_skips_labeled_names_only: 0,
         silent_skips_requeued: 0,
         silent_skips_labeled_typed: 0,
+        promoted_names_only_requeued: 0,
         mismapped_skips_requeued: 0,
         sandbox_failures_requeued: 0,
         parked_unparked: 0,
@@ -842,6 +846,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       transcribe_available: caps.transcribeAvailable,
       see_available: caps.seeAvailable,
       supports: caps.supports,
+      can_fetch_original_source: (source) => Boolean(connectorsBySource.get(source)?.fetchOriginal),
       force: options?.force,
     });
     if (result.total_requeued > 0 && state === 'running') {

@@ -1,8 +1,11 @@
 // Derived queue stage runners: screen, judge, and embed
 // (Plan 3.2, 7, R9, P12, Amendments 2, 4, 5, 9).
 
+import type { HelperTable } from '../connectors/helpers.ts';
 import { orderByParent } from '../connectors/ingest.ts';
 import type { ConnectorRegistryView } from '../connectors/registry.ts';
+import type { SpendGuard } from '../connectors/spend.ts';
+import type { Connector } from '../contracts/connector.ts';
 import type { CredentialStore } from '../contracts/credential-store.ts';
 import type { Extractor } from '../contracts/extractor.ts';
 import { isModelCallError, type ModelRouter } from '../contracts/model-provider.ts';
@@ -21,7 +24,10 @@ export interface StageContext {
   readonly extractors: readonly Extractor[];
   readonly sortStage: SortStage;
   readonly connectorRegistry: ConnectorRegistryView;
+  readonly connectorsBySource?: ReadonlyMap<string, Connector>;
   readonly credentialStore: CredentialStore;
+  readonly helpers?: HelperTable;
+  readonly spendGuard?: SpendGuard;
   readonly limits: Limits;
   readonly elevatedScope: ReadScope;
   readonly dataDir?: string;
