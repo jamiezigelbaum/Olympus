@@ -45,10 +45,17 @@ function defaultFilename(item: ScopedItem, original: ItemOriginal | null): strin
   return cleaned || item.id;
 }
 
-export async function fetchOriginalForItem(
+export type FetchOriginalResult =
+  | { readonly kind: 'ok'; readonly fetched: ConnectorFetchedOriginal }
+  | { readonly kind: 'too_large' }
+  | { readonly kind: 'not_found' }
+  | { readonly kind: 'transient' }
+  | { readonly kind: 'auth_expired' };
+
+export async function fetchOriginalForItemDetailed(
   deps: FetchOriginalDeps,
   input: FetchOriginalInput,
-): Promise<ConnectorFetchedOriginal | null> {
+): Promise<FetchOriginalResult> {
   const { item, original, parent_external_id } = input;
   const maxBytes = deps.limits.EXTRACT_MAX_FILE_BYTES;
 
@@ -57,12 +64,16 @@ export async function fetchOriginalForItem(
     const filePath = accountOriginalPath(deps.dataDir, item.account_id, item.id);
     try {
       const info = await stat(filePath);
-      if (info.isFile() && info.size <= maxBytes) {
+      if (info.isFile()) {
+        if (info.size > maxBytes) return { kind: 'too_large' };
         const bytes = new Uint8Array(await readFile(filePath));
         return {
-          bytes,
-          mime_type: original.mime_type || 'application/octet-stream',
-          filename: defaultFilename(item, original),
+          kind: 'ok',
+          fetched: {
+            bytes,
+            mime_type: original.mime_type || 'application/octet-stream',
+            filename: defaultFilename(item, original),
+          },
         };
       }
     } catch {
@@ -77,7 +88,7 @@ export async function fetchOriginalForItem(
 
   // 2. Connector-specific fetchOriginal (handles APIs needing custom headers/decoding/export)
   if (account && descriptor && connector?.fetchOriginal) {
-    const ctx = createConnectorContext({
+    const baseCtx = createConnectorContext({
       store: deps.store,
       account,
       descriptor,
@@ -89,6 +100,17 @@ export async function fetchOriginalForItem(
       dataDir: deps.dataDir,
       helpers: deps.helpers,
     });
+    let lastHttpFailure: { readonly outcome: string; readonly status: number | null } | null = null;
+    const ctx = {
+      ...baseCtx,
+      http: async (req: Parameters<typeof baseCtx.http>[0]) => {
+        const res = await baseCtx.http(req);
+        if (res.outcome !== 'ok') {
+          lastHttpFailure = { outcome: res.outcome, status: res.status };
+        }
+        return res;
+      },
+    };
     const target: ConnectorOriginalTarget = {
       external_id: item.external_id,
       parent_external_id,
@@ -99,19 +121,34 @@ export async function fetchOriginalForItem(
       canonical_url: item.canonical_url,
     };
     const fetched = await connector.fetchOriginal(ctx, target);
-    if (fetched && fetched.bytes.byteLength <= maxBytes) {
+    if (fetched) {
+      if (fetched.bytes.byteLength > maxBytes) return { kind: 'too_large' };
       return {
-        bytes: fetched.bytes,
-        mime_type: fetched.mime_type || 'application/octet-stream',
-        filename: fetched.filename || defaultFilename(item, original),
+        kind: 'ok',
+        fetched: {
+          bytes: fetched.bytes,
+          mime_type: fetched.mime_type || 'application/octet-stream',
+          filename: fetched.filename || defaultFilename(item, original),
+        },
       };
+    }
+    const fail = lastHttpFailure as {
+      readonly outcome: string;
+      readonly status: number | null;
+    } | null;
+    if (fail) {
+      if (fail.outcome === 'auth_expired') return { kind: 'auth_expired' };
+      if (fail.outcome === 'rate_limited' || fail.outcome === 'transient') {
+        return { kind: 'transient' };
+      }
+      if (fail.outcome === 'item_bad' && fail.status === 413) return { kind: 'too_large' };
     }
   }
 
   // 3. Generic signed remote GET from items.original
   if (original?.kind === 'remote' && descriptor) {
     if (original.size_bytes !== undefined && original.size_bytes > maxBytes) {
-      return null;
+      return { kind: 'too_large' };
     }
     const http = createConnectorHttpDetailed({
       accountId: item.account_id,
@@ -126,16 +163,31 @@ export async function fetchOriginalForItem(
     const { response } = await http({ method: 'GET', url: original.url });
     if (response.outcome === 'ok') {
       const bytes = response.bodyBytes ?? new Uint8Array(Buffer.from(response.bodyText, 'utf8'));
-      if (bytes.byteLength <= maxBytes) {
-        const headerMime = response.headers['content-type']?.split(';')[0]?.trim();
-        return {
+      if (bytes.byteLength > maxBytes) return { kind: 'too_large' };
+      const headerMime = response.headers['content-type']?.split(';')[0]?.trim();
+      return {
+        kind: 'ok',
+        fetched: {
           bytes,
           mime_type: original.mime_type || headerMime || 'application/octet-stream',
           filename: defaultFilename(item, original),
-        };
-      }
+        },
+      };
     }
+    if (response.outcome === 'auth_expired') return { kind: 'auth_expired' };
+    if (response.outcome === 'rate_limited' || response.outcome === 'transient') {
+      return { kind: 'transient' };
+    }
+    if (response.outcome === 'item_bad' && response.status === 413) return { kind: 'too_large' };
   }
 
-  return null;
+  return { kind: 'not_found' };
+}
+
+export async function fetchOriginalForItem(
+  deps: FetchOriginalDeps,
+  input: FetchOriginalInput,
+): Promise<ConnectorFetchedOriginal | null> {
+  const res = await fetchOriginalForItemDetailed(deps, input);
+  return res.kind === 'ok' ? res.fetched : null;
 }

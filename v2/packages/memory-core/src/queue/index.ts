@@ -247,8 +247,15 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   let judgeWakeResolve: (() => void) | null = null;
   let judgeWakeQueued = false;
   let judgeIdle = false;
+  let mediaWakeResolve: (() => void) | null = null;
+  let mediaWakeQueued = false;
+  let mediaExtractIdle = false;
+  let extractFastInFlight = 0;
+  let extractMediaInFlight = 0;
+  const RESIDENT_LOOPS = 3; // number-ok: 3 resident loops (local, judge, media extract)
   let wakeTimer: ReturnType<typeof setTimeout> | undefined;
   let rearmSeq = 0;
+  let pendingWakeIfRetryDue = false;
   let extractWorkDir: OwnedDir | undefined;
   let startTask: Promise<void> | null = null;
   let stopPromise: Promise<void> | null = null;
@@ -299,9 +306,20 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     }
   };
 
+  const wakeMediaExtract = (): void => {
+    if (mediaWakeResolve) {
+      const fn = mediaWakeResolve;
+      mediaWakeResolve = null;
+      fn();
+    } else {
+      mediaWakeQueued = true;
+    }
+  };
+
   const wake = (): void => {
     wakeLocal();
     wakeJudge();
+    wakeMediaExtract();
   };
 
   function admit<T>(
@@ -318,7 +336,15 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     inFlight.add(task);
     const cleanup = (): void => {
       inFlight.delete(task);
-      if (notifySettle && settlePending && inFlight.size <= 2 && judgeIdle) wakeLocal(); // number-ok: 2 resident loops (local + judge)
+      if (
+        notifySettle &&
+        settlePending &&
+        inFlight.size <= RESIDENT_LOOPS &&
+        judgeIdle &&
+        mediaExtractIdle
+      ) {
+        wakeLocal();
+      }
     };
     void task.then(cleanup, cleanup);
     return task;
@@ -363,6 +389,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   }
 
   async function rearmWakeTimer(wakeIfRetryDue: boolean): Promise<void> {
+    if (wakeIfRetryDue || wakeTimer !== undefined) pendingWakeIfRetryDue = true;
     const admitted = admit(async (signal) => {
       rearmSeq += 1;
       const seq = rearmSeq;
@@ -373,12 +400,14 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       if (signal.aborted || state !== 'running') return;
       const [nextRetry] = await deps.store.listWorkFailures({ parked: false, limit: 1 });
       if (signal.aborted || seq !== rearmSeq || state !== 'running') return;
+      const allowDueRetryWake = pendingWakeIfRetryDue;
+      pendingWakeIfRetryDue = false;
       const now = nowMs();
       let shouldWake = false;
       let earliest: number | null = null;
       if (nextRetry) {
         if (nextRetry.next_attempt_at <= now) {
-          if (wakeIfRetryDue) shouldWake = true;
+          if (allowDueRetryWake) shouldWake = true;
         } else {
           earliest = nextRetry.next_attempt_at;
         }
@@ -639,6 +668,11 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     setStageInFlight: (stage, count) => {
       stageInFlight[stage] = count;
     },
+    setExtractLaneInFlight: (lane, count) => {
+      if (lane === 'fast') extractFastInFlight = count;
+      else extractMediaInFlight = count;
+      stageInFlight.extract = extractFastInFlight + extractMediaInFlight;
+    },
     recordCompleted,
     recordFailure,
     onPreempted: () => {
@@ -699,6 +733,45 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     judgeIdle = true;
   }
 
+  // Independent model-backed media extract loop (image/audio) so slow or memory-gated VLM/ASR
+  // calls never starve fast local CPU document extraction (PDF/OOXML/text), screen, or embed.
+  async function runMediaExtractLoop(signal: AbortSignal): Promise<void> {
+    const ctx = makeStageContext(signal);
+    while (!signal.aborted && state === 'running') {
+      mediaExtractIdle = false;
+      mediaWakeQueued = false;
+      try {
+        const pace = await pacing.current();
+        currentBatchLimit = pace.batchLimit;
+        currentPacingMode = pace.status.mode;
+        const worked = await runPrepareStage(ctx, 'media');
+        if (signal.aborted || state !== 'running') break;
+        if (worked) {
+          wakeLocal();
+          wakeJudge();
+          if (pace.pauseMs > 0 && !mediaWakeQueued) {
+            await sleepPaced(pace.pauseMs, signal);
+          }
+          continue;
+        }
+        if (mediaWakeQueued) continue;
+        mediaExtractIdle = true;
+        if (settlePending) wakeLocal();
+        await new Promise<void>((resolve) => {
+          mediaWakeResolve = resolve;
+        });
+      } catch (err) {
+        if (signal.aborted || state !== 'running') break;
+        console.error(
+          '[olympus-queue] media extract loop error:',
+          err instanceof Error ? err.message : String(err),
+        );
+        await sleepPaced(limits.LOCAL_MODEL_START_POLL_MS, signal);
+      }
+    }
+    mediaExtractIdle = true;
+  }
+
   async function runLocalLoop(signal: AbortSignal): Promise<void> {
     const ctx = makeStageContext(signal);
     while (!signal.aborted && state === 'running') {
@@ -709,7 +782,9 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
         let worked = false;
         for (const stageFn of localStageList) {
           if (signal.aborted || state !== 'running') break;
-          if (await stageFn(ctx)) {
+          const workedStage =
+            stageFn === runPrepareStage ? await runPrepareStage(ctx, 'fast') : await stageFn(ctx);
+          if (workedStage) {
             worked = true;
             if (stageFn === runScreenStage || stageFn === runPrepareStage) wakeJudge();
           }
@@ -721,8 +796,9 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
         if (worked || localWakeQueued) continue;
 
         const busy =
-          inFlight.size > 2 || // number-ok: 2 resident loops (local + judge)
+          inFlight.size > RESIDENT_LOOPS ||
           !judgeIdle ||
+          !mediaExtractIdle ||
           STAGES.some((s) => stageInFlight[s] > 0);
         if (!busy) {
           settlePending = false;
@@ -905,6 +981,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       if (accepting && state === 'running') {
         void admit((signal) => runLocalLoop(signal), false);
         void admit((signal) => runJudgeLoop(signal), false);
+        void admit((signal) => runMediaExtractLoop(signal), false);
         scheduleStatusRefresh();
       }
     },
@@ -915,6 +992,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       accepting = false;
       state = 'stopping';
       rearmSeq += 1;
+      pendingWakeIfRetryDue = false;
       if (wakeTimer !== undefined) {
         clearTimeout(wakeTimer);
         wakeTimer = undefined;
@@ -1005,7 +1083,10 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
         stages[stage] = { pending, in_flight: stageInFlight[stage], retrying, parked };
         totalPending += pending;
       }
-      const idleLoops = (localWakeResolve !== null ? 1 : 0) + (judgeWakeResolve !== null ? 1 : 0);
+      const idleLoops =
+        (localWakeResolve !== null ? 1 : 0) +
+        (judgeWakeResolve !== null ? 1 : 0) +
+        (mediaWakeResolve !== null ? 1 : 0);
       return {
         state,
         stages,

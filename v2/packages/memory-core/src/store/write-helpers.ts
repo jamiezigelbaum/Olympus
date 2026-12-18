@@ -66,7 +66,9 @@ export function computeBodyHash(
   fallback: string | null,
 ): string | null {
   if (inputHash !== undefined) return inputHash;
-  if (inputText !== undefined) return inputText !== null ? sha256Text(inputText) : null;
+  if (inputText !== undefined) {
+    return inputText !== null && inputText.trim().length > 0 ? sha256Text(inputText) : null;
+  }
   return fallback;
 }
 

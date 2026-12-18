@@ -468,6 +468,13 @@ export function createStoreEntities(
         };
       };
       const cols = `i.id, i.account_id, i.source, i.media_kind, i.body_hash, i.authored_at, i.saved_at${stage === 'extract' ? ', i.original' : ''}`;
+      const extractLane = stage === 'extract' ? opts.extract_lane : undefined;
+      const extractLanePred =
+        extractLane === 'fast'
+          ? "AND i.media_kind NOT IN ('image', 'audio')"
+          : extractLane === 'media'
+            ? "AND i.media_kind IN ('image', 'audio')"
+            : '';
       const out: PendingWorkItem[] = [];
       const seen = new Set<string>();
       if (opts.priority_item_ids?.length) {
@@ -500,8 +507,9 @@ export function createStoreEntities(
                 .prepare(
                   `SELECT ${cols} FROM work_owed w JOIN items i ON i.id = w.item_id
                    WHERE w.stage = ? AND w.item_id IN (${ph}) AND w.parked = 0 AND w.ready_at <= ?
+                     ${extractLanePred}
                    ORDER BY w.sort_ts DESC, w.item_id DESC LIMIT ?`,
-                  'queue_priority',
+                  extractLane ? `queue_priority_${extractLane}` : 'queue_priority',
                 )
                 .all<Record<string, unknown>>(limit, stage, ...pids, opts.now_ms, limit);
         for (const r of pRows) {
@@ -623,6 +631,30 @@ export function createStoreEntities(
             opts.now_ms,
             fetchLimit,
           );
+      } else if (stage === 'extract' && extractLane) {
+        rows = db
+          .prepare(
+            `WITH cand(item_id, sort_ts) AS (
+               SELECT item_id, sort_ts FROM (
+                 SELECT w.item_id, w.sort_ts
+                   FROM work_owed w INDEXED BY idx_work_owed_now
+                   JOIN items i ON i.id = w.item_id
+                  WHERE w.stage = 'extract' AND w.parked = 0 AND w.ready_at = 0
+                    ${extractLanePred}
+                  ORDER BY w.sort_ts DESC, w.item_id DESC LIMIT ?
+               )
+               UNION ALL
+               SELECT w.item_id, w.sort_ts
+                 FROM work_owed w INDEXED BY idx_work_owed_retry
+                 JOIN items i ON i.id = w.item_id
+                WHERE w.stage = 'extract' AND w.parked = 0 AND w.ready_at > 0 AND w.ready_at <= ?
+                  ${extractLanePred}
+             )
+             SELECT ${cols} FROM cand JOIN items i ON i.id = cand.item_id
+             ORDER BY cand.sort_ts DESC, cand.item_id DESC LIMIT ?`,
+            `queue_extract_${extractLane}`,
+          )
+          .all<Record<string, unknown>>(fetchLimit, fetchLimit, opts.now_ms, fetchLimit);
       } else {
         rows = db
           .prepare(

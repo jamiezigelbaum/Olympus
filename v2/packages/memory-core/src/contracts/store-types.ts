@@ -537,6 +537,7 @@ export type ApplyOwnerRuleChangeResult =
   | { readonly status: 'not_found' };
 
 export type JudgeWorkLane = 'short' | 'long';
+export type ExtractWorkLane = 'fast' | 'media';
 
 export const JUDGE_SHORT_ITEM_MAX_CHARS = 2_000; // number-ok: short single-window item threshold for judge lane & batching
 
@@ -554,6 +555,7 @@ export interface NextPendingWorkOptions {
   readonly account_id?: string;
   readonly conversation_id?: string;
   readonly lane?: JudgeWorkLane;
+  readonly extract_lane?: ExtractWorkLane;
 }
 
 export interface PendingWorkItem {

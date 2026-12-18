@@ -29,8 +29,15 @@ import {
 } from '../types.ts';
 import { endItem, resolveChunkMediaPaths, runLiveItemStatement } from './chunks.ts';
 import type { SqliteDatabase } from './driver.ts';
-import { assertClosedCode, hashItemId, originalKindFromRaw } from './helpers.ts';
+import {
+  assertClosedCode,
+  hashItemId,
+  originalKindFromRaw,
+  parseJsonObject,
+  serializeItemOriginal,
+} from './helpers.ts';
 import type { SingleItemRuleInput } from './rule-resolver.ts';
+import { ITEM_SUBTREE_CTE } from './rules.ts';
 import {
   applyItemChunks,
   computeBodyHash,
@@ -92,6 +99,37 @@ const INSERT_SKELETON_SQL =
   'message_kind, sender_identity_id, authored_at, saved_at, saved_at_estimated, updated_at, ' +
   'superseded_by, extract_status' +
   ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'skipped')";
+
+const BINARY_EXTRACT_KINDS = new Set(['document', 'image', 'audio', 'video']);
+const BINARY_VERSION_META_KEYS = [
+  'rev',
+  'content_hash',
+  'md5Checksum',
+  'headRevisionId',
+  'mtime_ms',
+  'modifiedTime',
+  'size_bytes',
+] as const;
+
+function hasBinaryRevisionChanged(existing: DbItemRow, input: UpsertItemInput): boolean {
+  if (input.original !== undefined && input.original !== null && existing.original != null) {
+    if (serializeItemOriginal(input.original) !== existing.original) return true;
+  }
+  if (
+    input.metadata_json &&
+    existing.metadata_json &&
+    input.metadata_json !== existing.metadata_json
+  ) {
+    const prevMeta = parseJsonObject(existing.metadata_json);
+    const nextMeta = parseJsonObject(input.metadata_json);
+    for (const key of BINARY_VERSION_META_KEYS) {
+      const a = prevMeta[key];
+      const b = nextMeta[key];
+      if (a !== undefined && b !== undefined && a !== b) return true;
+    }
+  }
+  return false;
+}
 
 interface ItemRelationsInput {
   readonly db: SqliteDatabase;
@@ -297,12 +335,34 @@ function writeItemContent(
 
   if (status === 'deleted') {
     insertSkeletonIfNew();
-    const hadChunks = endItem(db, {
+    const deletedAt = u?.deleted_at ?? now;
+    let hadChunks = endItem(db, {
       kind: 'deleted',
       itemId,
-      deletedAt: u?.deleted_at ?? now,
+      deletedAt,
       now,
     });
+    const descendants = db
+      .prepare(
+        `${ITEM_SUBTREE_CTE}
+         SELECT i.id FROM item_sub d
+         JOIN items i ON i.id = d.id
+         WHERE i.id != ? AND i.status = 'live'`,
+        'write_delete_descendants',
+      )
+      .all<{ id: string }>(limits.LIST_MAX_LIMIT, itemId, itemId);
+    for (const child of descendants) {
+      if (
+        endItem(db, {
+          kind: 'deleted',
+          itemId: child.id,
+          deletedAt,
+          now,
+        })
+      ) {
+        hadChunks = true;
+      }
+    }
     return finish(
       endedReceipt(itemId, LEVEL_SECURE, 'pending', inh.savedAt, {
         created: !ex,
@@ -313,7 +373,35 @@ function writeItemContent(
 
   const rawTitle = pick(u?.title, effectiveEx?.title ?? null);
   const rawMeta = u?.metadata_json ?? effectiveEx?.metadata_json ?? '{}';
-  const candBody = pick(cmd.input.body_text, effectiveEx?.body_text ?? null);
+  const isBinaryItem = Boolean(
+    effectiveEx &&
+      (effectiveEx.original != null ||
+        u?.original != null ||
+        effectiveEx.extract_model != null ||
+        BINARY_EXTRACT_KINDS.has(effectiveEx.media_kind)),
+  );
+  const binaryContentChanged =
+    !isExt &&
+    !isImp &&
+    effectiveEx !== undefined &&
+    u !== undefined &&
+    isBinaryItem &&
+    u.body_text == null &&
+    hasBinaryRevisionChanged(effectiveEx, u);
+  const preserveExtractedBody =
+    !isExt &&
+    !isImp &&
+    effectiveEx !== undefined &&
+    effectiveEx.extract_status === 'ready' &&
+    effectiveEx.body_text !== null &&
+    u?.body_text === null &&
+    isBinaryItem &&
+    !binaryContentChanged;
+  const candBody = binaryContentChanged
+    ? null
+    : preserveExtractedBody
+      ? effectiveEx.body_text
+      : pick(cmd.input.body_text, effectiveEx?.body_text ?? null);
   const gainedOriginal =
     !isExt &&
     !isImp &&
@@ -333,12 +421,19 @@ function writeItemContent(
     candBody !== null &&
     u?.extract_status === 'ready';
   const keepExtract =
-    !isExt && !isImp && effectiveEx !== undefined && !gainedOriginal && !gainedBody;
+    !isExt &&
+    !isImp &&
+    effectiveEx !== undefined &&
+    !gainedOriginal &&
+    !gainedBody &&
+    !binaryContentChanged;
   const extractStatus: ExtractStatus = isExt
     ? cmd.input.extract_status
-    : keepExtract
-      ? effectiveEx.extract_status
-      : (u?.extract_status ?? 'pending');
+    : binaryContentChanged
+      ? 'pending'
+      : keepExtract
+        ? effectiveEx.extract_status
+        : (u?.extract_status ?? 'pending');
   const extractPartial = isExt
     ? cmd.input.extract_partial !== undefined
       ? cmd.input.extract_partial
@@ -347,31 +442,46 @@ function writeItemContent(
       : ex!.extract_partial
     : keepExtract
       ? effectiveEx.extract_partial
-      : u?.extract_partial
-        ? 1
-        : 0;
+      : binaryContentChanged
+        ? 0
+        : u?.extract_partial
+          ? 1
+          : 0;
   const extractModel = isExt
     ? pick(cmd.input.extract_model, ex!.extract_model)
     : keepExtract
       ? effectiveEx.extract_model
-      : (u?.extract_model ?? null);
+      : binaryContentChanged
+        ? null
+        : (u?.extract_model ?? null);
   const rawExtractError = isExt
     ? pick(cmd.input.extract_error, ex!.extract_error)
     : keepExtract
       ? effectiveEx.extract_error
-      : gainedOriginal || gainedBody
+      : gainedOriginal || gainedBody || binaryContentChanged
         ? null
         : (u?.extract_error ?? null);
   // Prevent silent `<none>` skips on live non-Secret items: every skip carries an explicit reason.
   const extractError =
     extractStatus === 'skipped' && rawExtractError === null ? 'no_file' : rawExtractError;
 
+  const effectiveBodyInput = binaryContentChanged
+    ? null
+    : preserveExtractedBody
+      ? undefined
+      : cmd.input.body_text;
   const bodyHash = computeBodyHash(
     cmd.input.body_hash,
-    cmd.input.body_text,
+    effectiveBodyInput,
     effectiveEx?.body_hash ?? null,
   );
   const bodyChanged = effectiveEx ? effectiveEx.body_hash !== bodyHash : bodyHash !== null;
+  if (binaryContentChanged) {
+    db.prepare(
+      "DELETE FROM work_failures WHERE item_id = ? AND stage = 'extract'",
+      'write_clear_extract_wf_on_edit',
+    ).run(itemId);
+  }
 
   const foldersSpec: SingleItemRuleInput['folders'] =
     inh.followsFolders && parent

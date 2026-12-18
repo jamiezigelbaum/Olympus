@@ -4,14 +4,19 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { accountOriginalPath } from '../account-files.ts';
-import { fetchOriginalForItem } from '../connectors/fetch-original.ts';
+import { fetchOriginalForItemDetailed } from '../connectors/fetch-original.ts';
 import { createConnectorHttp } from '../connectors/http.ts';
 import { orderByParent } from '../connectors/ingest.ts';
 import { walkPathUnderDataDir } from '../layout-walk.ts';
-import type { ItemOriginal, RecordExtractResultInput, ScopedItem } from '../contracts/store.ts';
+import type {
+  ExtractWorkLane,
+  ItemOriginal,
+  RecordExtractResultInput,
+  ScopedItem,
+} from '../contracts/store.ts';
 import { type OwnedDir, OwnedDirError, openOwnedDir } from '../owned-dir.ts';
 import { EXTRACT_ERROR_CODES, type ExtractErrorCode, type WorkFailureCode } from '../types.ts';
-import { handleStageErr, type StageContext, withStageFlight } from './stages.ts';
+import { handleStageErr, type StageContext } from './stages.ts';
 
 const OWNER_FILE_MODE = 0o600; // number-ok: POSIX owner-only file permissions
 const EXTRACT_WORK_DIR = 'extract-work';
@@ -173,13 +178,17 @@ async function resolveExtractFile(
       item.parent_item_id !== null
         ? ((await ctx.store.getItem(ctx.elevatedScope, item.parent_item_id))?.external_id ?? null)
         : null;
-    const fetched = await fetchOriginalForItem(
+    const boundedLimits = {
+      ...ctx.limits,
+      CONNECTOR_HTTP_MAX_RETRIES: Math.min(1, ctx.limits.CONNECTOR_HTTP_MAX_RETRIES), // number-ok: keep extract retry loop bounded; queue backoff handles retries
+    };
+    const fetchRes = await fetchOriginalForItemDetailed(
       {
         store: ctx.store,
         credentials: ctx.credentialStore,
         connectorRegistry: ctx.connectorRegistry,
         connectorsBySource: ctx.connectorsBySource!,
-        limits: ctx.limits,
+        limits: boundedLimits,
         dataDir: ctx.dataDir,
         helpers: ctx.helpers,
         spendGuard: ctx.spendGuard,
@@ -193,7 +202,12 @@ async function resolveExtractFile(
       },
     );
     if (ctx.signal.aborted) return { kind: 'retry', code: 'cancelled' };
-    if (!fetched) return { kind: 'retry', code: 'original_missing' };
+    if (fetchRes.kind === 'too_large') return { kind: 'skip', reason: 'too_large' };
+    if (fetchRes.kind === 'transient' || fetchRes.kind === 'auth_expired') {
+      return { kind: 'retry', code: 'original_unreadable' };
+    }
+    if (fetchRes.kind !== 'ok') return { kind: 'retry', code: 'original_missing' };
+    const { fetched } = fetchRes;
     if (fetched.bytes.byteLength > ctx.limits.EXTRACT_MAX_FILE_BYTES) {
       return { kind: 'skip', reason: 'too_large' };
     }
@@ -247,7 +261,10 @@ async function resolveExtractFile(
     auth: descriptor.auth,
     httpSpec: descriptor.http,
     credentialStore: ctx.credentialStore,
-    limits: ctx.limits,
+    limits: {
+      ...ctx.limits,
+      CONNECTOR_HTTP_MAX_RETRIES: Math.min(1, ctx.limits.CONNECTOR_HTTP_MAX_RETRIES), // number-ok: avoid 450s loop stalls; queue backoff handles retries
+    },
     signal: ctx.signal,
     nowMs: ctx.nowMs,
     maxBytes: ctx.limits.EXTRACT_MAX_FILE_BYTES,
@@ -352,12 +369,15 @@ async function processExtractFile(
   await skipExtract(ctx, item.id, 'unsupported');
 }
 
-const EXTRACT_BATCH_MAX_ITEMS = 2; // number-ok: keeps extract turns short so judge/embed interleave smoothly
+const EXTRACT_FAST_BATCH_MAX_ITEMS = 4; // number-ok: fast local CPU extractors (PDF/OOXML/text) drain quickly without blocking screen/embed
+const EXTRACT_MEDIA_BATCH_MAX_ITEMS = 1; // number-ok: slow model-backed media extraction (see/transcribe) yields promptly after each item
 
-export async function runPrepareStage(ctx: StageContext): Promise<boolean> {
+export async function runPrepareStage(ctx: StageContext, lane?: ExtractWorkLane): Promise<boolean> {
+  const maxBatch = lane === 'media' ? EXTRACT_MEDIA_BATCH_MAX_ITEMS : EXTRACT_FAST_BATCH_MAX_ITEMS;
   const pending = await ctx.store.nextPendingWork('extract', {
-    limit: Math.min(ctx.limits.JUDGE_BATCH_SIZE, EXTRACT_BATCH_MAX_ITEMS),
+    limit: Math.min(ctx.limits.JUDGE_BATCH_SIZE, maxBatch),
     now_ms: ctx.nowMs(),
+    ...(lane ? { extract_lane: lane } : {}),
   });
   if (pending.length === 0) return false;
   const originalsById = new Map<string, ItemOriginal | undefined>(
@@ -372,7 +392,15 @@ export async function runPrepareStage(ctx: StageContext): Promise<boolean> {
     (i) => i.parent_item_id,
   );
   if (items.length === 0) return false;
-  return withStageFlight(ctx, 'extract', items.length, async () => {
+  const setFlight = (count: number) => {
+    if (lane && ctx.setExtractLaneInFlight) {
+      ctx.setExtractLaneInFlight(lane, count);
+    } else {
+      ctx.setStageInFlight('extract', count);
+    }
+  };
+  setFlight(items.length);
+  try {
     for (const item of items) {
       const itemStarted = ctx.nowMs();
       if (ctx.signal.aborted || item.status !== 'live' || item.extract_status !== 'pending') {
@@ -419,5 +447,8 @@ export async function runPrepareStage(ctx: StageContext): Promise<boolean> {
         await handleStageErr(ctx, 'extract', [item.id], err);
       }
     }
-  });
+  } finally {
+    setFlight(0);
+  }
+  return true;
 }

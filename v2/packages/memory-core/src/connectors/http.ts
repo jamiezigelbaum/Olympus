@@ -10,7 +10,7 @@ import {
 } from '../contracts/connector.ts';
 import type { CredentialStore } from '../contracts/credential-store.ts';
 import type { Limits } from '../limits.ts';
-import { apiKeyCredentialKey, oauthAccessKey, refreshOAuth2Token } from './oauth.ts';
+import { apiKeyCredentialKey, oauthAccessKey, refreshOAuth2TokenDetailed } from './oauth.ts';
 
 export interface ConnectorHttpDeps {
   readonly accountId: string;
@@ -205,17 +205,47 @@ export function createConnectorHttpDetailed(
     }
     if (!checked.signed) return { ok: true, url: url.href, headers, signed: false };
     const rec = await deps.credentialStore.get(oauthAccessKey(deps.accountId));
-    const fresh =
+    let fresh: string | null = null;
+    if (
       rec &&
       rec.secret !== failedToken &&
       (rec.metadata?.expires_at === undefined || rec.metadata.expires_at > deps.nowMs())
-        ? rec.secret
-        : await refreshOAuth2Token(deps.auth, deps.credentialStore, deps.accountId, {
-            limits: deps.limits,
-            nowMs: deps.nowMs,
-            failedToken,
-            signal: deps.signal,
-          });
+    ) {
+      fresh = rec.secret;
+    } else {
+      const refreshedRes = await refreshOAuth2TokenDetailed(
+        deps.auth,
+        deps.credentialStore,
+        deps.accountId,
+        {
+          limits: deps.limits,
+          nowMs: deps.nowMs,
+          failedToken,
+          signal: deps.signal,
+        },
+      );
+      if (refreshedRes.kind === 'ok') {
+        fresh = refreshedRes.token;
+      } else if (refreshedRes.kind === 'transient') {
+        if (refreshedRes.status === 429) {
+          return {
+            ok: false,
+            response: {
+              outcome: 'rate_limited',
+              status: 429,
+              retryAfterMs: refreshedRes.retryAfterMs ?? null,
+              message: refreshedRes.message,
+            },
+          };
+        }
+        return {
+          ok: false,
+          response: transientErr(refreshedRes.status, refreshedRes.message),
+        };
+      } else {
+        return authFail('OAuth expired');
+      }
+    }
     if (!fresh) return authFail('OAuth expired');
     headers.authorization = `Bearer ${fresh}`;
     return { ok: true, url: url.href, headers, signed: true, token: fresh };
@@ -264,11 +294,36 @@ export function createConnectorHttpDetailed(
         attempt -= 1;
         continue;
       }
-      if (res.status === 401 || res.status === 403) {
+      if (res.status === 401) {
         return plainExec({
           outcome: 'auth_expired',
           status: res.status,
           message: 'Authentication expired',
+        });
+      }
+      if (res.status === 403) {
+        let snippet = '';
+        try {
+          snippet = (await res.text()).slice(0, 4_096); // number-ok: bounded 403 reason probe
+        } catch {
+          // Ignore unread error body.
+        }
+        if (/rateLimitExceeded|userRateLimitExceeded|quotaExceeded|rate_limit/i.test(snippet)) {
+          return plainExec({
+            outcome: 'rate_limited',
+            status: 403,
+            retryAfterMs: parseRetryAfterMs(
+              res.headers.get('retry-after'),
+              deps.nowMs(),
+              res.headers.get('x-rate-limit-reset'),
+            ),
+            message: 'Rate limited (403)',
+          });
+        }
+        return plainExec({
+          outcome: 'item_bad',
+          status: 403,
+          message: 'Request forbidden (403)',
         });
       }
       if (res.status === 429) {
@@ -291,10 +346,21 @@ export function createConnectorHttpDetailed(
         return plainExec(transientErr(res.status, `Upstream error (${res.status})`));
       }
       if (res.status >= 400) {
+        let extra = '';
+        if (res.status === 409) {
+          try {
+            const snippet = (await res.text()).slice(0, 2_048); // number-ok: bounded 409 reason probe (e.g. cursor reset)
+            const lower = snippet.toLowerCase();
+            if (lower.includes('reset')) extra = ': reset';
+            else if (lower.includes('not_found')) extra = ': not_found';
+          } catch {
+            // Ignore unread error body.
+          }
+        }
         return plainExec({
           outcome: 'item_bad',
           status: res.status,
-          message: `Request rejected (${res.status})`,
+          message: `Request rejected (${res.status})${extra}`,
         });
       }
       try {
@@ -327,7 +393,10 @@ export function createConnectorHttpDetailed(
             oversizedSuccess: res.status >= 200 && res.status < 300,
           };
         }
-        if (attempt < deps.limits.CONNECTOR_HTTP_MAX_RETRIES && !outer.aborted) continue;
+        if (attempt < deps.limits.CONNECTOR_HTTP_MAX_RETRIES && !outer.aborted) {
+          await sleepAbortable(backoff, outer);
+          continue;
+        }
         return plainExec(
           transientErr(res.status, err instanceof Error ? err.message : 'Stream stalled'),
         );

@@ -10,7 +10,7 @@ import type { CredentialStore } from '../contracts/credential-store.ts';
 import type { Extractor } from '../contracts/extractor.ts';
 import { isModelCallError, type ModelRouter } from '../contracts/model-provider.ts';
 import type { SortStage, SortStageItem } from '../contracts/sort-stage.ts';
-import type { ScopedItem, Store, UpsertChunkInput } from '../contracts/store.ts';
+import type { ExtractWorkLane, ScopedItem, Store, UpsertChunkInput } from '../contracts/store.ts';
 import { JUDGE_SHORT_ITEM_MAX_CHARS } from '../contracts/store-types.ts';
 import type { Limits } from '../limits.ts';
 import type { OwnedDir } from '../owned-dir.ts';
@@ -36,6 +36,7 @@ export interface StageContext {
   readonly supervisor: WorkerSupervisor;
   readonly signal: AbortSignal;
   readonly setStageInFlight: (stage: WorkStage, count: number) => void;
+  readonly setExtractLaneInFlight?: (lane: ExtractWorkLane, count: number) => void;
   readonly recordCompleted?: (stage: WorkStage, count: number, durationMs: number) => void;
   readonly recordFailure: (itemId: string, stage: WorkStage, err: unknown) => Promise<void>;
   readonly onPreempted: () => void;
@@ -313,7 +314,16 @@ export async function runEmbedStage(ctx: StageContext): Promise<boolean> {
           }
           for (const it of items) {
             if (!draftMembers.has(it.item_id)) {
-              await ctx.recordFailure(it.item_id, 'embed', 'internal');
+              if (it.body_text.trim().length === 0) {
+                await ctx.store.recordExtractResult({
+                  item_id: it.item_id,
+                  extract_status: 'skipped',
+                  extract_error: 'empty',
+                  body_text: null,
+                });
+              } else {
+                await ctx.recordFailure(it.item_id, 'embed', 'internal');
+              }
             }
           }
           for (const [anchorId, anchorDrafts] of byAnchor) {

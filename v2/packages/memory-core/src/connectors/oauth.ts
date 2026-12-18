@@ -125,6 +125,23 @@ export async function beginOAuth2(auth: OAuth2Spec, opts: BeginOAuth2Options) {
   return { authorizeUrl: url.toString(), state, codeVerifier, clientId, clientSecret };
 }
 
+type TokenExchangeResult =
+  | { readonly kind: 'ok'; readonly payload: TokenPayload }
+  | { readonly kind: 'auth_expired' }
+  | {
+      readonly kind: 'transient';
+      readonly status: number | null;
+      readonly retryAfterMs?: number;
+      readonly message: string;
+    };
+
+const PERMANENT_OAUTH_ERRORS = new Set([
+  'invalid_grant',
+  'invalid_client',
+  'unauthorized_client',
+  'access_denied',
+]);
+
 async function exchangeToken(
   auth: OAuth2Spec,
   params: URLSearchParams,
@@ -134,7 +151,7 @@ async function exchangeToken(
     readonly stallMs: number;
     readonly signal?: AbortSignal;
   },
-): Promise<TokenPayload | null> {
+): Promise<TokenExchangeResult> {
   const headers: Record<string, string> = {
     'content-type': 'application/x-www-form-urlencoded',
     accept: 'application/json',
@@ -145,13 +162,61 @@ async function exchangeToken(
   } else if (auth.clientAuth === 'body' && opts.clientSecret) {
     params.set('client_secret', opts.clientSecret);
   }
-  const res = await sendOAuthRequest(auth.tokenUrl, {
-    headers,
-    body: params.toString(),
-    stallMs: opts.stallMs,
-    signal: opts.signal,
-  });
-  return res.ok ? ((await res.json()) as TokenPayload) : null;
+  let res: Response;
+  try {
+    res = await sendOAuthRequest(auth.tokenUrl, {
+      headers,
+      body: params.toString(),
+      stallMs: opts.stallMs,
+      signal: opts.signal,
+    });
+  } catch (err) {
+    return {
+      kind: 'transient',
+      status: null,
+      message: err instanceof Error ? err.message : 'OAuth token network error',
+    };
+  }
+  if (res.ok) {
+    try {
+      return { kind: 'ok', payload: (await res.json()) as TokenPayload };
+    } catch {
+      return { kind: 'transient', status: res.status, message: 'Invalid OAuth token response' };
+    }
+  }
+  let errCode = '';
+  try {
+    const body = (await res.text()).slice(0, 2_048); // number-ok: bounded OAuth error body probe
+    const parsed = JSON.parse(body) as { error?: unknown } | null;
+    if (typeof parsed?.error === 'string') errCode = parsed.error.trim().toLowerCase();
+  } catch {
+    // Ignore non-JSON error body.
+  }
+  if (res.status === 429) {
+    const ra = res.headers.get('retry-after');
+    const sec = ra && /^\d+$/.test(ra.trim()) ? Number(ra.trim()) * 1_000 : undefined;
+    return {
+      kind: 'transient',
+      status: 429,
+      ...(sec !== undefined ? { retryAfterMs: sec } : {}),
+      message: 'OAuth token rate limited',
+    };
+  }
+  if (res.status >= 500) {
+    return {
+      kind: 'transient',
+      status: res.status,
+      message: `OAuth token server error (${res.status})`,
+    };
+  }
+  if (res.status === 401 || PERMANENT_OAUTH_ERRORS.has(errCode)) {
+    return { kind: 'auth_expired' };
+  }
+  return {
+    kind: 'transient',
+    status: res.status,
+    message: `OAuth token refresh rejected (${res.status})`,
+  };
 }
 
 async function persistTokens(
@@ -202,12 +267,13 @@ export async function completeOAuth2(
       redirect_uri: input.redirectUri,
       ...(input.codeVerifier ? { code_verifier: input.codeVerifier } : {}),
     });
-    const payload = await exchangeToken(auth, params, {
+    const exchanged = await exchangeToken(auth, params, {
       clientId: input.clientId,
       clientSecret: input.clientSecret,
       stallMs: input.limits.CONNECTOR_HTTP_STALL_MS,
     });
-    if (!payload) throw new Error('OAuth code exchange failed');
+    if (exchanged.kind !== 'ok') throw new Error('OAuth code exchange failed');
+    const payload = exchanged.payload;
     const meta: CredentialMetadata = {
       account_id: accountId,
       client_id: input.clientId,
@@ -216,6 +282,61 @@ export async function completeOAuth2(
     if (input.clientSecret)
       await store.set(oauthClientSecretKey(accountId), input.clientSecret, meta);
     await persistTokens(store, accountId, payload, (input.nowMs ?? Date.now)(), meta);
+  });
+}
+
+export type OAuth2RefreshResult =
+  | { readonly kind: 'ok'; readonly token: string }
+  | { readonly kind: 'auth_expired' }
+  | {
+      readonly kind: 'transient';
+      readonly status: number | null;
+      readonly retryAfterMs?: number;
+      readonly message: string;
+    };
+
+export async function refreshOAuth2TokenDetailed(
+  auth: OAuth2Spec,
+  store: CredentialStore,
+  accountId: string,
+  opts: {
+    readonly limits: Limits;
+    readonly nowMs: () => number;
+    readonly failedToken?: string;
+    readonly signal?: AbortSignal;
+  },
+): Promise<OAuth2RefreshResult> {
+  return store.withRefreshLock(accountId, async () => {
+    const cur = await store.get(oauthAccessKey(accountId));
+    if (
+      cur &&
+      cur.secret !== opts.failedToken &&
+      (cur.metadata?.expires_at === undefined || cur.metadata.expires_at > opts.nowMs())
+    ) {
+      return { kind: 'ok', token: cur.secret };
+    }
+    const refresh = await store.get(oauthRefreshKey(accountId));
+    if (!refresh) return { kind: 'auth_expired' };
+    const secretRec =
+      auth.clientAuth === 'none' ? null : await store.get(oauthClientSecretKey(accountId));
+    const clientId = refresh.metadata?.client_id ?? cur?.metadata?.client_id;
+    const exchanged = await exchangeToken(
+      auth,
+      new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refresh.secret }),
+      {
+        clientId,
+        clientSecret: secretRec?.secret,
+        stallMs: opts.limits.CONNECTOR_HTTP_STALL_MS,
+        signal: opts.signal,
+      },
+    );
+    if (exchanged.kind !== 'ok') return exchanged;
+    if (!exchanged.payload.access_token) return { kind: 'auth_expired' };
+    const token = await persistTokens(store, accountId, exchanged.payload, opts.nowMs(), {
+      client_id: clientId,
+      provenance: refresh.metadata?.provenance ?? cur?.metadata?.provenance,
+    });
+    return { kind: 'ok', token };
   });
 }
 
@@ -230,36 +351,8 @@ export async function refreshOAuth2Token(
     readonly signal?: AbortSignal;
   },
 ): Promise<string | null> {
-  return store.withRefreshLock(accountId, async () => {
-    const cur = await store.get(oauthAccessKey(accountId));
-    if (
-      cur &&
-      cur.secret !== opts.failedToken &&
-      (cur.metadata?.expires_at === undefined || cur.metadata.expires_at > opts.nowMs())
-    ) {
-      return cur.secret;
-    }
-    const refresh = await store.get(oauthRefreshKey(accountId));
-    if (!refresh) return null;
-    const secretRec =
-      auth.clientAuth === 'none' ? null : await store.get(oauthClientSecretKey(accountId));
-    const clientId = refresh.metadata?.client_id ?? cur?.metadata?.client_id;
-    const payload = await exchangeToken(
-      auth,
-      new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refresh.secret }),
-      {
-        clientId,
-        clientSecret: secretRec?.secret,
-        stallMs: opts.limits.CONNECTOR_HTTP_STALL_MS,
-        signal: opts.signal,
-      },
-    );
-    if (!payload?.access_token) return null;
-    return persistTokens(store, accountId, payload, opts.nowMs(), {
-      client_id: clientId,
-      provenance: refresh.metadata?.provenance ?? cur?.metadata?.provenance,
-    });
-  });
+  const res = await refreshOAuth2TokenDetailed(auth, store, accountId, opts);
+  return res.kind === 'ok' ? res.token : null;
 }
 
 export type OAuth2RevocationResult = 'confirmed' | 'not_confirmed';

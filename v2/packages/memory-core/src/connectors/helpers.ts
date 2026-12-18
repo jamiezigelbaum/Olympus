@@ -263,12 +263,28 @@ export function createHelperSupervisor(opts: {
     slots.set(accountId, slot);
     const child = spawnHelperProcess(spec.program, action.args, rootReal, env);
     slot.child = child;
+    const launchedAt = Date.now();
+    // Always drain stdout/stderr pipes on long-running capture daemons so kernel 64 KiB
+    // pipe buffers can never deadlock the helper process.
+    child.stdout?.resume();
+    let stderrTail = '';
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      const s = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      stderrTail = (stderrTail + s).slice(-1_024); // number-ok: bounded stderr tail for crash diagnostics
+    });
     const onEnd = (): void => {
       if (slot.child !== child) return;
       slot.child = null;
       if (closed || slot.stopping) return;
-      const nextAttempts = slot.attempts + 1;
+      const healthyUptimeMs = opts.limits.WORK_RETRY_BASE_MS * 2; // number-ok: reset backoff counter after sustained uptime
+      const baseAttempts = Date.now() - launchedAt >= healthyUptimeMs ? 0 : slot.attempts;
+      const nextAttempts = baseAttempts + 1;
       slot.attempts = nextAttempts;
+      if (stderrTail.trim()) {
+        console.error(
+          `[olympus-helper] capture "${spec.program}" exited (attempt ${nextAttempts}): ${stderrTail.trim()}`,
+        );
+      }
       if (nextAttempts >= opts.limits.WORK_MAX_ATTEMPTS) {
         slot.status = 'parked';
         return;
