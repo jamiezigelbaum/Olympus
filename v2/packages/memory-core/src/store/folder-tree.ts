@@ -277,11 +277,19 @@ function loadAccountTree(db: SqliteDatabase, accountId: string): CachedAccountTr
 
 export function readFolderTreeLevel(
   db: SqliteDatabase,
-  _limits: Limits,
+  limits: Limits,
   scope: ReadScope,
   input: FolderTreeLevelInput,
 ): FolderTreeLevel {
   assertMintedReadScope(scope);
+  return readFolderTreeLevelInternal(db, limits, input);
+}
+
+export function readFolderTreeLevelInternal(
+  db: SqliteDatabase,
+  _limits: Limits,
+  input: FolderTreeLevelInput,
+): FolderTreeLevel {
   const accountId = input.account_id.trim();
   const targetParentId = input.parent_folder_id?.trim() || null;
   const limit = Math.max(

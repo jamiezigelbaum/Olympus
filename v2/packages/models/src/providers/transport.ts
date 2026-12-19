@@ -273,6 +273,10 @@ export function createTransportProvider(
       const headers: Record<string, string> = adapter.apiKey
         ? { Authorization: `Bearer ${adapter.apiKey}` }
         : {};
+      if (adapter.descriptor.providerId === 'server') {
+        // Avoid reusing stale keep-alive sockets across loopback SSH tunnels (ECONNRESET on idle peer close).
+        headers.Connection = 'close';
+      }
       const res = await (adapter.fetchImpl ?? fetch)(url, {
         method: plan.method,
         headers,
@@ -403,6 +407,10 @@ export function createTransportProvider(
       const headers: Record<string, string> = ep.apiKey
         ? { Authorization: `Bearer ${ep.apiKey}` }
         : {};
+      if (adapter.descriptor.providerId === 'server') {
+        // Avoid reusing stale keep-alive sockets across loopback SSH tunnels (ECONNRESET on idle peer close).
+        headers.Connection = 'close';
+      }
       let body: string | FormData;
       if (step.payload.kind === 'json') {
         headers['Content-Type'] = 'application/json';

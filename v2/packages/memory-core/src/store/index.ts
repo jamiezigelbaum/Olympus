@@ -14,6 +14,7 @@ import { deleteSourceDataTx, snapshotStoreTo } from './lifecycle.ts';
 import { readSchemaVersion, runMigrations } from './migrate.ts';
 import { pruneFilteredItemsTx } from './prune.ts';
 import { createStoreReaders } from './reads.ts';
+import { createReadWorkerPool, type ReadWorkerPool } from './read-worker-pool.ts';
 import { applyOwnerRuleChangeTx, evaluateOwnerRuleChange } from './rule-changes.ts';
 import {
   applyDeleteOwnerRule,
@@ -103,18 +104,58 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
 
   const entities = createStoreEntities(db, limits, after, readonly);
   const writers = createItemWriters(db, dataDir, limits, secretScreen, after);
+  const readPool: ReadWorkerPool | null =
+    !readonly && (deps.readWorkerPoolSize ?? 0) > 0
+      ? createReadWorkerPool({
+          dbPath,
+          limits,
+          size: deps.readWorkerPoolSize!,
+          onSlowSql: deps.onSlowSql,
+        })
+      : null;
+
+  const offloadedReaders: Partial<Store> = readPool
+    ? {
+        listItems: (scope, query) => readPool.call('listItems', scope, [query]),
+        countItems: (scope, filter, groupBy, options) =>
+          readPool.call('countItems', scope, [filter, groupBy, options]),
+        listConversations: (scope, query) => readPool.call('listConversations', scope, [query]),
+        listFolders: (scope, query) => readPool.call('listFolders', scope, [query]),
+        searchFts: (scope, query) => readPool.call('searchFts', scope, [query]),
+        searchVectors: (scope, query) => {
+          const { signal, ...wireQuery } = query;
+          return readPool.call('searchVectors', scope, [wireQuery], signal);
+        },
+        searchTitles: (scope, query) => readPool.call('searchTitles', scope, [query]),
+        countSearchMatches: (scope, query) => readPool.call('countSearchMatches', scope, [query]),
+        searchNames: (scope, query, limit, kinds) =>
+          readPool.call('searchNames', scope, [query, limit, kinds]),
+        getCoverageStats: (scope, filter) => readPool.call('getCoverageStats', scope, [filter]),
+        getIngestionAudit: (scope) => readPool.call('getIngestionAudit', scope, []),
+        getFolderTreeLevel: (scope, input) => readPool.call('getFolderTreeLevel', scope, [input]),
+      }
+    : {};
 
   const storeImpl: Store = {
     ...readers,
     ...entities,
     ...writers,
+    ...offloadedReaders,
     upsertAccount: guardWrite(entities.upsertAccount),
     updateAccountHealth: guardWrite(entities.updateAccountHealth),
     renameAccount: guardWrite(entities.renameAccount),
     upsertConversation: guardWrite(entities.upsertConversation),
     upsertConversationParticipants: guardWrite(entities.upsertConversationParticipants),
-    upsertFolder: guardWrite(entities.upsertFolder),
-    setFolderSyncMode: guardWrite(entities.setFolderSyncMode),
+    upsertFolder: guardWrite(async (input) => {
+      const folder = await entities.upsertFolder(input);
+      readPool?.invalidateFolderTree(folder.account_id);
+      return folder;
+    }),
+    setFolderSyncMode: guardWrite(async (folderId, syncMode) => {
+      const folder = await entities.setFolderSyncMode(folderId, syncMode);
+      if (folder) readPool?.invalidateFolderTree(folder.account_id);
+      return folder;
+    }),
     upsertPerson: guardWrite(entities.upsertPerson),
     renamePerson: guardWrite(entities.renamePerson),
     upsertIdentity: guardWrite(entities.upsertIdentity),
@@ -133,6 +174,7 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
     rescreenItem: guardWrite(writers.rescreenItem),
     close: async () => {
       await waitIfBatchActive();
+      if (readPool) await readPool.close();
       journal.onClose();
       db.close();
     },
@@ -147,10 +189,15 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
     deleteSourceData: guardWrite(async (source, options) => {
       const result = deleteSourceDataTx(db, source, options, journal.settle, readonly);
       invalidateFolderTreeCache(db);
+      readPool?.invalidateFolderTree();
       return result;
     }),
-    getIngestionAudit: async (scope) => readIngestionAudit(db, limits, scope),
-    getFolderTreeLevel: async (scope, input) => readFolderTreeLevel(db, limits, scope, input),
+    getIngestionAudit:
+      offloadedReaders.getIngestionAudit ??
+      (async (scope) => readIngestionAudit(db, limits, scope)),
+    getFolderTreeLevel:
+      offloadedReaders.getFolderTreeLevel ??
+      (async (scope, input) => readFolderTreeLevel(db, limits, scope, input)),
     reconcileIngestion: guardWrite(async (input) => {
       const result = reconcileIngestionTx(db, limits, input, readonly);
       after();
@@ -160,6 +207,7 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
       const result = pruneFilteredItemsTx(db, limits, input, journal.settle, readonly);
       if (!result.dry_run && result.deleted_items > 0) {
         invalidateFolderTreeCache(db, input?.account_id);
+        readPool?.invalidateFolderTree(input?.account_id);
         after();
       }
       return result;
@@ -188,6 +236,7 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
     applyFolderMembers: guardWrite(async (input) => {
       const result = applyFolderMembersTx(db, limits, input);
       invalidateFolderTreeCache(db);
+      readPool?.invalidateFolderTree();
       after();
       return result;
     }),
@@ -195,6 +244,7 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
       const result = applyOwnerRuleChangeTx(db, limits, change, opts);
       if (result.status === 'applied') {
         invalidateFolderTreeCache(db);
+        readPool?.invalidateFolderTree();
         after();
       }
       return result;

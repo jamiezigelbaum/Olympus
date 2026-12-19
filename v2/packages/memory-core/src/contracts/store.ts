@@ -337,6 +337,8 @@ export interface StoreDeps {
   readonly dbFilename?: string;
   readonly readonly?: boolean;
   readonly onSlowSql?: (name: string, durationMs: number) => void;
+  /** Number of concurrent read-only WAL worker threads for heavy read queries (0/undefined = main thread). */
+  readonly readWorkerPoolSize?: number;
 }
 
 export type OpenStore = (dataDir: string, deps: StoreDeps) => Promise<Store>;

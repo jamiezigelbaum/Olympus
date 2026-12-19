@@ -54,6 +54,7 @@ import {
   isContentWithheld,
   parseProtectedMembers,
   sqlMaxLevelForScope,
+  type VerifiedReadAccess,
 } from './helpers.ts';
 import { scanVectorsPaged } from './vectors.ts';
 
@@ -188,7 +189,7 @@ function edgeSideCte(side: 'src' | 'dst', ph: string): string {
 }
 
 function projectChunkHit(
-  scope: ReadScope,
+  scope: VerifiedReadAccess,
   tierRaw: unknown,
   protectedMembersRaw: unknown,
   r: {
@@ -248,10 +249,14 @@ function selectRareFtsOrExpr(db: SqliteDatabase, raw: string, limits: Limits): s
   return buildFtsQuery(chosen.map((d) => d.token).join(' '), 'or');
 }
 
-export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
+function createStoreSearchReadersCore<S extends VerifiedReadAccess>(
+  db: SqliteDatabase,
+  limits: Limits,
+  verifyScope: (scope: S) => void,
+) {
   return {
-    async searchFts(scope: ReadScope, query: StoreFtsQuery): Promise<StoreFtsResult> {
-      assertMintedReadScope(scope);
+    async searchFts(scope: S, query: StoreFtsQuery): Promise<StoreFtsResult> {
+      verifyScope(scope);
       assertWithinLimit(query.limit, 'SEARCH_FTS_CANDIDATES', limits, true);
       const parts = buildSearchMatchParts(query.query, query.filter, 'i');
       const ftsExpr = query.match_any
@@ -339,8 +344,8 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
       return { hits, next_cursor: nextCursor };
     },
 
-    async searchVectors(scope: ReadScope, query: StoreVectorQuery): Promise<StoreVectorResult> {
-      assertMintedReadScope(scope);
+    async searchVectors(scope: S, query: StoreVectorQuery): Promise<StoreVectorResult> {
+      verifyScope(scope);
       assertWithinLimit(query.limit, 'SEARCH_VECTOR_CANDIDATES', limits, true);
       if (query.limit <= 0) return { hits: [] };
       const activeVersion =
@@ -401,8 +406,8 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
       return { hits, ...(scan.truncated ? { truncated: true } : {}) };
     },
 
-    async searchTitles(scope: ReadScope, query: StoreTitleQuery): Promise<StoreTitleResult> {
-      assertMintedReadScope(scope);
+    async searchTitles(scope: S, query: StoreTitleQuery): Promise<StoreTitleResult> {
+      verifyScope(scope);
       assertWithinLimit(query.limit, 'SEARCH_FTS_CANDIDATES', limits, true);
       if (query.limit <= 0) return { hits: [] };
       const parts = buildSearchMatchParts(query.query, query.filter, 'i');
@@ -486,11 +491,8 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
       return { hits: rows.map((r) => ({ item_id: r.item_id, rank: Number(r.rank) })) };
     },
 
-    async countSearchMatches(
-      scope: ReadScope,
-      query: StoreSearchCountQuery,
-    ): Promise<StoreSearchCount> {
-      assertMintedReadScope(scope);
+    async countSearchMatches(scope: S, query: StoreSearchCountQuery): Promise<StoreSearchCount> {
+      verifyScope(scope);
       const parts = buildSearchMatchParts(query.query, query.filter, 'i');
       const empty: StoreSearchCount = {
         total_matching: 0,
@@ -684,12 +686,12 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
     },
 
     async searchNames(
-      scope: ReadScope,
+      scope: S,
       query: string,
       limit = limits.LIST_DEFAULT_LIMIT,
       kinds?: readonly DisambiguationCandidate['kind'][],
     ): Promise<readonly DisambiguationCandidate[]> {
-      assertMintedReadScope(scope);
+      verifyScope(scope);
       assertWithinLimit(limit, 'LIST_MAX_LIMIT', limits, true);
       const trimmed = query.trim();
       if (!trimmed) return [];
@@ -794,11 +796,11 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
     },
 
     async getReplyEdges(
-      scope: ReadScope,
+      scope: S,
       itemIds: readonly string[],
       perItem: number,
     ): Promise<readonly ScopedEdge[]> {
-      assertMintedReadScope(scope);
+      verifyScope(scope);
       assertWithinLimit(itemIds.length, 'TOTAL_MATCHING_CAP', limits);
       assertWithinLimit(itemIds.length * Math.max(0, perItem) * 2, 'TOTAL_MATCHING_CAP', limits);
       if (!itemIds.length || perItem <= 0) return [];
@@ -868,10 +870,10 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
     },
 
     async getItemAttachments(
-      scope: ReadScope,
+      scope: S,
       itemIds: readonly string[],
     ): Promise<ReadonlyMap<string, ItemAttachmentInfo>> {
-      assertMintedReadScope(scope);
+      verifyScope(scope);
       assertWithinLimit(itemIds.length, 'LIST_MAX_LIMIT', limits, true);
       const out = new Map<
         string,
@@ -949,8 +951,8 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
       return out;
     },
 
-    async getCoverageStats(scope: ReadScope, filter?: ItemFilter): Promise<StoreCoverageStats> {
-      assertMintedReadScope(scope);
+    async getCoverageStats(scope: S, filter?: ItemFilter): Promise<StoreCoverageStats> {
+      verifyScope(scope);
       return readCoverageStats(
         db,
         limits,
@@ -960,10 +962,10 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
     },
 
     async getCoverageStatsForItems(
-      scope: ReadScope,
+      scope: S,
       itemIds: readonly string[],
     ): Promise<StoreCoverageStats> {
-      assertMintedReadScope(scope);
+      verifyScope(scope);
       assertWithinLimit(itemIds.length, 'LIST_MAX_LIMIT', limits, true);
       const uniq = [...new Set(itemIds)];
       const itemSel: BuiltFilter =
@@ -973,4 +975,12 @@ export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
       return readCoverageStats(db, limits, itemSel, 'selected_items');
     },
   };
+}
+
+export function createStoreSearchReaders(db: SqliteDatabase, limits: Limits) {
+  return createStoreSearchReadersCore<ReadScope>(db, limits, assertMintedReadScope);
+}
+
+export function createStoreSearchReadersWithAccess(db: SqliteDatabase, limits: Limits) {
+  return createStoreSearchReadersCore<VerifiedReadAccess>(db, limits, () => {});
 }

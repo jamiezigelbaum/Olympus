@@ -146,7 +146,13 @@ export function readIngestionAudit(
   scope: ReadScope,
 ): IngestionAuditReport {
   assertMintedReadScope(scope);
+  return readIngestionAuditInternal(db, limits);
+}
 
+export function readIngestionAuditInternal(
+  db: SqliteDatabase,
+  limits: Limits,
+): IngestionAuditReport {
   const sourceRows = db
     .prepare(
       `SELECT

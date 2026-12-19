@@ -428,6 +428,7 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
       openStore(options.dataDir, {
         limits,
         secretScreen: createSecretScreen(),
+        readWorkerPoolSize: 2, // number-ok: 2 concurrent WAL read-only workers isolate heavy SQL scans from HTTP/MCP
         onSlowSql: (name, durationMs) => {
           console.error(`[olympus-engine] slow-sql ${name} ${Math.round(durationMs)}ms`);
         },

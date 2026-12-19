@@ -55,8 +55,9 @@ import {
   mapScopedItem,
   parseProtectedMembers,
   sqlMaxLevelForScope,
+  type VerifiedReadAccess,
 } from './helpers.ts';
-import { createStoreSearchReaders } from './reads-search.ts';
+import { createStoreSearchReaders, createStoreSearchReadersWithAccess } from './reads-search.ts';
 import { explainItemLevelSql } from './rule-resolver.ts';
 
 function scopedItemSelect(metaOnly: boolean): string {
@@ -86,7 +87,7 @@ function scopedItemSelect(metaOnly: boolean): string {
 const SCOPED_ITEM_SELECT_FULL = scopedItemSelect(false);
 const SCOPED_ITEM_SELECT_META = scopedItemSelect(true);
 
-function scopedSelect(scope: ReadScope): {
+function scopedSelect(scope: VerifiedReadAccess): {
   readonly sql: string;
   readonly head: readonly SqlParam[];
   readonly suffix: '' | '_meta';
@@ -122,7 +123,7 @@ function countCapped(
 function hydrate(
   db: SqliteDatabase,
   rows: readonly Record<string, unknown>[],
-  scope: ReadScope,
+  scope: VerifiedReadAccess,
   limits: Limits,
 ): ScopedItem[] {
   if (!rows.length) return [];
@@ -151,12 +152,14 @@ function hydrate(
   return rows.map((r) => mapScopedItem(r, namesOnlySet.has(String(r.id)), scope));
 }
 
-export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
+function createStoreReadersCore<S extends VerifiedReadAccess>(
+  db: SqliteDatabase,
+  limits: Limits,
+  verifyScope: (scope: S) => void,
+) {
   return {
-    ...createStoreSearchReaders(db, limits),
-
-    async getItem(scope: ReadScope, itemId: string): Promise<ScopedItem | null> {
-      assertMintedReadScope(scope);
+    async getItem(scope: S, itemId: string): Promise<ScopedItem | null> {
+      verifyScope(scope);
       const s = scopedSelect(scope);
       const row = db
         .prepare(
@@ -167,8 +170,8 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       return row ? (hydrate(db, [row], scope, limits)[0] ?? null) : null;
     },
 
-    async getItemOriginal(scope: ReadScope, itemId: string): Promise<ScopedItemOriginal | null> {
-      assertMintedReadScope(scope);
+    async getItemOriginal(scope: S, itemId: string): Promise<ScopedItemOriginal | null> {
+      verifyScope(scope);
       const s = scopedSelect(scope);
       const row = db
         .prepare(
@@ -209,13 +212,13 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       };
     },
 
-    async explainItemLevel(scope: ReadScope, itemId: string): Promise<ItemLevelReason | null> {
-      assertMintedReadScope(scope);
+    async explainItemLevel(scope: S, itemId: string): Promise<ItemLevelReason | null> {
+      verifyScope(scope);
       return explainItemLevelSql(db, itemId);
     },
 
-    async getItems(scope: ReadScope, itemIds: readonly string[]): Promise<readonly ScopedItem[]> {
-      assertMintedReadScope(scope);
+    async getItems(scope: S, itemIds: readonly string[]): Promise<readonly ScopedItem[]> {
+      verifyScope(scope);
       assertWithinLimit(itemIds.length, 'TOTAL_MATCHING_CAP', limits);
       if (!itemIds.length) return [];
       const s = scopedSelect(scope);
@@ -229,8 +232,8 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       return itemIds.map((id) => byId.get(id)).filter((x): x is ScopedItem => x !== undefined);
     },
 
-    async listItems(scope: ReadScope, query: StoreListItemsQuery): Promise<StoreListItemsResult> {
-      assertMintedReadScope(scope);
+    async listItems(scope: S, query: StoreListItemsQuery): Promise<StoreListItemsResult> {
+      verifyScope(scope);
       assertWithinLimit(query.limit, 'LIST_MAX_LIMIT', limits, true);
       const sort: ListSort = query.sort ?? 'newest_saved';
       const limit = Math.max(1, query.limit);
@@ -299,10 +302,10 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
     },
 
     async listConversations(
-      scope: ReadScope,
+      scope: S,
       query: StoreListConversationsQuery,
     ): Promise<StoreListConversationsResult> {
-      assertMintedReadScope(scope);
+      verifyScope(scope);
       assertWithinLimit(query.limit, 'LIST_MAX_LIMIT', limits, true);
       const baseC: string[] = [];
       const baseP: SqlParam[] = [];
@@ -495,10 +498,10 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
     },
 
     async listParticipants(
-      scope: ReadScope,
+      scope: S,
       query: StoreListParticipantsQuery,
     ): Promise<StoreListParticipantsResult> {
-      assertMintedReadScope(scope);
+      verifyScope(scope);
       assertWithinLimit(query.limit, 'LIST_MAX_LIMIT', limits, true);
       const f = query.filter;
       const convC: string[] = [];
@@ -619,11 +622,8 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       };
     },
 
-    async listFolders(
-      scope: ReadScope,
-      query: StoreListFoldersQuery,
-    ): Promise<StoreListFoldersResult> {
-      assertMintedReadScope(scope);
+    async listFolders(scope: S, query: StoreListFoldersQuery): Promise<StoreListFoldersResult> {
+      verifyScope(scope);
       assertWithinLimit(query.limit, 'LIST_MAX_LIMIT', limits, true);
       const f = query.filter;
       const baseC: string[] = [];
@@ -708,7 +708,7 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
     },
 
     async countItems(
-      scope: ReadScope,
+      scope: S,
       filter: ItemFilter,
       groupBy?: ListGroupBy,
       options?: { readonly limit?: number; readonly cursor?: string },
@@ -718,7 +718,7 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       readonly truncated?: boolean;
       readonly next_cursor?: string | null;
     }> {
-      assertMintedReadScope(scope);
+      verifyScope(scope);
       const b = buildItemFilterSql(filter, 'i');
       const w = ["i.status = 'live'", 'i.tier != ?', ...b.clauses].join(' AND ');
       const p: SqlParam[] = [LEVEL_SECRET, ...b.params];
@@ -775,12 +775,12 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
     },
 
     async getConversationWindow(
-      scope: ReadScope,
+      scope: S,
       conversationId: string,
       limit: number,
       beforeTimestampMs?: number,
     ): Promise<readonly ScopedItem[]> {
-      assertMintedReadScope(scope);
+      verifyScope(scope);
       assertWithinLimit(limit, 'READ_MAX_WINDOW_MESSAGES', limits, true);
       const bounded = Math.max(1, limit);
       const s = scopedSelect(scope);
@@ -803,11 +803,11 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
     },
 
     async getChunksForItem(
-      scope: ReadScope,
+      scope: S,
       itemId: string,
       window: StoreChunkWindow,
     ): Promise<readonly Chunk[]> {
-      assertMintedReadScope(scope);
+      verifyScope(scope);
       assertWithinLimit(window.limit, 'LIST_MAX_LIMIT', limits, true);
       if (window.limit <= 0 || scope.metadataOnly) return [];
       const fromChar = window.from_char ?? 0;
@@ -842,5 +842,19 @@ export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
       }
       return out;
     },
+  };
+}
+
+export function createStoreReaders(db: SqliteDatabase, limits: Limits) {
+  return {
+    ...createStoreSearchReaders(db, limits),
+    ...createStoreReadersCore<ReadScope>(db, limits, assertMintedReadScope),
+  };
+}
+
+export function createStoreReadersWithAccess(db: SqliteDatabase, limits: Limits) {
+  return {
+    ...createStoreSearchReadersWithAccess(db, limits),
+    ...createStoreReadersCore<VerifiedReadAccess>(db, limits, () => {}),
   };
 }

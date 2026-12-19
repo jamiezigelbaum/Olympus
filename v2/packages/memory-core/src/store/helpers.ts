@@ -239,6 +239,12 @@ export interface ScopedUnitRow {
   readonly conversation_id: string | null;
 }
 
+export interface VerifiedReadAccess {
+  readonly maxLevel: Level;
+  readonly metadataOnly?: boolean;
+  readonly secureUnits?: ReadScope['secureUnits'];
+}
+
 /**
  * Single withholding predicate for every scoped read (L0 Amendment 24, part A; Job C).
  * A row or chunk above Private is returned with its content only if `scope.maxLevel >= tier`
@@ -246,7 +252,7 @@ export interface ScopedUnitRow {
  * `scope.secureUnits.has(secureUnitKey(row))`.
  */
 export function isContentWithheld(
-  scope: ReadScope,
+  scope: VerifiedReadAccess,
   tier: Level,
   rows: ScopedUnitRow | readonly ScopedUnitRow[],
 ): boolean {
@@ -287,7 +293,7 @@ export function parseProtectedMembers(raw: unknown): readonly ScopedUnitRow[] {
   }
 }
 
-export function sqlMaxLevelForScope(scope: ReadScope): Level {
+export function sqlMaxLevelForScope(scope: VerifiedReadAccess): Level {
   return scope.secureUnits !== undefined && scope.secureUnits.size === 0
     ? LEVEL_PRIVATE
     : scope.maxLevel;
@@ -296,7 +302,7 @@ export function sqlMaxLevelForScope(scope: ReadScope): Level {
 export function mapScopedItem(
   r: Record<string, unknown>,
   namesOnly: boolean,
-  scope: ReadScope,
+  scope: VerifiedReadAccess,
 ): ScopedItem {
   const {
     sender_person_id: _1,
