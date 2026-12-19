@@ -254,6 +254,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   let extractMediaInFlight = 0;
   const RESIDENT_LOOPS = 3; // number-ok: 3 resident loops (local, judge, media extract)
   let wakeTimer: ReturnType<typeof setTimeout> | undefined;
+  let wakeTimerRetryAt: number | null = null;
   let rearmSeq = 0;
   let pendingWakeIfRetryDue = false;
   let extractWorkDir: OwnedDir | undefined;
@@ -320,6 +321,17 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     wakeLocal();
     wakeJudge();
     wakeMediaExtract();
+  };
+
+  const wakeStage = (stage: WorkStage): void => {
+    if (stage === 'judge') {
+      wakeJudge();
+    } else if (stage === 'extract') {
+      wakeLocal();
+      wakeMediaExtract();
+    } else {
+      wakeLocal();
+    }
   };
 
   function admit<T>(
@@ -389,29 +401,37 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
   }
 
   async function rearmWakeTimer(wakeIfRetryDue: boolean): Promise<void> {
-    if (wakeIfRetryDue || wakeTimer !== undefined) pendingWakeIfRetryDue = true;
+    const cancelledDueRetry =
+      wakeTimer !== undefined && wakeTimerRetryAt !== null && wakeTimerRetryAt <= nowMs();
+    if (wakeIfRetryDue || cancelledDueRetry) pendingWakeIfRetryDue = true;
     const admitted = admit(async (signal) => {
       rearmSeq += 1;
       const seq = rearmSeq;
       if (wakeTimer !== undefined) {
         clearTimeout(wakeTimer);
         wakeTimer = undefined;
+        wakeTimerRetryAt = null;
       }
       if (signal.aborted || state !== 'running') return;
-      const [nextRetry] = await deps.store.listWorkFailures({ parked: false, limit: 1 });
+      const retries = await deps.store.listWorkFailures({
+        parked: false,
+        limit: deps.limits.LIST_MAX_LIMIT,
+      });
       if (signal.aborted || seq !== rearmSeq || state !== 'running') return;
       const allowDueRetryWake = pendingWakeIfRetryDue;
       pendingWakeIfRetryDue = false;
       const now = nowMs();
-      let shouldWake = false;
+      const dueRetryStages = new Set<WorkStage>();
+      let earliestRetryAt: number | null = null;
       let earliest: number | null = null;
-      if (nextRetry) {
-        if (nextRetry.next_attempt_at <= now) {
-          if (allowDueRetryWake) shouldWake = true;
-        } else {
-          earliest = nextRetry.next_attempt_at;
+      for (const retry of retries) {
+        if (retry.next_attempt_at <= now) {
+          if (allowDueRetryWake) dueRetryStages.add(retry.stage);
+        } else if (earliestRetryAt === null || retry.next_attempt_at < earliestRetryAt) {
+          earliestRetryAt = retry.next_attempt_at;
         }
       }
+      if (earliestRetryAt !== null) earliest = earliestRetryAt;
       const dueAccounts: Account[] = [];
       for (const acct of knownAccounts.values()) {
         if (inFlightSyncAccounts.has(acct.id)) continue;
@@ -435,12 +455,14 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
           earliest = due;
         }
       }
-      if (shouldWake) wake();
+      for (const stage of dueRetryStages) wakeStage(stage);
       if (dueAccounts.length > 0) startDueSyncs(dueAccounts);
       if (earliest !== null && !signal.aborted && seq === rearmSeq && state === 'running') {
+        wakeTimerRetryAt = earliestRetryAt;
         wakeTimer = setTimeout(
           () => {
             wakeTimer = undefined;
+            wakeTimerRetryAt = null;
             void rearmWakeTimer(true).catch(() => undefined);
           },
           Math.max(0, earliest - now),
@@ -696,6 +718,23 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       );
     });
 
+  // Yield a macrotask turn so continuous synchronous SQLite work or rapid re-wakes
+  // can never starve HTTP/MCP I/O, timers, or sibling loops on the event loop.
+  const yieldEventLoop = (signal: AbortSignal): Promise<void> => {
+    if (signal.aborted) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const onAbort = (): void => {
+        clearImmediate(handle);
+        resolve();
+      };
+      const handle = setImmediate(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      });
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  };
+
   // Independent remote/GPU judge loop so slow CPU extract/embed items never starve sorting.
   async function runJudgeLoop(signal: AbortSignal): Promise<void> {
     const ctx = makeStageContext(signal);
@@ -712,10 +751,15 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
           wakeLocal();
           if (pace.pauseMs > 0 && !judgeWakeQueued) {
             await sleepPaced(pace.pauseMs, signal);
+          } else {
+            await yieldEventLoop(signal);
           }
           continue;
         }
-        if (judgeWakeQueued) continue;
+        if (judgeWakeQueued) {
+          await yieldEventLoop(signal);
+          continue;
+        }
         judgeIdle = true;
         if (settlePending) wakeLocal();
         await new Promise<void>((resolve) => {
@@ -751,10 +795,15 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
           wakeJudge();
           if (pace.pauseMs > 0 && !mediaWakeQueued) {
             await sleepPaced(pace.pauseMs, signal);
+          } else {
+            await yieldEventLoop(signal);
           }
           continue;
         }
-        if (mediaWakeQueued) continue;
+        if (mediaWakeQueued) {
+          await yieldEventLoop(signal);
+          continue;
+        }
         mediaExtractIdle = true;
         if (settlePending) wakeLocal();
         await new Promise<void>((resolve) => {
@@ -792,8 +841,12 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
         if (signal.aborted || state !== 'running') break;
         if (worked && pace.pauseMs > 0 && !localWakeQueued) {
           await sleepPaced(pace.pauseMs, signal);
+          continue;
         }
-        if (worked || localWakeQueued) continue;
+        if (worked || localWakeQueued) {
+          await yieldEventLoop(signal);
+          continue;
+        }
 
         const busy =
           inFlight.size > RESIDENT_LOOPS ||
@@ -806,9 +859,17 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
         } else {
           settlePending = true;
         }
-        if (signal.aborted || state !== 'running' || localWakeQueued) continue;
+        if (signal.aborted || state !== 'running') break;
+        if (localWakeQueued) {
+          await yieldEventLoop(signal);
+          continue;
+        }
         await rearmWakeTimer(false);
-        if (signal.aborted || state !== 'running' || localWakeQueued) continue;
+        if (signal.aborted || state !== 'running') break;
+        if (localWakeQueued) {
+          await yieldEventLoop(signal);
+          continue;
+        }
         await new Promise<void>((resolve) => {
           localWakeResolve = resolve;
         });
@@ -996,6 +1057,7 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       if (wakeTimer !== undefined) {
         clearTimeout(wakeTimer);
         wakeTimer = undefined;
+        wakeTimerRetryAt = null;
       }
       stopAbort.abort();
       wake();

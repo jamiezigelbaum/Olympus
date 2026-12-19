@@ -585,18 +585,39 @@ export function createStoreEntities(
           )
           .all<Record<string, unknown>>(fetchLimit, ...params, opts.now_ms, fetchLimit);
       } else if (stage === 'embed' && sourceFilter) {
-        rows = db
-          .prepare(
-            `SELECT ${cols}
-               FROM items i INDEXED BY idx_items_source_authored_dated
-               JOIN work_owed w ON w.stage = 'embed' AND w.item_id = i.id
-              WHERE i.source = ? AND i.status = 'live' AND i.tier != ${LEVEL_SECRET}
-                AND w.parked = 0 AND w.ready_at <= ?
-              ORDER BY (i.authored_at IS NULL) ASC, COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC
-              LIMIT ?`,
-            'queue_embed_by_source',
-          )
-          .all<Record<string, unknown>>(fetchLimit, sourceFilter, opts.now_ms, fetchLimit);
+        const hasAnyEmbed =
+          Boolean(
+            db
+              .prepare(
+                `SELECT 1 AS hit FROM work_owed INDEXED BY idx_work_owed_now
+                  WHERE stage = 'embed' AND parked = 0 AND ready_at = 0 LIMIT 1`,
+                'queue_embed_has_now',
+              )
+              .get(),
+          ) ||
+          Boolean(
+            db
+              .prepare(
+                `SELECT 1 AS hit FROM work_owed INDEXED BY idx_work_owed_retry
+                  WHERE stage = 'embed' AND parked = 0 AND ready_at > 0 AND ready_at <= ? LIMIT 1`,
+                'queue_embed_has_retry',
+              )
+              .get(opts.now_ms),
+          );
+        rows = hasAnyEmbed
+          ? db
+              .prepare(
+                `SELECT ${cols}
+                   FROM items i INDEXED BY idx_items_source_authored_dated
+                   JOIN work_owed w ON w.stage = 'embed' AND w.item_id = i.id
+                  WHERE i.source = ? AND i.status = 'live' AND i.tier != ${LEVEL_SECRET}
+                    AND w.parked = 0 AND w.ready_at <= ?
+                  ORDER BY (i.authored_at IS NULL) ASC, COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC
+                  LIMIT ?`,
+                'queue_embed_by_source',
+              )
+              .all<Record<string, unknown>>(fetchLimit, sourceFilter, opts.now_ms, fetchLimit)
+          : [];
       } else if (stage === 'embed') {
         rows = db
           .prepare(

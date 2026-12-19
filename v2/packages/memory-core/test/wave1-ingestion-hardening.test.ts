@@ -779,4 +779,298 @@ describe('Wave 1 ingestion hardening', () => {
       }
     });
   });
+
+  test('rearmWakeTimer(false) does not livelock runLocalLoop when a due retry coexists with a scheduled sync timer', async () => {
+    await withTempDir('olympus-w1-rearm-livelock-', async (root) => {
+      const dataDir = join(root, 'data');
+      const scope = createElevatedReadScope({
+        maxLevel: LEVEL_SECURE,
+        callerId: 'test-w1-rearm-livelock',
+        reason: 'verify-no-livelock',
+      });
+      const retryLimits = { ...DEFAULT_LIMITS, WORK_RETRY_BASE_MS: 80, WORK_RETRY_MAX_MS: 200 };
+      const store = await openStore(dataDir, {
+        limits: retryLimits,
+        secretScreen: createSecretScreen(),
+      });
+      const descriptor: SourceDescriptor = {
+        sourceId: 'cloud-files',
+        displayName: 'Cloud Files',
+        logoSvg: '<svg></svg>',
+        auth: { kind: 'none' },
+        capabilities: {
+          folders: false,
+          conversations: false,
+          labels: false,
+          senders: false,
+          media: false,
+          children: false,
+        },
+        ruleGroupings: ['source', 'account', 'item'],
+        parts: [
+          {
+            partId: 'files',
+            displayName: 'Files',
+            recordKind: 'document',
+            freshness: { mode: 'on_ask', scheduledIntervalLimit: 'SYNC_INTERVAL_FREQUENT_MS' },
+            costModel: { kind: 'free' },
+          },
+        ],
+      };
+      const connector: Connector = {
+        descriptor,
+        sync: async () => ({ outcome: 'ok', items_emitted: 0 }),
+      };
+
+      let releaseJudge!: () => void;
+      const judgeGate = new Promise<void>((resolve) => {
+        releaseJudge = resolve;
+      });
+      const slowSort: SortStage = {
+        sort: async (items) => {
+          await judgeGate;
+          return {
+            verdicts: items.map((i) => ({
+              item_id: i.item_id,
+              judged_hash: i.body_hash,
+              level: LEVEL_PRIVATE,
+              model: 'stub',
+              judge_version: 'v1',
+              reason: 'stub',
+            })),
+            undecided: [],
+          };
+        },
+      };
+
+      let nextPendingEmbedCalls = 0;
+      const origNextPendingWork = store.nextPendingWork.bind(store);
+      const wrappedStore: typeof store = {
+        ...store,
+        nextPendingWork: async (stage, opts) => {
+          if (stage === 'embed') nextPendingEmbedCalls += 1;
+          return origNextPendingWork(stage, opts);
+        },
+      };
+
+      const queue = createQueue({
+        store: wrappedStore,
+        models: NOOP_MODELS,
+        extractors: [],
+        sortStage: slowSort,
+        connectorRegistry: createConnectorRegistry([descriptor]),
+        connectors: [connector],
+        credentialStore: makeMemoryCreds(),
+        limits: retryLimits,
+        elevatedScope: scope,
+        dataDir,
+        probeHostPacing: async () => ({ is_laptop: false, on_power: true, idle_ms: null }),
+      });
+
+      try {
+        const now = Date.now();
+        const acct = await store.upsertAccount({
+          source: 'cloud-files',
+          part: 'files',
+          external_account_id: 'acct-scheduled',
+          display_name: 'Cloud Files',
+          status: 'active',
+        });
+        // Mark recently synced so accountNextScheduledMs schedules wakeTimer in the future.
+        await store.updateAccountHealth(acct.id, { last_success_at: now });
+
+        const stuckJudge = await store.upsertItem({
+          account_id: acct.id,
+          source: 'cloud-files',
+          part: 'files',
+          external_id: 'judge-1',
+          media_kind: 'document',
+          title: 'judge-1.txt',
+          body_text: 'Needs judge',
+          extract_status: 'ready',
+        });
+        await store.rescreenItem(stuckJudge.item_id);
+        // Unparked due judge failure (next_attempt_at well in the past <= now).
+        await store.recordWorkFailure({
+          item_id: stuckJudge.item_id,
+          stage: 'judge',
+          error: 'provider_error',
+          now_ms: 1_000,
+        });
+
+        await queue.start();
+        // Verify event loop stays responsive and local/media loops settle to idle.
+        await new Promise((r) => setTimeout(r, 120));
+        const callsAfterSettle = nextPendingEmbedCalls;
+        await new Promise((r) => setTimeout(r, 150));
+        const callsLater = nextPendingEmbedCalls;
+
+        // Before the fix, runLocalLoop spun synchronously at 100% CPU starving setTimeout
+        // and calling nextPendingWork('embed') thousands of times per second.
+        expect(callsLater - callsAfterSettle).toBeLessThan(5);
+
+        const st = await queue.status();
+        // Only the gated judge loop is active; local and media loops must both be asleep.
+        expect(st.in_flight_writes).toBe(1);
+      } finally {
+        releaseJudge();
+        await queue.stop();
+        await store.close();
+      }
+    });
+  });
+
+  test('future retry on another stage is still scheduled when an earlier stage has an already-due failure', async () => {
+    await withTempDir('olympus-w1-future-retry-', async (root) => {
+      const dataDir = join(root, 'data');
+      const scope = createElevatedReadScope({
+        maxLevel: LEVEL_SECURE,
+        callerId: 'test-w1-future-retry',
+        reason: 'verify-retry-not-shadowed',
+      });
+      const retryLimits = { ...DEFAULT_LIMITS, WORK_RETRY_BASE_MS: 80, WORK_RETRY_MAX_MS: 200 };
+      const store = await openStore(dataDir, {
+        limits: retryLimits,
+        secretScreen: createSecretScreen(),
+      });
+      const descriptor: SourceDescriptor = {
+        sourceId: 'cloud-files',
+        displayName: 'Cloud Files',
+        logoSvg: '<svg></svg>',
+        auth: { kind: 'none' },
+        capabilities: {
+          folders: false,
+          conversations: false,
+          labels: false,
+          senders: false,
+          media: false,
+          children: false,
+        },
+        ruleGroupings: ['source', 'account', 'item'],
+        parts: [
+          {
+            partId: 'files',
+            displayName: 'Files',
+            recordKind: 'document',
+            freshness: { mode: 'on_ask', scheduledIntervalLimit: 'SYNC_INTERVAL_FREQUENT_MS' },
+            costModel: { kind: 'free' },
+          },
+        ],
+      };
+      const connector: Connector = {
+        descriptor,
+        sync: async () => ({ outcome: 'ok', items_emitted: 0 }),
+        fetchOriginal: async (_ctx, target) => ({
+          bytes: new TextEncoder().encode(`RETRY-OK:${target.external_id}`),
+          mime_type: 'application/pdf',
+          filename: 'retry.pdf',
+        }),
+      };
+      const pdfExtractor: Extractor = {
+        name: 'pdf-retry-stub',
+        supportedMimeTypes: ['application/pdf'],
+        supports: (mime) => mime === 'application/pdf',
+        extract: async (req) => ({
+          status: 'ready',
+          text: await readFile(req.file_path, 'utf8'),
+          partial: false,
+        }),
+      };
+
+      let releaseJudge!: () => void;
+      const judgeGate = new Promise<void>((resolve) => {
+        releaseJudge = resolve;
+      });
+      const slowSort: SortStage = {
+        sort: async (items) => {
+          await judgeGate;
+          return {
+            verdicts: items.map((i) => ({
+              item_id: i.item_id,
+              judged_hash: i.body_hash,
+              level: LEVEL_PRIVATE,
+              model: 'stub',
+              judge_version: 'v1',
+              reason: 'stub',
+            })),
+            undecided: [],
+          };
+        },
+      };
+
+      const queue = createQueue({
+        store,
+        models: NOOP_MODELS,
+        extractors: [pdfExtractor],
+        sortStage: slowSort,
+        connectorRegistry: createConnectorRegistry([descriptor]),
+        connectors: [connector],
+        credentialStore: makeMemoryCreds(),
+        limits: retryLimits,
+        elevatedScope: scope,
+        dataDir,
+        probeHostPacing: async () => ({ is_laptop: false, on_power: true, idle_ms: null }),
+      });
+
+      try {
+        const now = Date.now();
+        const acct = await store.upsertAccount({
+          source: 'cloud-files',
+          part: 'files',
+          external_account_id: 'acct-retry',
+          display_name: 'Cloud Files',
+          status: 'active',
+        });
+        await store.updateAccountHealth(acct.id, { last_success_at: now });
+
+        const stuckJudge = await store.upsertItem({
+          account_id: acct.id,
+          source: 'cloud-files',
+          part: 'files',
+          external_id: 'judge-due',
+          media_kind: 'document',
+          title: 'judge-due.txt',
+          body_text: 'Needs judge',
+          extract_status: 'ready',
+        });
+        await store.rescreenItem(stuckJudge.item_id);
+        await store.recordWorkFailure({
+          item_id: stuckJudge.item_id,
+          stage: 'judge',
+          error: 'provider_error',
+          now_ms: 1_000,
+        });
+
+        const delayedDoc = await store.upsertItem({
+          account_id: acct.id,
+          source: 'cloud-files',
+          part: 'files',
+          external_id: 'doc-delayed',
+          media_kind: 'document',
+          title: 'doc-delayed.pdf',
+          extract_status: 'pending',
+        });
+        // Future extract retry (now + 80ms) — previously shadowed by judge-due (next_attempt_at=1000+base).
+        await store.recordWorkFailure({
+          item_id: delayedDoc.item_id,
+          stage: 'extract',
+          error: 'provider_error',
+          now_ms: now,
+        });
+
+        await queue.start();
+        await waitFor(
+          async () => (await store.getItem(scope, delayedDoc.item_id))?.extract_status === 'ready',
+          3_000,
+        );
+        expect((await store.getItem(scope, delayedDoc.item_id))?.body_text).toBe(
+          'RETRY-OK:doc-delayed',
+        );
+      } finally {
+        releaseJudge();
+        await queue.stop();
+        await store.close();
+      }
+    });
+  });
 });
