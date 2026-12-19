@@ -9,7 +9,12 @@ import type {
 import type { Limits } from '../limits.ts';
 import type { Conversation } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
-import { itemDescendantsCte, mergeTargetRules, recomputeTarget } from './rules.ts';
+import {
+  hasActiveTierRuleForConversation,
+  itemDescendantsCte,
+  mergeTargetRules,
+  recomputeTarget,
+} from './rules.ts';
 
 function mergeMetadataJson(
   existingJson: string | null | undefined,
@@ -374,7 +379,7 @@ export function applyUpsertConversation(
     }
     const parentChanged =
       primary !== null && !primary.viaAlias && prevParentId !== stay.parent_conversation_id;
-    if (joined.length > 0 || parentChanged) {
+    if ((joined.length > 0 || parentChanged) && hasActiveTierRuleForConversation(db)) {
       recomputeTarget(db, limits, 'conversation', stay.id, now);
     }
 

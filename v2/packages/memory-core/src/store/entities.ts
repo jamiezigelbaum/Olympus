@@ -604,20 +604,53 @@ export function createStoreEntities(
               )
               .get(opts.now_ms),
           );
-        rows = hasAnyEmbed
-          ? db
+        if (!hasAnyEmbed) {
+          rows = [];
+        } else {
+          // When the live embed queue is small (< STORE_PAGE_ROWS), drive from `work_owed`
+          // instead of scanning a 700k-row per-source index on `items` just to discover 0 hits.
+          const isLargeEmbedBacklog = Boolean(
+            db
               .prepare(
-                `SELECT ${cols}
-                   FROM items i INDEXED BY idx_items_source_authored_dated
-                   JOIN work_owed w ON w.stage = 'embed' AND w.item_id = i.id
-                  WHERE i.source = ? AND i.status = 'live' AND i.tier != ${LEVEL_SECRET}
-                    AND w.parked = 0 AND w.ready_at <= ?
-                  ORDER BY (i.authored_at IS NULL) ASC, COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC
-                  LIMIT ?`,
-                'queue_embed_by_source',
+                `SELECT 1 AS hit FROM work_owed INDEXED BY idx_work_owed_now
+                  WHERE stage = 'embed' AND parked = 0 AND ready_at = 0
+                  LIMIT 1 OFFSET ?`,
+                'queue_embed_large_check',
               )
-              .all<Record<string, unknown>>(fetchLimit, sourceFilter, opts.now_ms, fetchLimit)
-          : [];
+              .get(limits.STORE_PAGE_ROWS),
+          );
+          rows = isLargeEmbedBacklog
+            ? db
+                .prepare(
+                  `SELECT ${cols}
+                     FROM items i INDEXED BY idx_items_source_authored_dated
+                     JOIN work_owed w ON w.stage = 'embed' AND w.item_id = i.id
+                    WHERE i.source = ? AND i.status = 'live' AND i.tier != ${LEVEL_SECRET}
+                      AND w.parked = 0 AND w.ready_at <= ?
+                    ORDER BY (i.authored_at IS NULL) ASC, COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC
+                    LIMIT ?`,
+                  'queue_embed_by_source',
+                )
+                .all<Record<string, unknown>>(fetchLimit, sourceFilter, opts.now_ms, fetchLimit)
+            : db
+                .prepare(
+                  `WITH cand(item_id) AS (
+                     SELECT item_id FROM work_owed INDEXED BY idx_work_owed_now
+                     WHERE stage = 'embed' AND parked = 0 AND ready_at = 0
+                     UNION ALL
+                     SELECT item_id FROM work_owed INDEXED BY idx_work_owed_retry
+                     WHERE stage = 'embed' AND parked = 0 AND ready_at > 0 AND ready_at <= ?
+                   )
+                   SELECT ${cols}
+                     FROM cand
+                     JOIN items i ON i.id = cand.item_id
+                    WHERE i.source = ? AND i.status = 'live' AND i.tier != ${LEVEL_SECRET}
+                    ORDER BY (i.authored_at IS NULL) ASC, COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC
+                    LIMIT ?`,
+                  'queue_embed_by_source_small',
+                )
+                .all<Record<string, unknown>>(fetchLimit, opts.now_ms, sourceFilter, fetchLimit);
+        }
       } else if (stage === 'embed') {
         rows = db
           .prepare(

@@ -123,6 +123,7 @@ export interface VectorScanOutcome {
 
 const RERANK_BATCH_SIZE = 500; // number-ok: bounded SQLite IN() chunk size well under STORE_PAGE_ROWS
 const BROAD_SOURCE_EXACT_SCAN_MAX_ITEMS = 10_000; // number-ok: exact filtered scan stays <100ms up to 10k items, avoiding global binary-prefilter starvation on selective sources
+const FILTERED_ROWID_WINDOW = 25_000; // number-ok: cap each filtered vector SQL call to 25k item rowids (~20-50ms) so event loop yields and maxDurationMs is enforced promptly
 
 function isBroadSourceOnlyFilter(filter: ItemFilter | undefined): boolean {
   if (!filter || filter.source === undefined) return false;
@@ -253,9 +254,17 @@ export async function scanVectorsPaged(
   }
 
   if (built.clauses.length > 0) {
-    // Filtered scan: drive from matching items via indexed keyset seek `(i.rowid, c.chunk_index, c.rowid)`
-    // so selective filters (e.g. source, account, conversation, folder) touch only matching chunks
-    // while enforcing all live/non-Secret/member eligibility in SQL before projecting embeddings.
+    // Filtered scan: drive in bounded descending `i.rowid` windows so no single SQLite call
+    // can scan 1M+ items without yielding to HTTP/MCP or honoring `maxDurationMs` / `signal`,
+    // and recent items are scored first if a time budget truncates a broad filter.
+    const maxItemRowid = Number(
+      db
+        .prepare('SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM items', 'read_vec_max_rowid')
+        .get<{ max_rowid: number }>()?.max_rowid ?? 0,
+    );
+    if (maxItemRowid <= 0) return { hits: [], truncated: false };
+    const isNarrowEntity =
+      params.filter?.conversation_id !== undefined || params.filter?.parent_item_id !== undefined;
     const filterWhere = built.clauses.join(' AND ');
     const filtStmt = db.prepare(
       `SELECT i.rowid AS _i_rowid, c.chunk_index AS _c_idx, c.rowid AS _c_rowid,
@@ -263,46 +272,56 @@ export async function scanVectorsPaged(
        FROM items i
        CROSS JOIN chunks c INDEXED BY idx_chunks_item_id ON c.item_id = i.id
        WHERE i.status = 'live' AND i.tier != ? AND ${filterWhere}
-         AND i.rowid >= ?
+         AND i.rowid <= ? AND i.rowid >= ?
          AND c.index_version = ? AND c.embedding IS NOT NULL
-         AND (i.rowid > ? OR (c.chunk_index > ? OR (c.chunk_index = ? AND c.rowid > ?)))
+         AND (i.rowid < ? OR (c.chunk_index < ? OR (c.chunk_index = ? AND c.rowid < ?)))
          AND NOT EXISTS (
            SELECT 1 FROM chunk_members cm
            JOIN items m ON m.id = cm.item_id
            WHERE cm.chunk_id = c.id AND cm.item_id != c.item_id
              AND (m.status != 'live' OR m.tier = ?)
          )
-       ORDER BY i.rowid ASC, c.chunk_index ASC, c.rowid ASC
+       ORDER BY i.rowid DESC, c.chunk_index DESC, c.rowid DESC
        LIMIT ?`,
       'read_vec_filt_page',
     );
-    let lastItemRowid = 0;
-    let lastChunkIdx = -1;
-    let lastChunkRowid = 0;
+    let upperRowid = maxItemRowid;
+    let cursorItemRowid = maxItemRowid + 1;
+    let cursorChunkIdx = 0;
+    let cursorChunkRowid = 0;
     for (;;) {
       if (shouldStop()) break;
+      const windowStart = isNarrowEntity ? 1 : Math.max(1, upperRowid - FILTERED_ROWID_WINDOW + 1);
       const rows = filtStmt.all<FilteredVectorPageRow>(
         pageLimit,
         LEVEL_SECRET,
         ...built.params,
-        lastItemRowid,
+        upperRowid,
+        windowStart,
         params.activeVersion,
-        lastItemRowid,
-        lastChunkIdx,
-        lastChunkIdx,
-        lastChunkRowid,
+        cursorItemRowid,
+        cursorChunkIdx,
+        cursorChunkIdx,
+        cursorChunkRowid,
         LEVEL_SECRET,
         pageLimit,
       );
-      if (rows.length === 0) break;
       for (const row of rows) {
         scoreAndPush(row.chunk_id, row.item_id, row.embedding);
       }
-      if (rows.length < pageLimit) break;
-      const last = rows[rows.length - 1]!;
-      lastItemRowid = Number(last._i_rowid);
-      lastChunkIdx = Number(last._c_idx);
-      lastChunkRowid = Number(last._c_rowid);
+      if (rows.length === pageLimit) {
+        const last = rows[rows.length - 1]!;
+        cursorItemRowid = Number(last._i_rowid);
+        cursorChunkIdx = Number(last._c_idx);
+        cursorChunkRowid = Number(last._c_rowid);
+        upperRowid = cursorItemRowid;
+      } else {
+        if (windowStart <= 1) break;
+        upperRowid = windowStart - 1;
+        cursorItemRowid = windowStart;
+        cursorChunkIdx = 0;
+        cursorChunkRowid = 0;
+      }
       await yieldTurn();
     }
     heap.sort((a, b) =>

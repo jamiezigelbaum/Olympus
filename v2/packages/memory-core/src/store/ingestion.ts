@@ -65,6 +65,23 @@ function itemHasRestrictedFolder(
   return false;
 }
 
+function readFolderSyncDirty(db: SqliteDatabase): boolean {
+  const row = db
+    .prepare(
+      'SELECT folder_sync_dirty FROM ingestion_reconcile_state WHERE id = 1',
+      'ing_state_dirty_get',
+    )
+    .get<{ folder_sync_dirty?: number }>();
+  return row === undefined || row === null ? true : Number(row.folder_sync_dirty ?? 1) !== 0;
+}
+
+export function markFolderSyncDirty(db: SqliteDatabase): void {
+  db.prepare(
+    'UPDATE ingestion_reconcile_state SET folder_sync_dirty = 1 WHERE id = 1',
+    'ing_state_dirty_set',
+  ).run();
+}
+
 function readReconcileState(db: SqliteDatabase): IngestionReconcileState {
   const row = db
     .prepare(
@@ -381,6 +398,7 @@ export function reconcileIngestionTx(
   if (readonly) throw new Error('Cannot reconcile ingestion on a read-only store');
 
   const prevState = readReconcileState(db);
+  const folderSyncDirty = readFolderSyncDirty(db);
   const versionChanged =
     prevState.extractor_version !== input.extractor_version ||
     prevState.reconciler_version < INGESTION_RECONCILER_VERSION;
@@ -494,63 +512,66 @@ export function reconcileIngestionTx(
 
   // 1b. Promote `names_only` skips that are no longer inside a restricted folder
   //     (e.g. a subfolder overridden to `full` under a `names_only` ancestor).
-  const selectPromotedNamesOnlyStmt = db.prepare(
-    `${RESTRICTED_FOLDERS_CTE}
-     SELECT i.id, i.source, i.media_kind, i.original, i.metadata_json
-     FROM items i
-     WHERE i.status = 'live' AND i.tier != ?
-       AND i.extract_status = 'skipped' AND i.extract_error = 'names_only'
-       AND i.body_text IS NULL
-       AND i.id > ?
-       AND NOT EXISTS (
-         SELECT 1 FROM item_folders ifd
-         JOIN restricted_folders rf ON rf.id = ifd.folder_id
-         WHERE ifd.item_id = i.id
-       )
-     ORDER BY i.id ASC
-     LIMIT ?`,
-    'ing_rec_promoted_names_only',
-  );
-  let promotedAfterId = '';
-  for (;;) {
-    const batch = selectPromotedNamesOnlyStmt.all<{
-      id: string;
-      source: string;
-      media_kind: MediaKind;
-      original: string | null;
-      metadata_json: string;
-    }>(pageSize, LEVEL_SECRET, promotedAfterId, pageSize);
-    if (batch.length === 0) break;
-    promotedAfterId = batch[batch.length - 1]!.id;
-    db.transaction(() => {
-      for (const row of batch) {
-        if (row.original !== null) {
-          if (supportsOrig(row.original)) {
-            requeueItemStmt.run(input.now_ms, row.id);
-            deleteExtractWfStmt.run(row.id);
-            promotedNamesOnlyRequeued += 1;
-          } else {
+  //     Skip the full-table scan on routine restarts when no folder sync_mode/parent changed.
+  if (versionChanged || input.force === true || folderSyncDirty) {
+    const selectPromotedNamesOnlyStmt = db.prepare(
+      `${RESTRICTED_FOLDERS_CTE}
+       SELECT i.id, i.source, i.media_kind, i.original, i.metadata_json
+       FROM items i
+       WHERE i.status = 'live' AND i.tier != ?
+         AND i.extract_status = 'skipped' AND i.extract_error = 'names_only'
+         AND i.body_text IS NULL
+         AND i.id > ?
+         AND NOT EXISTS (
+           SELECT 1 FROM item_folders ifd
+           JOIN restricted_folders rf ON rf.id = ifd.folder_id
+           WHERE ifd.item_id = i.id
+         )
+       ORDER BY i.id ASC
+       LIMIT ?`,
+      'ing_rec_promoted_names_only',
+    );
+    let promotedAfterId = '';
+    for (;;) {
+      const batch = selectPromotedNamesOnlyStmt.all<{
+        id: string;
+        source: string;
+        media_kind: MediaKind;
+        original: string | null;
+        metadata_json: string;
+      }>(pageSize, LEVEL_SECRET, promotedAfterId, pageSize);
+      if (batch.length === 0) break;
+      promotedAfterId = batch[batch.length - 1]!.id;
+      db.transaction(() => {
+        for (const row of batch) {
+          if (row.original !== null) {
+            if (supportsOrig(row.original)) {
+              requeueItemStmt.run(input.now_ms, row.id);
+              deleteExtractWfStmt.run(row.id);
+              promotedNamesOnlyRequeued += 1;
+            } else {
+              setSkipErrStmt.run('unsupported', row.id);
+            }
+          } else if (row.media_kind === 'video') {
             setSkipErrStmt.run('unsupported', row.id);
-          }
-        } else if (row.media_kind === 'video') {
-          setSkipErrStmt.run('unsupported', row.id);
-        } else {
-          const reason = classifyNoOriginalSkipReason(
-            row.media_kind,
-            row.metadata_json,
-            limits.EXTRACT_MAX_FILE_BYTES,
-          );
-          if (reason === 'too_large' || reason === 'unsupported') {
-            setSkipErrStmt.run(reason, row.id);
-          } else if (input.can_fetch_original_source?.(row.source)) {
-            requeueItemStmt.run(input.now_ms, row.id);
-            deleteExtractWfStmt.run(row.id);
-            promotedNamesOnlyRequeued += 1;
+          } else {
+            const reason = classifyNoOriginalSkipReason(
+              row.media_kind,
+              row.metadata_json,
+              limits.EXTRACT_MAX_FILE_BYTES,
+            );
+            if (reason === 'too_large' || reason === 'unsupported') {
+              setSkipErrStmt.run(reason, row.id);
+            } else if (input.can_fetch_original_source?.(row.source)) {
+              requeueItemStmt.run(input.now_ms, row.id);
+              deleteExtractWfStmt.run(row.id);
+              promotedNamesOnlyRequeued += 1;
+            }
           }
         }
-      }
-    })();
-    if (batch.length < pageSize) break;
+      })();
+      if (batch.length < pageSize) break;
+    }
   }
 
   // 2. Heal mis-mapped `extract_status = 'skipped' AND extract_error = 'failed'` (old toExtractErrorCode bug).
@@ -949,13 +970,14 @@ export function reconcileIngestionTx(
 
   db.prepare(
     `INSERT INTO ingestion_reconcile_state(
-       id, extractor_version, reconciler_version, last_reconciled_at, last_summary_json
-     ) VALUES (1, ?, ?, ?, ?)
+       id, extractor_version, reconciler_version, last_reconciled_at, last_summary_json, folder_sync_dirty
+     ) VALUES (1, ?, ?, ?, ?, 0)
      ON CONFLICT(id) DO UPDATE SET
        extractor_version = excluded.extractor_version,
        reconciler_version = excluded.reconciler_version,
        last_reconciled_at = excluded.last_reconciled_at,
-       last_summary_json = excluded.last_summary_json`,
+       last_summary_json = excluded.last_summary_json,
+       folder_sync_dirty = 0`,
     'ing_state_save',
   ).run(
     input.extractor_version,

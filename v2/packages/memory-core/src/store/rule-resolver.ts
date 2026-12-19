@@ -398,7 +398,7 @@ export function walkResolvedCandidates(
     FROM items
     WHERE items.status = 'live' AND items.tier != ${LEVEL_SECRET}
       AND items.tier_source != 'secret_screen' AND (${whereSql}) AND items.rowid > ?
-    ORDER BY items.rowid ASC
+    ORDER BY +items.rowid ASC
     LIMIT ?`;
   const sql = buildResolverSql(
     candSql,

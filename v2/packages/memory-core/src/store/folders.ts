@@ -8,6 +8,7 @@ import type { Folder, SyncMode } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
 import { placeholders } from './filters.ts';
 import { invalidateFolderTreeCache } from './folder-tree.ts';
+import { markFolderSyncDirty } from './ingestion.ts';
 import { recomputeFolderSubtree } from './rules.ts';
 
 const SYNC_MODE_CHUNK_SIZE = 200; // number-ok: SQLite bound parameter chunk size
@@ -25,10 +26,14 @@ export function createStoreFolders(
         db.transaction(() => {
           const prev = db
             .prepare(
-              'SELECT parent_folder_id FROM folders WHERE account_id = ? AND grouping_kind = ? AND external_id = ?',
+              'SELECT parent_folder_id, sync_mode FROM folders WHERE account_id = ? AND grouping_kind = ? AND external_id = ?',
               'folder_get_prev',
             )
-            .get<{ parent_folder_id: string | null }>(i.account_id, groupingKind, i.external_id);
+            .get<{ parent_folder_id: string | null; sync_mode: SyncMode | null }>(
+              i.account_id,
+              groupingKind,
+              i.external_id,
+            );
           const folder = db
             .prepare(
               `INSERT INTO folders(id, account_id, external_id, grouping_kind, name,
@@ -61,6 +66,9 @@ export function createStoreFolders(
             )!;
           if (prev && prev.parent_folder_id !== folder.parent_folder_id) {
             recomputeFolderSubtree(db, limits, folder.id, Date.now());
+            markFolderSyncDirty(db);
+          } else if (prev && prev.sync_mode !== folder.sync_mode) {
+            markFolderSyncDirty(db);
           }
           invalidateFolderTreeCache(db, folder.account_id);
           return folder;
@@ -202,6 +210,9 @@ export function createStoreFolders(
               'folder_cascade_mode_path',
             ).run(prev.account_id, id, normPath, ...clearModes);
           }
+        }
+        if (prev.sync_mode !== syncMode) {
+          markFolderSyncDirty(db);
         }
         invalidateFolderTreeCache(db, prev.account_id);
         return written(updated);

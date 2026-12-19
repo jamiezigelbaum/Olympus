@@ -15,17 +15,18 @@ import {
   type CallToolResult,
   type TextContent,
 } from '@modelcontextprotocol/sdk/types.js';
-import type {
-  AnswerInput,
-  ConnectorRegistryView,
-  ListInput,
-  ReadInput,
-  ReadResult,
-  SearchHit,
-  SearchInput,
-  SearchResult,
-  TurnFacts,
-  VerbOutcome,
+import {
+  loadLimitsFromDataDir,
+  type AnswerInput,
+  type ConnectorRegistryView,
+  type ListInput,
+  type ReadInput,
+  type ReadResult,
+  type SearchHit,
+  type SearchInput,
+  type SearchResult,
+  type TurnFacts,
+  type VerbOutcome,
 } from '@olympus/memory-core';
 import { ENGINE_V1_ROUTES, type ManageOperation } from '../../engine/api-types.ts';
 import {
@@ -33,6 +34,7 @@ import {
   getToolDefinition,
   type OlympusToolDefinition,
   type OlympusToolRoute,
+  type ToolTableLimits,
 } from '../tools.ts';
 import {
   ENGINE_DOWN_MESSAGE,
@@ -53,6 +55,8 @@ const FALLBACK_APPROVAL =
 export type McpTextContent = TextContent;
 export type McpToolCallResult = CallToolResult;
 
+const DEFAULT_LIMITS_FALLBACK_TIMEOUT_MS = 2_500; // number-ok: bounded MCP tools/list wait before falling back to local limits.yaml
+
 export interface McpServerConfig {
   readonly client: EngineSurfaceClient;
   readonly serverName?: string;
@@ -60,6 +64,8 @@ export interface McpServerConfig {
   readonly sessionId?: string;
   readonly registry?: Pick<ConnectorRegistryView, 'listSourceIds'>;
   readonly tools?: readonly OlympusToolDefinition[];
+  readonly fallbackLimits?: () => Promise<ToolTableLimits>;
+  readonly limitsTimeoutMs?: number;
 }
 
 export type McpServerChannel = Parameters<Server['connect']>[0];
@@ -206,17 +212,53 @@ export function createMcpServer(config: McpServerConfig): OlympusMcpServer {
   let cachedTools: readonly OlympusToolDefinition[] | null = config.tools ?? null;
   let cachedVerbatimMaxChars: number | null = null;
 
+  async function fetchLiveLimitsWithBudget() {
+    const req = config.client.limits();
+    if (!config.fallbackLimits) return req;
+    void req.catch(() => undefined);
+    const timeoutMs = config.limitsTimeoutMs ?? DEFAULT_LIMITS_FALLBACK_TIMEOUT_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        req,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () => reject(new EngineUnavailableError(undefined, 'Engine limits timed out')),
+            timeoutMs,
+          );
+          if (typeof timer === 'object' && timer && 'unref' in timer) timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   async function loadLimits() {
-    const { limits } = await config.client.limits();
+    const { limits } = await fetchLiveLimitsWithBudget();
     cachedVerbatimMaxChars = findLimitValue(limits, 'TOOL_RESULT_VERBATIM_MAX_CHARS');
     return limits;
   }
 
   async function listTools(): Promise<readonly OlympusToolDefinition[]> {
-    if (cachedTools === null) {
+    if (cachedTools !== null) return cachedTools;
+    try {
       cachedTools = createToolTable({ limits: await loadLimits(), registry: config.registry });
+      return cachedTools;
+    } catch (err) {
+      if (!config.fallbackLimits) throw err;
+      const fallback = await config.fallbackLimits();
+      if (Array.isArray(fallback) && cachedVerbatimMaxChars === null) {
+        try {
+          cachedVerbatimMaxChars = findLimitValue(fallback, 'TOOL_RESULT_VERBATIM_MAX_CHARS');
+        } catch {
+          // Leave null; live limits will populate on next successful call.
+        }
+      }
+      // Return fallback tool definitions without permanently caching them so a later call
+      // picks up live engine-approved limit raises once the engine responds.
+      return createToolTable({ limits: fallback, registry: config.registry });
     }
-    return cachedTools;
   }
 
   const turn: TurnFacts = {
@@ -325,5 +367,8 @@ if (
     {},
     readInstallFacts(process.platform, homedir(), process.env),
   );
-  await startMcpStdioServer({ client: createMcpSurfaceClient(install) });
+  await startMcpStdioServer({
+    client: createMcpSurfaceClient(install),
+    fallbackLimits: async () => (await loadLimitsFromDataDir(install.dataDir)).entries,
+  });
 }

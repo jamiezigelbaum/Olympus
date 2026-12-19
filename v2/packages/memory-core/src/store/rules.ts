@@ -171,12 +171,39 @@ const FOLDER_SUBTREE_CTE =
   'UNION ' +
   'SELECT f.id FROM folder_sub s CROSS JOIN folders f ON f.parent_folder_id = s.id)';
 
+export function hasActiveTierRuleForFolderKinds(db: SqliteDatabase): boolean {
+  return Boolean(
+    db
+      .prepare(
+        `SELECT 1 AS hit FROM owner_rules
+         WHERE rule_kind = 'tier' AND tier IS NOT NULL AND target_kind IN ${FOLDER_KINDS}
+         LIMIT 1`,
+        'rule_has_folder_tier',
+      )
+      .get(),
+  );
+}
+
+export function hasActiveTierRuleForConversation(db: SqliteDatabase): boolean {
+  return Boolean(
+    db
+      .prepare(
+        `SELECT 1 AS hit FROM owner_rules
+         WHERE rule_kind = 'tier' AND tier IS NOT NULL AND target_kind = 'conversation'
+         LIMIT 1`,
+        'rule_has_conv_tier',
+      )
+      .get(),
+  );
+}
+
 export function recomputeFolderSubtree(
   db: SqliteDatabase,
   limits: Limits,
   folderId: string,
   now: number,
 ): number {
+  if (!hasActiveTierRuleForFolderKinds(db)) return 0;
   return recomputeByWhere(
     db,
     limits,
@@ -604,7 +631,9 @@ export function applyFolderMembersTx(
       ).run();
     }
 
-    recomputeByWhere(db, limits, 'items.id IN (SELECT item_id FROM _fm_touched)', [], now);
+    if (hasActiveTierRuleForFolderKinds(db)) {
+      recomputeByWhere(db, limits, 'items.id IN (SELECT item_id FROM _fm_touched)', [], now);
+    }
     db.prepare('DELETE FROM _fm_touched', 'fm_clr_touched').run();
     return { stamped, skipped, removed };
   })();
