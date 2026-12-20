@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.0.2 - 2026-12-20
+
+### Ingestion reliability, extractors, and performance
+
+- **Fast vs. slow extraction lanes & write-path hardening (`@olympus/memory-core`):** Separated fast CPU document extraction (`pdftotext`, OOXML, text) from slow model-backed media extraction (`see`, `transcribe`) so slow images or audio never starve PDFs, screening, or embeddings. Fixed destructive `body_text: null` metadata re-upserts, re-extraction on binary revision changes, parent-to-child deletion cascading, empty-string embed skipping, sticky wake-timer retries, and typed `fetchOriginal` error handling (`too_large`, `transient`, `not_found`, `auth_expired`).
+- **WAL read worker pool & main-thread responsiveness (`@olympus/memory-core`, `@olympus/olympus`):** Offloaded heavy SQLite read operations to a dedicated read-only WAL worker pool, eliminated startup folder scans via `folder_sync_dirty` (schema v13), added `2.5s` resilient `/v1/limits` fallback for MCP `tools/list`, added `Connection: close` on loopback model server calls, and fixed `rearmWakeTimer` livelock and queue-loop yields.
+- **Fair & prioritized privacy judging + streaming export (`@olympus/memory-core`):** Added fair per-source judge lanes, short-item judge batching, priority judge targeting, and scoped streaming JSONL export.
+- **Extractor upgrades (`@olympus/extract`):**
+  - Added scanned-PDF OCR fallback via batched sandboxed `pdftoppm` (4 pages per call) routed through the single P9-audited image extractor, plus `encrypted_pdf` skip classification.
+  - Added dynamic **HEIC / HEIF / AVIF** decoding inside the Wall 1 + Wall 2 sandbox using `heif-convert` (Linux/macOS when installed) or FFmpeg 7+ (macOS/Linux), and added `libheif-examples` to Linux CI.
+  - Lowered the prepared PNG cap to `6 MiB` with a `960px` tertiary downscale fallback so dense high-megapixel photos never exceed provider JSON body limits.
+  - Added **ZIP64** and OLE2 detection to OOXML extraction, inline Excel `xl/sharedStrings.xml` resolution, safe XML entity decoding, Apple `.caf` and zero-padded MP3 sniffing, Linux `/usr/share/poppler` and Intel macOS `/usr/local/Cellar` sandbox reads, and Linux `bwrap` `128+signal` retry classification.
+  - Fixed multi-chunk audio retries so transient or preempted chunk errors retry instead of permanently committing partial transcripts.
+- **Self-healing reconciler v5 & folder promotion (`@olympus/memory-core`, `@olympus/olympus`):** Removed the 2,048-row pagination cap on reconciler upgrades, healed v1 failed items without stored originals when `fetchOriginal` is supported, auto-backfilled `names_only` → `full` promoted subtrees, auto-triggered full recrawls on `skip` → `full`/`names_only` folder promotions, and cleaned up legacy parked empty-text `embed` rows.
+- **Connector hardening across all sources:**
+  - **Captioned media extraction:** WhatsApp, Telegram, and Apple Messages media items with captions now extract attachment content and merge it with the caption instead of skipping extraction.
+  - **Apple Messages:** Added local attachment staging into `spool/media/` (`attachment_ref` + multi-attachment child items), preserved Contacts across all message chunks, added local scheduled sync when the local macOS reader is present without forging `last_success_at` on Linux push servers, and updated `/v1/ingest` to refresh `last_success_at` on accepted push batches.
+  - **Archive imports:** Added full MIME decoding for `mbox` archives (RFC 2047 headers, base64/quoted-printable, recursive multipart, text & binary attachment child items), `chunkArchiveBatch` / `parseArchiveContentBatches`, and guarded JSON parsing (`ArchiveParseError`).
+  - **X:** Fixed `posts` part labeling, ignored partial per-item `p.errors` in bookmark folders when `p.data` is returned, and chunked folder lists/members to `PUSH_BATCH_MAX_ITEMS`.
+  - **Dropbox, Gmail, Google Drive, Readwise, Evernote, WhatsApp, Local Files:** Fixed HTTP `403`/`409` and transient OAuth refresh classification, out-of-order folder placeholder hydration, Dropbox post-409 re-emit and 2–64 MiB text handling, Gmail incremental history streaming, GDrive `410` token reset and `getFolderSyncMode`, Evernote chunking and `retry_after_ms`, Readwise multi-batch folders, WhatsApp/Local Files poison-pill `.jsonl` quarantine, and capture helper pipe draining + uptime backoff resets.
+  - **Scheduler & freshness:** Dynamically refreshed `knownAccounts` on schedule re-arm and account lifecycle changes, skipped `paused`/`auth_error` accounts in non-forced freshness requests, and used fresh account state on failure catches.
+
 ## 2.0.1 - 2026-12-16
 
 ### Security & packaging fixes
