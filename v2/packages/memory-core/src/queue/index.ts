@@ -432,14 +432,25 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
         }
       }
       if (earliestRetryAt !== null) earliest = earliestRetryAt;
+      const latestAccounts = await deps.store.listAccounts();
+      if (signal.aborted || seq !== rearmSeq || state !== 'running') return;
+      const liveIds = new Set<string>();
+      for (const acct of latestAccounts) {
+        liveIds.add(acct.id);
+        knownAccounts.set(acct.id, acct);
+      }
+      for (const id of [...knownAccounts.keys()]) {
+        if (!liveIds.has(id)) {
+          knownAccounts.delete(id);
+          deferredWakeMs.delete(id);
+        }
+      }
       const dueAccounts: Account[] = [];
       for (const acct of knownAccounts.values()) {
         if (inFlightSyncAccounts.has(acct.id)) continue;
-        const scheduled = accountNextScheduledMs(
-          acct,
-          deps.connectorRegistry.find(acct.source),
-          deps.limits,
-        );
+        const descriptor = deps.connectorRegistry.find(acct.source);
+        const hasLocalHelper = Boolean(descriptor?.local && helpers?.[descriptor.local.helper]);
+        const scheduled = accountNextScheduledMs(acct, descriptor, deps.limits, hasLocalHelper);
         if (scheduled === null) continue;
         const deferred = deferredWakeMs.get(acct.id);
         const due =
@@ -1079,6 +1090,12 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
     requestFreshness: (filter, options) => runFreshnessRequest(syncDeps(), filter, options),
 
     reconcileIngestion: (options) => runReconcileIngestion(options),
+
+    async refreshSchedule(): Promise<void> {
+      if (state === 'running') {
+        await rearmWakeTimer(true);
+      }
+    },
 
     async prioritizeJudge(
       target: Omit<JudgePriorityTarget, 'requested_at'>,

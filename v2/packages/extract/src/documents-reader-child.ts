@@ -7,8 +7,14 @@ import type { ExtractRequest, ExtractResult } from '@olympus/memory-core';
 import { runReaderChildIfMain, type ReaderContext } from './runner.ts';
 
 const ZIP_EOCD_SIG = 0x06054b50; // number-ok: ZIP End of Central Directory signature
+const ZIP64_EOCD_LOCATOR_SIG = 0x07064b50; // number-ok: ZIP64 End of Central Directory Locator signature
+const ZIP64_EOCD_SIG = 0x06064b50; // number-ok: ZIP64 End of Central Directory Record signature
 const ZIP_CD_SIG = 0x02014b50; // number-ok: ZIP Central Directory File Header signature
 const ZIP_LFH_SIG = 0x04034b50; // number-ok: ZIP Local File Header signature
+const ZIP64_EXTRA_ID = 0x0001; // number-ok: ZIP64 Extended Information Extra Field header ID
+const ZIP_U16_MAX = 0xffff; // number-ok: 16-bit ZIP64 overflow sentinel
+const ZIP_U32_MAX = 0xffffffff; // number-ok: 32-bit ZIP64 overflow sentinel
+const OLE2_SIG = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]); // number-ok: OLE2 Compound Binary magic
 const MAX_ZIP_ENTRIES = 4_096;
 const MAX_XML_ENTRY_BYTES = 16 * 1024 * 1024;
 
@@ -51,6 +57,55 @@ interface ZipEntry {
   readonly localOffset: number;
 }
 
+function readZip64Extra(
+  buf: Buffer,
+  extraStart: number,
+  extraEnd: number,
+  uncompSize: number,
+  compSize: number,
+  localOffset: number,
+): { uncompSize: number; compSize: number; localOffset: number } | null {
+  let pos = extraStart;
+  while (pos + 4 <= extraEnd) {
+    const headerId = buf.readUInt16LE(pos);
+    const dataSize = buf.readUInt16LE(pos + 2);
+    const dataStart = pos + 4;
+    const dataEnd = dataStart + dataSize;
+    if (dataEnd > extraEnd) break;
+    if (headerId === ZIP64_EXTRA_ID) {
+      let cur = dataStart;
+      let nextUncomp = uncompSize;
+      let nextComp = compSize;
+      let nextOffset = localOffset;
+      if (nextUncomp === ZIP_U32_MAX) {
+        if (cur + 8 > dataEnd) return null;
+        nextUncomp = Number(buf.readBigUInt64LE(cur));
+        cur += 8;
+      }
+      if (nextComp === ZIP_U32_MAX) {
+        if (cur + 8 > dataEnd) return null;
+        nextComp = Number(buf.readBigUInt64LE(cur));
+        cur += 8;
+      }
+      if (nextOffset === ZIP_U32_MAX) {
+        if (cur + 8 > dataEnd) return null;
+        nextOffset = Number(buf.readBigUInt64LE(cur));
+        cur += 8;
+      }
+      if (
+        !Number.isSafeInteger(nextUncomp) ||
+        !Number.isSafeInteger(nextComp) ||
+        !Number.isSafeInteger(nextOffset)
+      ) {
+        return null;
+      }
+      return { uncompSize: nextUncomp, compSize: nextComp, localOffset: nextOffset };
+    }
+    pos = dataEnd;
+  }
+  return null;
+}
+
 function readZipDirectory(buf: Buffer): ZipEntry[] | null {
   const minEocd = 22;
   if (buf.length < minEocd) return null;
@@ -63,23 +118,47 @@ function readZipDirectory(buf: Buffer): ZipEntry[] | null {
     }
   }
   if (eocdPos < 0) return null;
-  const entryCount = buf.readUInt16LE(eocdPos + 10);
-  const cdOffset = buf.readUInt32LE(eocdPos + 16);
-  if (entryCount > MAX_ZIP_ENTRIES || cdOffset >= buf.length) return null;
+  let entryCount = buf.readUInt16LE(eocdPos + 10);
+  let cdOffset = buf.readUInt32LE(eocdPos + 16);
+  if (entryCount === ZIP_U16_MAX || cdOffset === ZIP_U32_MAX) {
+    const locPos = eocdPos - 20;
+    if (locPos < 0 || buf.readUInt32LE(locPos) !== ZIP64_EOCD_LOCATOR_SIG) return null;
+    const z64Offset = Number(buf.readBigUInt64LE(locPos + 8));
+    if (
+      !Number.isSafeInteger(z64Offset) ||
+      z64Offset < 0 ||
+      z64Offset + 56 > buf.length ||
+      buf.readUInt32LE(z64Offset) !== ZIP64_EOCD_SIG
+    ) {
+      return null;
+    }
+    if (entryCount === ZIP_U16_MAX) entryCount = Number(buf.readBigUInt64LE(z64Offset + 32));
+    if (cdOffset === ZIP_U32_MAX) cdOffset = Number(buf.readBigUInt64LE(z64Offset + 48));
+    if (!Number.isSafeInteger(entryCount) || !Number.isSafeInteger(cdOffset)) return null;
+  }
+  if (entryCount > MAX_ZIP_ENTRIES || cdOffset < 0 || cdOffset >= buf.length) return null;
 
   const entries: ZipEntry[] = [];
   let pos = cdOffset;
   for (let i = 0; i < entryCount && pos + 46 <= buf.length; i += 1) {
     if (buf.readUInt32LE(pos) !== ZIP_CD_SIG) return null;
     const method = buf.readUInt16LE(pos + 10);
-    const compSize = buf.readUInt32LE(pos + 20);
-    const uncompSize = buf.readUInt32LE(pos + 24);
+    let compSize = buf.readUInt32LE(pos + 20);
+    let uncompSize = buf.readUInt32LE(pos + 24);
     const nameLen = buf.readUInt16LE(pos + 28);
     const extraLen = buf.readUInt16LE(pos + 30);
     const commentLen = buf.readUInt16LE(pos + 32);
-    const localOffset = buf.readUInt32LE(pos + 42);
+    let localOffset = buf.readUInt32LE(pos + 42);
     const nameEnd = pos + 46 + nameLen;
-    if (nameEnd > buf.length) return null;
+    const extraEnd = nameEnd + extraLen;
+    if (extraEnd > buf.length) return null;
+    if (compSize === ZIP_U32_MAX || uncompSize === ZIP_U32_MAX || localOffset === ZIP_U32_MAX) {
+      const z64 = readZip64Extra(buf, nameEnd, extraEnd, uncompSize, compSize, localOffset);
+      if (!z64) return null;
+      uncompSize = z64.uncompSize;
+      compSize = z64.compSize;
+      localOffset = z64.localOffset;
+    }
     entries.push({
       name: buf.subarray(pos + 46, nameEnd).toString('utf8'),
       method,
@@ -87,7 +166,7 @@ function readZipDirectory(buf: Buffer): ZipEntry[] | null {
       uncompSize,
       localOffset,
     });
-    pos = nameEnd + extraLen + commentLen;
+    pos = extraEnd + commentLen;
   }
   return entries;
 }
@@ -175,6 +254,10 @@ export async function readOoxmlDocument(
   _ctx: ReaderContext,
 ): Promise<ExtractResult> {
   const buf = await readFile(req.file_path);
+  if (buf.length >= OLE2_SIG.length && buf.subarray(0, OLE2_SIG.length).equals(OLE2_SIG)) {
+    // Legacy binary Office (.doc/.xls/.ppt) misnamed as OOXML or password-encrypted OOXML container.
+    return { status: 'skipped', reason: 'unsupported_mime' };
+  }
   const entries = readZipDirectory(buf);
   if (!entries) return { status: 'failed', error: 'child_failed', retryable: false };
 

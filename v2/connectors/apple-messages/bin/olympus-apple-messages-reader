@@ -22,6 +22,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -37,6 +38,39 @@ NANO_THRESHOLD = 1_000_000_000_000
 NS_PER_MS = 1_000_000
 MS_PER_SEC = 1_000
 GROUP_CHAT_STYLE = 43
+MAX_ATTACHMENT_BYTES = 64 * 1024 * 1024  # matches EXTRACT_MAX_FILE_BYTES default
+
+
+def stage_local_attachment(
+    raw_path: str | None,
+    display_name: str | None,
+    spool_dir: Path | None,
+    rowid: int,
+    att_idx: int,
+) -> tuple[str | None, int | None]:
+    """Copies a readable Apple Messages attachment into <spool_dir>/media/ for sandboxed extraction."""
+    if not raw_path or spool_dir is None:
+        return (None, None)
+    try:
+        src = Path(raw_path).expanduser()
+        if not src.is_file():
+            return (None, None)
+        size = src.stat().st_size
+        if size <= 0 or size > MAX_ATTACHMENT_BYTES:
+            return (None, None)
+        base = os.path.basename(display_name or src.name) or f"att-{att_idx}"
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._") or f"att-{att_idx}"
+        safe = safe[:96]
+        media_dir = spool_dir / "media"
+        media_dir.mkdir(parents=True, exist_ok=True)
+        dest_name = f"{rowid}-{att_idx}-{safe}"
+        dest = media_dir / dest_name
+        tmp = media_dir / f".{dest_name}.tmp"
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dest)
+        return (f"spool/media/{dest_name}", int(size))
+    except Exception:
+        return (None, None)
 
 
 def default_chat_db() -> Path:
@@ -174,7 +208,12 @@ def read_chats(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     return out
 
 
-def read_messages_after(conn: sqlite3.Connection, last_rowid: int, limit: int) -> list[dict[str, Any]]:
+def read_messages_after(
+    conn: sqlite3.Connection,
+    last_rowid: int,
+    limit: int,
+    spool_dir: Path | None = None,
+) -> list[dict[str, Any]]:
     msg_cols = table_columns(conn, "message")
     attr_expr = "m.attributedBody" if "attributedbody" in msg_cols else "NULL"
     reply_expr = "m.thread_originator_guid" if "thread_originator_guid" in msg_cols else "NULL"
@@ -206,7 +245,7 @@ def read_messages_after(conn: sqlite3.Connection, last_rowid: int, limit: int) -
     ).fetchall()
 
     msg_ids = [int(r[0]) for r in rows]
-    att_by_msg: dict[int, tuple[str | None, str | None]] = {}
+    att_by_msg: dict[int, list[dict[str, Any]]] = {}
     if msg_ids:
         placeholders = ",".join("?" for _ in msg_ids)
         try:
@@ -221,9 +260,26 @@ def read_messages_after(conn: sqlite3.Connection, last_rowid: int, limit: int) -
                 msg_ids,
             ).fetchall():
                 key = int(mid)
-                if key not in att_by_msg:
-                    fname = transfer_name or (os.path.basename(filename) if filename else None)
-                    att_by_msg[key] = (str(fname) if fname else None, str(mime) if mime else None)
+                att_list = att_by_msg.setdefault(key, [])
+                fname = transfer_name or (os.path.basename(filename) if filename else None)
+                local_rel, size_bytes = stage_local_attachment(
+                    str(filename) if filename else None,
+                    str(fname) if fname else None,
+                    spool_dir,
+                    key,
+                    len(att_list),
+                )
+                att_rec: dict[str, Any] = {}
+                if fname:
+                    att_rec["filename"] = str(fname)
+                if mime:
+                    att_rec["mime"] = str(mime)
+                if local_rel:
+                    att_rec["local_rel"] = local_rel
+                if size_bytes is not None:
+                    att_rec["size_bytes"] = size_bytes
+                if att_rec:
+                    att_list.append(att_rec)
         except Exception:
             pass
 
@@ -244,7 +300,8 @@ def read_messages_after(conn: sqlite3.Connection, last_rowid: int, limit: int) -
         apple_date = int(row[7] or 0)
         reply_to = str(row[8]) if row[8] else None
         assoc_type = int(row[9] or 0)
-        att_name, att_mime = att_by_msg.get(rowid, (None, None))
+        atts = att_by_msg.get(rowid, [])
+        first_att = atts[0] if atts else {}
         entry: dict[str, Any] = {
             "rowid": rowid,
             "guid": guid,
@@ -260,10 +317,16 @@ def read_messages_after(conn: sqlite3.Connection, last_rowid: int, limit: int) -
             entry["reply_to_guid"] = reply_to
         if assoc_type:
             entry["associated_message_type"] = assoc_type
-        if att_name:
-            entry["attachment_filename"] = att_name
-        if att_mime:
-            entry["attachment_mime"] = att_mime
+        if first_att.get("filename"):
+            entry["attachment_filename"] = first_att["filename"]
+        if first_att.get("mime"):
+            entry["attachment_mime"] = first_att["mime"]
+        if first_att.get("local_rel"):
+            entry["attachment_local_rel"] = first_att["local_rel"]
+        if first_att.get("size_bytes") is not None:
+            entry["attachment_size_bytes"] = first_att["size_bytes"]
+        if len(atts) > 1 or first_att.get("local_rel"):
+            entry["attachments"] = atts
         out.append(entry)
     return out
 
@@ -488,7 +551,7 @@ def run_scan(state_dir: Path) -> int:
         include_all_rosters = (now_ms - state["roster_synced_at"]) >= 86_400_000
 
         while True:
-            msgs = read_messages_after(conn, last_rowid, BATCH_SIZE)
+            msgs = read_messages_after(conn, last_rowid, BATCH_SIZE, spool_dir=spool_dir)
             if not msgs and not (include_all_rosters and batches_written == 0 and all_chats):
                 break
             done = len(msgs) < BATCH_SIZE
@@ -500,7 +563,7 @@ def run_scan(state_dir: Path) -> int:
             payload = {
                 "chats": batch_chats,
                 "messages": msgs,
-                "contacts": contacts if batches_written == 0 else [],
+                "contacts": contacts,
                 "synced_at_ms": now_ms,
                 "done": done,
             }

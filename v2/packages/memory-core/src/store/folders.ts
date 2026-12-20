@@ -162,11 +162,31 @@ export function createStoreFolders(
       if (readonly) throw new Error('Store is read-only');
       const id = folderId.trim();
       if (!id) return null;
+      const resolveOneEffective = (accountId: string, targetId: string): SyncMode | null => {
+        const row = db
+          .prepare(
+            `WITH RECURSIVE anc(folder_id, parent_folder_id, sync_mode, depth) AS (
+               SELECT id, parent_folder_id, sync_mode, 0
+                 FROM folders
+                WHERE account_id = ? AND id = ?
+               UNION ALL
+               SELECT p.id, p.parent_folder_id, p.sync_mode, a.depth + 1
+                 FROM anc a
+                 JOIN folders p ON p.id = a.parent_folder_id
+                WHERE a.sync_mode IS NULL AND a.depth < ?
+             )
+             SELECT sync_mode FROM anc WHERE sync_mode IS NOT NULL LIMIT 1`,
+            'folder_resolve_one_effective',
+          )
+          .get<{ sync_mode: SyncMode }>(accountId, targetId, limits.LIST_MAX_LIMIT);
+        return row?.sync_mode ?? null;
+      };
       return db.transaction(() => {
         const prev = db
           .prepare('SELECT * FROM folders WHERE id = ?', 'folder_get_before_mode')
           .get<Folder>(id);
         if (!prev) return null;
+        const prevEffective = resolveOneEffective(prev.account_id, id);
         const updated = db
           .prepare(
             'UPDATE folders SET sync_mode = ? WHERE id = ? RETURNING *',
@@ -213,6 +233,15 @@ export function createStoreFolders(
         }
         if (prev.sync_mode !== syncMode) {
           markFolderSyncDirty(db);
+        }
+        const nextEffective = resolveOneEffective(prev.account_id, id);
+        if (prevEffective === 'skip' && nextEffective !== 'skip') {
+          // Items inside a skipped folder were dropped at ingest and never persisted.
+          // Reset the account cursor to force a full recrawl so the newly promoted subtree is fetched.
+          db.prepare(
+            `UPDATE accounts SET cursor_json = ?, updated_at = ? WHERE id = ?`,
+            'folder_skip_promote_reset_cursor',
+          ).run(JSON.stringify({ force_full_crawl: true }), Date.now(), prev.account_id);
         }
         invalidateFolderTreeCache(db, prev.account_id);
         return written(updated);

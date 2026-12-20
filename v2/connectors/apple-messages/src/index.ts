@@ -40,7 +40,7 @@ export const APPLE_MESSAGES_SOURCE_DESCRIPTOR: Core.SourceDescriptor =
         partId: PART,
         displayName: 'Messages & Contacts',
         recordKind: 'text',
-        freshness: { mode: 'push' },
+        freshness: { mode: 'push', localScheduledIntervalLimit: 'SYNC_INTERVAL_FREQUENT_MS' },
         costModel: { kind: 'free' },
       },
     ],
@@ -200,13 +200,19 @@ export function createAppleMessagesConnector(): Core.Connector {
             const batch = buildAppleMessagesBatch({
               chats: i === 0 ? msgChats.slice(0, maxBatch) : [],
               messages: msgSlice,
-              contacts: i === 0 ? contacts : [],
+              contacts,
               synced_at_ms: syncedAtMs,
               max_participants: maxBatch,
               done: done && isLast,
             });
             await ctx.emit(batch);
             emitted += batch.items.length;
+            for (const item of batch.items) {
+              const lp = item.attachment_ref?.local_path;
+              if (lp && localRelInside(lp, HANDOVER)) {
+                await local.remove(lp).catch(() => undefined);
+              }
+            }
           }
         }
         await local.remove(rel);

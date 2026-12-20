@@ -27,7 +27,7 @@ import { placeholders } from './filters.ts';
 import { parseItemOriginal, parseJsonObject } from './helpers.ts';
 import { runWriteTx } from './write-path.ts';
 
-export const INGESTION_RECONCILER_VERSION = 4;
+export const INGESTION_RECONCILER_VERSION = 5;
 const MAX_AUTO_REQUEUE_PER_VERSION = 3; // number-ok: bounded automatic unpark retries per extractor_version
 const AUDIT_BUCKET_MAX_ROWS = 2_000; // number-ok: bounded aggregate bucket cap for doctor --ingestion
 
@@ -914,7 +914,7 @@ export function reconcileIngestionTx(
     }
   }
 
-  // 6. Repair any `work_owed(stage='extract')` drift so queue consistency invariant always holds.
+  // 6. Repair any `work_owed(stage='extract')` drift and clean up stale empty-text `embed` parks.
   workOwedRepaired = db.transaction(() => {
     const ins = db
       .prepare(
@@ -944,7 +944,70 @@ export function reconcileIngestionTx(
         'ing_rec_repair_del',
       )
       .run(LEVEL_SECRET).changes;
-    return ins + del;
+    // Clear legacy parked/owed embed rows for items with zero-length text (nothing to chunk or embed).
+    const delEmptyEmbedWf = db
+      .prepare(
+        `DELETE FROM work_failures
+         WHERE stage = 'embed'
+           AND item_id IN (
+             SELECT wf.item_id FROM work_failures wf
+             LEFT JOIN items i ON i.id = wf.item_id
+             WHERE wf.stage = 'embed'
+               AND (i.id IS NULL OR i.status != 'live' OR i.body_chars <= 0)
+           )`,
+        'ing_rec_clean_empty_embed_wf',
+      )
+      .run().changes;
+    const delEmptyEmbedOwed = db
+      .prepare(
+        `DELETE FROM work_owed
+         WHERE stage = 'embed'
+           AND item_id IN (
+             SELECT w.item_id FROM work_owed w
+             LEFT JOIN items i ON i.id = w.item_id
+             WHERE w.stage = 'embed'
+               AND (i.id IS NULL OR i.status != 'live' OR i.body_chars <= 0)
+           )`,
+        'ing_rec_clean_empty_embed_owed',
+      )
+      .run().changes;
+    // On reconciler/extractor upgrade, unpark transient embed failures (stalled/provider/cancelled) once.
+    if (versionChanged || input.force) {
+      const embedRecoverable = db
+        .prepare(
+          `SELECT wf.item_id, wf.requeue_count
+           FROM work_failures wf
+           JOIN items i ON i.id = wf.item_id
+           WHERE wf.stage = 'embed' AND wf.parked = 1
+             AND i.status = 'live' AND i.body_chars > 0
+             AND wf.last_error IN ('stalled', 'provider_error', 'model_unavailable', 'cancelled')
+             AND wf.requeue_count < ?
+           LIMIT ?`,
+          'ing_rec_unpark_embed_sel',
+        )
+        .all<{ item_id: string; requeue_count: number }>(
+          pageSize,
+          MAX_AUTO_REQUEUE_PER_VERSION,
+          pageSize,
+        );
+      const unparkEmbedWf = db.prepare(
+        `UPDATE work_failures
+            SET parked = 0, attempts = 0, next_attempt_at = ?,
+                requeue_count = requeue_count + 1, last_reconciled_version = ?
+          WHERE item_id = ? AND stage = 'embed'`,
+        'ing_rec_unpark_embed_wf',
+      );
+      const unparkEmbedOwed = db.prepare(
+        `UPDATE work_owed SET parked = 0, ready_at = ? WHERE item_id = ? AND stage = 'embed'`,
+        'ing_rec_unpark_embed_owed',
+      );
+      for (const row of embedRecoverable) {
+        unparkEmbedWf.run(input.now_ms, input.extractor_version, row.item_id);
+        unparkEmbedOwed.run(input.now_ms, row.item_id);
+        parkedUnparked += 1;
+      }
+    }
+    return ins + del + delEmptyEmbedWf + delEmptyEmbedOwed;
   })();
 
   const totalRequeued =

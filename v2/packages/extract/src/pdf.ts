@@ -18,6 +18,7 @@ import { assertAbsolutePath, openScratchDir, withScratchDir } from './scratch.ts
 
 export const PDF_MIME_TYPES: readonly string[] = ['application/pdf'];
 const PDF_OCR_MAX_PAGES = 20; // number-ok: cap scanned-PDF OCR at 20 pages so huge scans never hang
+const PDF_OCR_BATCH_PAGES = 4; // number-ok: rasterize 4 pages per pdftoppm call so heavy scans never hit stallMs
 const PDF_OCR_DPI = 150; // number-ok: crisp 150 DPI rasterization for scanned document OCR
 const PDF_STDERR_CAP = 2048; // number-ok: bounded stderr capture for encrypted-PDF detection
 const PDF_ENCRYPTED_EXIT = 3; // number-ok: Poppler pdftotext exit code 3 = permissions/password error
@@ -90,7 +91,7 @@ export function createPdfExtractor(options: PdfExtractorOptions): Extractor {
 
   return {
     name: options.name ?? 'pdf-extractor',
-    capabilityVersion: 'pdf-extractor:2',
+    capabilityVersion: 'pdf-extractor:3',
     supportedMimeTypes: pdftotextCmd ? PDF_MIME_TYPES : [],
     doctor() {
       const sandbox = getSandbox();
@@ -166,33 +167,48 @@ export function createPdfExtractor(options: PdfExtractorOptions): Extractor {
           return { status: 'skipped', reason: 'file_empty' };
         }
         const pagePrefix = join(scratchDir, 'page');
-        const renderRes = await runSandboxedChild({
-          sandbox,
-          scope: { inputPath: checked.realPath, scratchDir },
-          command: pdftoppmCmd,
-          args: [
-            '-png',
-            '-r',
-            String(PDF_OCR_DPI),
-            '-f',
-            '1',
-            '-l',
-            String(PDF_OCR_MAX_PAGES),
-            checked.realPath,
-            pagePrefix,
-          ],
-          stallMs,
-          label: 'pdftoppm',
-          signal: req.signal,
-        });
-        if (renderRes.aborted) return { status: 'failed', error: 'aborted', retryable: true };
-        if (renderRes.stalled) return { status: 'failed', error: 'child_stalled', retryable: true };
-        if (!renderRes.ok) {
-          return { status: 'skipped', reason: 'file_empty' };
+        const seenPages = new Set<string>();
+        const entries: string[] = [];
+        for (let firstPage = 1; firstPage <= PDF_OCR_MAX_PAGES; firstPage += PDF_OCR_BATCH_PAGES) {
+          const lastPage = Math.min(PDF_OCR_MAX_PAGES, firstPage + PDF_OCR_BATCH_PAGES - 1);
+          const renderRes = await runSandboxedChild({
+            sandbox,
+            scope: { inputPath: checked.realPath, scratchDir },
+            command: pdftoppmCmd,
+            args: [
+              '-png',
+              '-r',
+              String(PDF_OCR_DPI),
+              '-f',
+              String(firstPage),
+              '-l',
+              String(lastPage),
+              checked.realPath,
+              pagePrefix,
+            ],
+            stallMs,
+            label: 'pdftoppm',
+            signal: req.signal,
+          });
+          if (renderRes.aborted) return { status: 'failed', error: 'aborted', retryable: true };
+          if (renderRes.stalled) {
+            if (entries.length > 0) break;
+            return { status: 'failed', error: 'child_stalled', retryable: true };
+          }
+          if (!renderRes.ok) {
+            if (entries.length > 0) break;
+            return { status: 'skipped', reason: 'file_empty' };
+          }
+          const dirEntries = (await readdir(scratchDir).catch(() => []))
+            .filter((name) => /^page-\d+\.png$/i.test(name) && !seenPages.has(name))
+            .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+          if (dirEntries.length === 0) break;
+          for (const name of dirEntries) {
+            seenPages.add(name);
+            entries.push(name);
+          }
+          if (dirEntries.length < lastPage - firstPage + 1) break;
         }
-        const entries = (await readdir(scratchDir).catch(() => []))
-          .filter((name) => /^page-\d+\.png$/i.test(name))
-          .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
         if (entries.length === 0) {
           return { status: 'skipped', reason: 'file_empty' };
         }

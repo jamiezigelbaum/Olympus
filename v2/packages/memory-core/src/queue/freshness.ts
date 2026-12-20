@@ -82,6 +82,7 @@ function accountScheduledIntervalMs(
   descriptor: SourceDescriptor | undefined,
   partId: string,
   limits: Limits,
+  hasLocalHelper = false,
 ): number {
   const part = findPart(descriptor, partId);
   const limitName =
@@ -89,7 +90,9 @@ function accountScheduledIntervalMs(
       ? part.freshness.intervalLimit
       : part?.freshness.mode === 'on_ask'
         ? part.freshness.scheduledIntervalLimit
-        : undefined;
+        : part?.freshness.mode === 'push' && hasLocalHelper
+          ? part.freshness.localScheduledIntervalLimit
+          : undefined;
   return limitName ? limits[limitName] : 0;
 }
 
@@ -97,11 +100,15 @@ export function accountNextScheduledMs(
   account: Account,
   descriptor: SourceDescriptor | undefined,
   limits: Limits,
+  hasLocalHelper = false,
 ): number | null {
   if (account.status === 'paused' || account.status === 'auth_error') return null;
-  const interval = accountScheduledIntervalMs(descriptor, account.part, limits);
+  const interval = accountScheduledIntervalMs(descriptor, account.part, limits, hasLocalHelper);
   if (interval <= 0) return null;
-  const last = account.last_success_at ?? account.last_attempt_at;
+  const last =
+    account.last_success_at !== null && account.last_attempt_at !== null
+      ? Math.max(account.last_success_at, account.last_attempt_at)
+      : (account.last_success_at ?? account.last_attempt_at);
   const due = last !== null ? last + interval : account.created_at;
   return account.next_attempt_at !== null && account.next_attempt_at > due
     ? account.next_attempt_at
@@ -292,6 +299,7 @@ export function runAccountSync(
   const admitted = deps.admit(async (signal): Promise<SourceFreshnessEntry> => {
     deps.onSyncStart(account.id);
     let updated: Account | null = null;
+    let latestAccount: Account = account;
     let deferUntilMs: number | undefined;
     try {
       const checkCap = async (): Promise<SourceFreshnessEntry | null> => {
@@ -322,6 +330,7 @@ export function runAccountSync(
         const heldCap = await checkCap();
         if (heldCap) return heldCap;
         const current = (await deps.store.getAccount(account.id)) ?? account;
+        latestAccount = current;
         if (signal.aborted) {
           return makeEntry(current, 'skipped', deps.nowMs());
         }
@@ -341,9 +350,10 @@ export function runAccountSync(
         );
         const now = deps.nowMs();
         if (res.outcome === 'ok') {
+          const preservePushSuccess = part.freshness.mode === 'push' && res.items_emitted === 0;
           updated = await deps.store.updateAccountHealth(current.id, {
             status: 'active',
-            last_success_at: now,
+            last_success_at: preservePushSuccess ? current.last_success_at : now,
             last_attempt_at: now,
             next_attempt_at: null,
             consecutive_failures: 0,
@@ -394,7 +404,9 @@ export function runAccountSync(
           err instanceof Error ? err.message : String(err),
         );
       }
-      const fail = await recordSyncFailure(deps, account, code, 0);
+      const freshAccount =
+        (await deps.store.getAccount(account.id).catch(() => null)) ?? latestAccount;
+      const fail = await recordSyncFailure(deps, freshAccount, code, 0);
       updated = fail.updated;
       return fail.entry;
     } finally {
@@ -445,6 +457,9 @@ export async function runFreshnessRequest(
         try {
           const now = deps.nowMs();
           if (signal.aborted) {
+            return makeEntry(account, 'skipped', now);
+          }
+          if (!options?.force && (account.status === 'paused' || account.status === 'auth_error')) {
             return makeEntry(account, 'skipped', now);
           }
           await deps.helperSupervisor?.reconcileAccount(account, descriptor);

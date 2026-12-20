@@ -71,9 +71,25 @@ function mkItem(id: string, ts: number, rest: Partial<Item>): Item {
   const canonical_url = `https://x.com/i/web/status/${id}`;
   return { ...BASE, external_id: id, canonical_url, saved_at: ts, ...rest };
 }
-export const makeTombstone = (id: string, ts: number, reason: string) =>
-  mkItem(id, ts, { status: 'deleted', body_text: null, metadata: { unavailable_reason: reason } });
-export function normalizePost(post: Rec, page: Page, ownerId: string, ts: number) {
+export const makeTombstone = (
+  id: string,
+  ts: number,
+  reason: string,
+  part: 'bookmarks' | 'posts' = 'bookmarks',
+) =>
+  mkItem(id, ts, {
+    part,
+    status: 'deleted',
+    body_text: null,
+    metadata: { unavailable_reason: reason },
+  });
+export function normalizePost(
+  post: Rec,
+  page: Page,
+  ownerId: string,
+  ts: number,
+  part: 'bookmarks' | 'posts' = 'bookmarks',
+) {
   const id = idStr(post.id)!;
   let { text: body_text, urls } = expandText(post, id);
   let qAuthor: string | null = null;
@@ -96,7 +112,7 @@ export function normalizePost(post: Rec, page: Page, ownerId: string, ts: number
     const url = str(m.url) ?? str(m.preview_image_url);
     return [{ media_key: str(m.media_key), type: str(m.type), url, alt_text: str(m.alt_text) }];
   });
-  if (!body_text && !media.length) return makeTombstone(id, ts, 'empty_stub');
+  if (!body_text && !media.length) return makeTombstone(id, ts, 'empty_stub', part);
   const aid = idStr(post.author_id);
   const a = aid ? page.users.get(aid) : undefined;
   const [u, n] = [str(a?.username), str(a?.name)];
@@ -123,5 +139,5 @@ export function normalizePost(post: Rec, page: Page, ownerId: string, ts: number
     author_name: n,
   });
   const sP = sender ? { sender } : {};
-  return mkItem(id, ts, { status: 'live', title, body_text, authored_at, ...sP, metadata });
+  return mkItem(id, ts, { part, status: 'live', title, body_text, authored_at, ...sP, metadata });
 }

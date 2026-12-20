@@ -11,6 +11,7 @@ import {
   parseRoamArchive,
 } from './parsers-notes-ai.ts';
 
+export { ArchiveParseError } from './hash.ts';
 export * from './parsers-comms.ts';
 export * from './parsers-notes-ai.ts';
 
@@ -102,7 +103,7 @@ export const ARCHIVE_IMPORTS_SOURCE_DESCRIPTOR: Core.SourceDescriptor =
       labels: false,
       senders: true,
       media: false,
-      children: false,
+      children: true,
     },
     ruleGroupings: ['source', 'account', 'conversation', 'person', 'item'],
     parts: ARCHIVE_PARTS,
@@ -132,6 +133,61 @@ export function parseArchiveContent(
     case 'claude':
       return parseClaudeArchive(content, now);
   }
+}
+
+const DEFAULT_ARCHIVE_CHUNK_SIZE = 500; // number-ok: matches PUSH_BATCH_MAX_ITEMS default
+
+/** Splits a NormalizedBatch into bounded chunks (<= maxItems each) safe for /v1/ingest push. */
+export function chunkArchiveBatch(
+  batch: Core.NormalizedBatch,
+  maxItems = DEFAULT_ARCHIVE_CHUNK_SIZE,
+): Core.NormalizedBatch[] {
+  const cap = Math.max(1, Math.trunc(maxItems));
+  const convs = batch.conversations ?? [];
+  const folders = batch.folders ?? [];
+  const items = batch.items;
+  if (convs.length <= cap && folders.length <= cap && items.length <= cap) {
+    return [batch];
+  }
+  const out: Core.NormalizedBatch[] = [];
+  for (let i = 0; i < folders.length; i += cap) {
+    out.push({ folders: folders.slice(i, i + cap), items: [], done: false });
+  }
+  for (let i = 0; i < convs.length; i += cap) {
+    out.push({ conversations: convs.slice(i, i + cap), items: [], done: false });
+  }
+  if (items.length === 0) {
+    if (out.length === 0) return [batch];
+    const last = out[out.length - 1]!;
+    out[out.length - 1] = {
+      ...last,
+      ...(batch.cursor ? { cursor: batch.cursor } : {}),
+      done: batch.done,
+    };
+    return out;
+  }
+  for (let i = 0; i < items.length; i += cap) {
+    const isLast = i + cap >= items.length;
+    out.push({
+      items: items.slice(i, i + cap),
+      ...(isLast && batch.cursor ? { cursor: batch.cursor } : {}),
+      done: isLast ? batch.done : false,
+    });
+  }
+  return out;
+}
+
+export function parseArchiveContentBatches(
+  format: ArchiveFormat,
+  content: string,
+  options: {
+    readonly chatTitle?: string;
+    readonly nowMs?: number;
+    readonly maxItems?: number;
+  } = {},
+): Core.NormalizedBatch[] {
+  const full = parseArchiveContent(format, content, options);
+  return chunkArchiveBatch(full, options.maxItems);
 }
 
 export function createArchiveImportsConnector(): Core.Connector {

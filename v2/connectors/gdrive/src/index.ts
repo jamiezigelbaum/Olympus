@@ -179,7 +179,7 @@ export function createGDriveConnector(options: GDriveConnectorOptions = {}): Cor
       const ownerEmail = N.str(cur.owner_email)?.toLowerCase();
       const baseCursor = ownerEmail ? { owner_email: ownerEmail } : {};
       let pageToken = N.str(cur.pageToken);
-      let didReset = cur.did_reset === true;
+      let didReset = cur.did_reset === true || cur.force_full_crawl === true;
 
       if (pageToken) {
         let tokenExpired = false;

@@ -97,6 +97,7 @@ const rt = (path: string, kind: 'file' | 'tree', reason: string): SandboxReadEnt
 export const DARWIN_RUNTIME_READS: readonly SandboxReadEntry[] = [
   rt('/', 'file', 'dyld and Bun abort with SIGABRT on startup without opening root directory'),
   rt('/opt/homebrew/Cellar', 'tree', 'Homebrew ffmpeg aborts (dyld libavdevice) without Cellar'),
+  rt('/usr/local/Cellar', 'tree', 'Intel Homebrew ffmpeg shared libraries'),
 ];
 
 // Found by test starting from empty: neither Bun nor ffmpeg requires any Mach service on macOS.
@@ -185,6 +186,34 @@ export function resolveToolPath(command: string, searchPath: readonly string[]):
     if (isExecutableFile(candidate)) return realpathSync(candidate);
   }
   return null;
+}
+
+const FFMPEG_VERSION_PROBE_TIMEOUT_MS = 3_000; // number-ok: bounded local -version probe timeout
+const ffmpegMajorVersionCache = new Map<string, number | null>();
+
+/** Probes ffmpeg's major version once per resolved binary path (e.g. 6, 7, 9). */
+export function probeFfmpegMajorVersion(ffmpegPath: string): number | null {
+  const cached = ffmpegMajorVersionCache.get(ffmpegPath);
+  if (cached !== undefined) return cached;
+  let major: number | null = null;
+  try {
+    const res = spawnSync(ffmpegPath, ['-version'], {
+      encoding: 'utf8',
+      timeout: FFMPEG_VERSION_PROBE_TIMEOUT_MS,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    if (res.status === 0 && typeof res.stdout === 'string') {
+      const m = /ffmpeg version (?:n)?(\d+)\./i.exec(res.stdout);
+      if (m) {
+        const parsed = Number(m[1]);
+        if (Number.isInteger(parsed) && parsed > 0) major = parsed;
+      }
+    }
+  } catch {
+    major = null;
+  }
+  ffmpegMajorVersionCache.set(ffmpegPath, major);
+  return major;
 }
 
 function escapeSeatbeltPath(target: string): string {

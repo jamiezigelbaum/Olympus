@@ -65,7 +65,10 @@ export type SourceFreshnessSpec =
       readonly mode: 'on_ask';
       readonly scheduledIntervalLimit?: LimitName;
     }
-  | { readonly mode: 'push' };
+  | {
+      readonly mode: 'push';
+      readonly localScheduledIntervalLimit?: LimitName;
+    };
 
 export type SourceCostModel =
   | { readonly kind: 'free' }

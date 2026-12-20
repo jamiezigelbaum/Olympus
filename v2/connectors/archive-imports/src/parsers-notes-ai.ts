@@ -2,7 +2,7 @@
 // and ChatGPT / Claude data exports (M3, R22, Plan §4.1).
 
 import type * as Core from '@olympus/memory-core';
-import { hashId } from './hash.ts';
+import { ArchiveParseError, hashId, safeParseArchiveJson } from './hash.ts';
 
 function parseTs(raw: unknown, fallback: number): number {
   if (typeof raw === 'number' && Number.isFinite(raw)) {
@@ -17,12 +17,14 @@ function parseTs(raw: unknown, fallback: number): number {
 
 /** 4. Reflect JSON export parser */
 export function parseReflectArchive(rawJson: string, nowMs = Date.now()): Core.NormalizedBatch {
-  const parsed = JSON.parse(rawJson) as
-    | readonly Record<string, unknown>[]
-    | { readonly notes?: readonly Record<string, unknown>[] };
-  const notes: readonly Record<string, unknown>[] = Array.isArray(parsed)
-    ? parsed
-    : ((parsed as { readonly notes?: readonly Record<string, unknown>[] }).notes ?? []);
+  const parsed = safeParseArchiveJson(rawJson, 'reflect');
+  if (!parsed || typeof parsed !== 'object') {
+    throw new ArchiveParseError('reflect', 'expected JSON array or object');
+  }
+  const rawNotes = Array.isArray(parsed) ? parsed : (parsed as { readonly notes?: unknown }).notes;
+  const notes: readonly Record<string, unknown>[] = Array.isArray(rawNotes)
+    ? (rawNotes as readonly Record<string, unknown>[])
+    : [];
   const items: Core.NormalizedItem[] = [];
   for (let i = 0; i < notes.length; i += 1) {
     const n = notes[i]!;
@@ -61,7 +63,11 @@ function flattenRoamBlocks(blocks: readonly RoamBlock[] | undefined, depth = 0):
 
 /** 5. Roam Research JSON graph export parser */
 export function parseRoamArchive(rawJson: string, nowMs = Date.now()): Core.NormalizedBatch {
-  const pages = JSON.parse(rawJson) as ReadonlyArray<{
+  const parsed = safeParseArchiveJson(rawJson, 'roam');
+  if (!Array.isArray(parsed)) {
+    throw new ArchiveParseError('roam', 'expected JSON array of pages');
+  }
+  const pages = parsed as ReadonlyArray<{
     readonly title?: string;
     readonly uid?: string;
     readonly 'create-time'?: number;
@@ -154,7 +160,11 @@ export function parseEvernoteEnexArchive(rawXml: string, nowMs = Date.now()): Co
 
 /** 7a. ChatGPT data export (conversations.json) parser */
 export function parseChatGptArchive(rawJson: string, nowMs = Date.now()): Core.NormalizedBatch {
-  const convs = JSON.parse(rawJson) as ReadonlyArray<{
+  const parsed = safeParseArchiveJson(rawJson, 'chatgpt');
+  if (!Array.isArray(parsed)) {
+    throw new ArchiveParseError('chatgpt', 'expected JSON array of conversations');
+  }
+  const convs = parsed as ReadonlyArray<{
     readonly id?: string;
     readonly title?: string;
     readonly create_time?: number;
@@ -224,7 +234,11 @@ export function parseChatGptArchive(rawJson: string, nowMs = Date.now()): Core.N
 
 /** 7b. Claude data export (conversations.json) parser */
 export function parseClaudeArchive(rawJson: string, nowMs = Date.now()): Core.NormalizedBatch {
-  const convs = JSON.parse(rawJson) as ReadonlyArray<{
+  const parsed = safeParseArchiveJson(rawJson, 'claude');
+  if (!Array.isArray(parsed)) {
+    throw new ArchiveParseError('claude', 'expected JSON array of conversations');
+  }
+  const convs = parsed as ReadonlyArray<{
     readonly uuid?: string;
     readonly name?: string;
     readonly created_at?: string;

@@ -286,6 +286,39 @@ describe('built-in sandboxed document extractors', () => {
         Buffer.concat([Buffer.alloc(16, 0), Buffer.from([0xff, 0xfb, 0x90, 0x00])]),
       );
       expect(await sniffMediaDemuxer(paddedMp3Path, 'audio')).toBe('mp3');
+
+      // 4. OLE2 binary file misnamed as .docx returns skipped/unsupported_mime instead of child_failed.
+      const ole2Path = join(inputsDir, 'legacy.docx');
+      await writeFile(
+        ole2Path,
+        Buffer.concat([
+          Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]),
+          Buffer.alloc(64),
+        ]),
+      );
+      const ole2Res = await runner.extract({
+        item_id: 'item-ole2',
+        file_path: ole2Path,
+        filename: 'legacy.docx',
+        mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        size_bytes: 72,
+      });
+      expect(ole2Res.status).toBe('skipped');
+      if (ole2Res.status === 'skipped') {
+        expect(ole2Res.reason).toBe('unsupported_mime');
+      }
+
+      // 5. HEIF magic bytes sniff as 'heif'.
+      const heicStub = join(inputsDir, 'photo.heic');
+      await writeFile(
+        heicStub,
+        Buffer.concat([
+          Buffer.from([0x00, 0x00, 0x00, 0x18]),
+          Buffer.from('ftypheic', 'ascii'),
+          Buffer.alloc(12),
+        ]),
+      );
+      expect(await sniffMediaDemuxer(heicStub, 'image')).toBe('heif');
     });
   });
 });

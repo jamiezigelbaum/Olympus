@@ -644,10 +644,17 @@ test(
         assert.equal((await get('wavEmpty')).extract_error, 'empty');
       }
 
+      const heifSupported = Boolean(extractors[1]?.supports?.('image/heif', 'phone.heic'));
       assert.equal((await get('svg')).extract_status, 'skipped');
       assert.equal((await get('svg')).extract_error, 'unsupported');
-      assert.equal((await get('heif')).extract_status, 'skipped');
-      assert.equal((await get('heif')).extract_error, 'unsupported');
+      if (heifSupported) {
+        // Synthetic HEIF stub has no image frames -> must fail sandbox decode, never reach see()
+        assert.equal((await get('heif')).extract_status, 'failed');
+        assert.equal((await get('heif')).extract_error, 'invalid_media');
+      } else {
+        assert.equal((await get('heif')).extract_status, 'skipped');
+        assert.equal((await get('heif')).extract_error, 'unsupported');
+      }
       assert.equal((await get('video')).extract_status, 'skipped');
       assert.equal((await get('video')).extract_error, 'unsupported');
       assert.equal((await get('zipBin')).extract_status, 'skipped');

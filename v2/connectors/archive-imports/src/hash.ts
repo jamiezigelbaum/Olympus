@@ -1,4 +1,21 @@
-// Pure deterministic stable ID hash for archive items (zero node:* imports per Rule 2).
+// Pure deterministic stable ID hash and safe JSON parser for archive items (zero node:* imports per Rule 2).
+
+export class ArchiveParseError extends Error {
+  readonly format: string;
+  constructor(format: string, message: string) {
+    super(`Invalid ${format} archive: ${message}`);
+    this.name = 'ArchiveParseError';
+    this.format = format;
+  }
+}
+
+export function safeParseArchiveJson(raw: string, format: string): unknown {
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch (err) {
+    throw new ArchiveParseError(format, err instanceof Error ? err.message : 'malformed JSON');
+  }
+}
 
 export function hashId(prefix: string, seed: string): string {
   let h1 = 0x811c9dc5; // number-ok: FNV-1a 32-bit offset basis

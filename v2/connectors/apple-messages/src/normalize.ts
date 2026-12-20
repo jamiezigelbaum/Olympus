@@ -1,13 +1,22 @@
 // Normalization for Apple Messages (chat.db) & Mac Contacts (M5, Plan §9, R31, R41, R50).
 // Pure data transforms; zero SQLite driver or fetch imports.
 
+import { localRelInside } from '@olympus/memory-core';
 import type * as Core from '@olympus/memory-core';
 
 const PART = 'messages';
+const HANDOVER = 'spool';
 const APPLE_EPOCH_MS = 978_307_200_000; // number-ok: 2001-01-01T00:00:00.000Z in Unix epoch ms
 const NANO_THRESHOLD = 1_000_000_000_000; // number-ok: distinguish CoreData nanoseconds from seconds
 const NS_PER_MS = 1_000_000; // number-ok: nanoseconds per millisecond
 const MS_PER_SEC = 1_000; // number-ok: milliseconds per second
+
+export interface AppleAttachmentRow {
+  readonly filename?: string | null;
+  readonly mime?: string | null;
+  readonly local_rel?: string | null;
+  readonly size_bytes?: number | null;
+}
 
 export interface AppleContactRow {
   readonly display_name: string;
@@ -35,6 +44,9 @@ export interface AppleMessageRow {
   readonly associated_message_type?: number;
   readonly attachment_filename?: string | null;
   readonly attachment_mime?: string | null;
+  readonly attachment_local_rel?: string | null;
+  readonly attachment_size_bytes?: number | null;
+  readonly attachments?: readonly AppleAttachmentRow[];
 }
 
 export function appleDateToUnixMs(rawDate: number): number {
@@ -168,7 +180,20 @@ export function buildAppleMessagesBatch(input: {
   for (const msg of input.messages) {
     if (msg.rowid > maxRowid) maxRowid = msg.rowid;
     const text = msg.text?.trim() || extractAttributedBodyText(msg.attributed_body_b64) || null;
-    if (!text && !msg.attachment_filename) continue;
+    const rawAttachments: readonly AppleAttachmentRow[] =
+      msg.attachments && msg.attachments.length > 0
+        ? msg.attachments
+        : msg.attachment_filename || msg.attachment_local_rel
+          ? [
+              {
+                filename: msg.attachment_filename,
+                mime: msg.attachment_mime,
+                local_rel: msg.attachment_local_rel,
+                size_bytes: msg.attachment_size_bytes,
+              },
+            ]
+          : [];
+    if (!text && rawAttachments.length === 0) continue;
     const ts = appleDateToUnixMs(msg.apple_date);
     const isReaction =
       typeof msg.associated_message_type === 'number' &&
@@ -188,28 +213,74 @@ export function buildAppleMessagesBatch(input: {
           ]
         : [],
     };
-    const mediaKind: Core.MediaKind = msg.attachment_mime?.startsWith('image/')
-      ? 'image'
-      : msg.attachment_mime?.startsWith('audio/')
-        ? 'audio'
-        : msg.attachment_filename
-          ? 'document'
-          : 'text';
+    const inferMediaKind = (att: AppleAttachmentRow | undefined): Core.MediaKind => {
+      if (!att) return 'text';
+      const mime = att.mime?.toLowerCase() ?? '';
+      if (mime.startsWith('image/')) return 'image';
+      if (mime.startsWith('audio/')) return 'audio';
+      if (mime.startsWith('video/')) return 'video';
+      const fn = att.filename?.toLowerCase() ?? '';
+      if (/\.(png|jpe?g|webp|gif|bmp|tiff?|heic|heif|avif)$/.test(fn)) return 'image';
+      if (/\.(m4a|mp3|wav|ogg|opus|caf|aac|flac|amr)$/.test(fn)) return 'audio';
+      if (/\.(mp4|mov|m4v|webm|avi|mkv)$/.test(fn)) return 'video';
+      return 'document';
+    };
+    const makeAttachmentRef = (
+      att: AppleAttachmentRow | undefined,
+    ): Core.NormalizedItem['attachment_ref'] => {
+      const rel = att?.local_rel?.trim();
+      if (!rel || !localRelInside(rel, HANDOVER)) return undefined;
+      return {
+        local_path: rel,
+        mime_type: att?.mime?.trim() || 'application/octet-stream',
+        ...(att?.filename?.trim() ? { filename: att.filename.trim() } : {}),
+        ...(typeof att?.size_bytes === 'number' && att.size_bytes > 0
+          ? { size_bytes: Math.trunc(att.size_bytes) }
+          : {}),
+      };
+    };
+
+    const primaryAtt = rawAttachments[0];
+    const primaryRef = makeAttachmentRef(primaryAtt);
+    const primaryMediaKind = inferMediaKind(primaryAtt);
+    const primaryBody = primaryRef
+      ? text
+      : (text ?? (primaryAtt?.filename ? `[Attachment: ${primaryAtt.filename}]` : ''));
     items.push({
       part: PART,
       external_id: msg.guid,
       conversation_external_id: msg.chat_guid,
-      media_kind: mediaKind,
+      media_kind: primaryMediaKind,
       message_kind: isReaction ? 'reaction' : 'message',
-      title: msg.attachment_filename ?? null,
-      body_text:
-        text ?? (msg.attachment_filename ? `[Attachment: ${msg.attachment_filename}]` : ''),
+      title: primaryAtt?.filename ?? null,
+      body_text: primaryBody,
       authored_at: ts,
       saved_at: ts,
       sender: senderFact,
+      ...(primaryRef ? { attachment_ref: primaryRef } : {}),
       ...(msg.reply_to_guid ? { reply_to_external_ids: [msg.reply_to_guid] } : {}),
       status: 'live',
     });
+    for (let idx = 1; idx < rawAttachments.length; idx += 1) {
+      const extraAtt = rawAttachments[idx]!;
+      const extraRef = makeAttachmentRef(extraAtt);
+      if (!extraRef && !extraAtt.filename) continue;
+      items.push({
+        part: PART,
+        external_id: `${msg.guid}:att:${idx}`,
+        parent_external_id: msg.guid,
+        conversation_external_id: msg.chat_guid,
+        media_kind: inferMediaKind(extraAtt),
+        message_kind: 'message',
+        title: extraAtt.filename ?? null,
+        body_text: extraRef ? null : `[Attachment: ${extraAtt.filename ?? 'file'}]`,
+        authored_at: ts,
+        saved_at: ts,
+        sender: senderFact,
+        ...(extraRef ? { attachment_ref: extraRef } : {}),
+        status: 'live',
+      });
+    }
   }
 
   return {

@@ -37,7 +37,7 @@ export interface SourceOperationsDeps {
   readonly readScope?: ReadScope;
   readonly credentialStore: CredentialStore;
   readonly queue: Pick<Queue, 'requestFreshness' | 'withConnector' | 'withPendingConnector'> &
-    Partial<Pick<Queue, 'reconcileIngestion'>>;
+    Partial<Pick<Queue, 'reconcileIngestion' | 'refreshSchedule'>>;
   readonly limits: Limits;
   readonly connectorRegistry: ConnectorRegistryView;
   readonly dashboardBaseUrl: string;
@@ -336,6 +336,7 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
       const owned = keys.filter((k) => k === account.id || k.startsWith(`${account.id}.`));
       await Promise.all(owned.map((k) => deps.credentialStore.delete(k)));
       await deps.store.updateAccountHealth(account.id, { status: 'paused', next_attempt_at: null });
+      void deps.queue.refreshSchedule?.().catch(() => undefined);
       return settledSetup(summary);
     });
   }
@@ -445,8 +446,24 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
       folderId = found.id;
     }
     const nextMode = rawMode === 'inherit' ? null : rawMode;
+    const prevAccount =
+      op.account_id && deps.store.getAccount ? await deps.store.getAccount(op.account_id) : null;
+    const prevCursorJson = prevAccount?.cursor_json ?? null;
     const updated = await deps.store.setFolderSyncMode(folderId, nextMode);
     if (!updated) throw new EngineApiError('not_found', 'Folder not found.');
+    const afterAccount = await deps.store.getAccount(updated.account_id);
+    let recrawlTriggered = false;
+    if (
+      afterAccount &&
+      afterAccount.cursor_json !== prevCursorJson &&
+      afterAccount.cursor_json.includes('"force_full_crawl":true')
+    ) {
+      recrawlTriggered = true;
+      void deps.queue
+        .requestFreshness({ account_id: updated.account_id }, { force: true })
+        .catch(() => undefined);
+      void deps.queue.refreshSchedule?.().catch(() => undefined);
+    }
     let requeuedItems = 0;
     if ((nextMode === 'full' || nextMode === null) && deps.queue.reconcileIngestion) {
       const reconciled = await deps.queue.reconcileIngestion();
@@ -454,17 +471,21 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
     }
     const label = updated.path || updated.name || updated.external_id;
     const modeLabel = updated.sync_mode ?? 'inherit';
-    return settledSetup(`Set sync mode for "${label}" to ${modeLabel}.`, {
-      detail: {
-        folder_id: updated.id,
-        account_id: updated.account_id,
-        external_id: updated.external_id,
-        name: updated.name,
-        path: updated.path,
-        sync_mode: updated.sync_mode,
-        ...(requeuedItems > 0 ? { requeued_items: requeuedItems } : {}),
+    return settledSetup(
+      `Set sync mode for "${label}" to ${modeLabel}.${recrawlTriggered ? ' Triggered a full recrawl to fetch previously skipped items.' : ''}`,
+      {
+        detail: {
+          folder_id: updated.id,
+          account_id: updated.account_id,
+          external_id: updated.external_id,
+          name: updated.name,
+          path: updated.path,
+          sync_mode: updated.sync_mode,
+          ...(requeuedItems > 0 ? { requeued_items: requeuedItems } : {}),
+          ...(recrawlTriggered ? { recrawl_triggered: true } : {}),
+        },
       },
-    });
+    );
   }
 
   async function handleListFolderTree(op: ManageSetupOp, tap: TapProof): Promise<ManageExecution> {
@@ -626,6 +647,7 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
       void deps.queue
         .requestFreshness({ account_id: accountId, source }, { force: true })
         .catch(() => undefined);
+      void deps.queue.refreshSchedule?.().catch(() => undefined);
     });
   }
 

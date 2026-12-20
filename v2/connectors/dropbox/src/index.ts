@@ -139,7 +139,7 @@ export function createDropboxConnector(options: DropboxConnectorOptions = {}): C
       const savedCursor = await ctx.getCursor();
       let dropboxCursor = N.str(savedCursor.dropbox_cursor);
       let bootstrapDone = savedCursor.bootstrap_done === true;
-      let didReset = savedCursor.did_reset === true;
+      let didReset = savedCursor.did_reset === true || savedCursor.force_full_crawl === true;
       for (;;) {
         const isBootstrap = !bootstrapDone;
         const body = dropboxCursor

@@ -1,5 +1,11 @@
 import { describe, expect, test } from '../../../testkit.ts';
-import { ARCHIVE_IMPORTS_SOURCE_DESCRIPTOR, parseArchiveContent } from '../src/index.ts';
+import {
+  ARCHIVE_IMPORTS_SOURCE_DESCRIPTOR,
+  ArchiveParseError,
+  chunkArchiveBatch,
+  parseArchiveContent,
+  parseArchiveContentBatches,
+} from '../src/index.ts';
 
 describe('@olympus/connector-archive-imports (all 7 archive formats)', () => {
   test('parses mbox, WhatsApp, Telegram, Reflect, Roam, Evernote .enex, ChatGPT, and Claude archives', () => {
@@ -165,5 +171,83 @@ describe('@olympus/connector-archive-imports (all 7 archive formats)', () => {
     expect(claude.conversations?.[0]?.title).toBe('Privacy Review');
     expect(claude.items).toHaveLength(2);
     expect(claude.items[1]?.sender?.identities[0]?.display_name).toBe('Claude');
+  });
+
+  test('decodes MIME multipart mbox messages + attachments, chunks large batches, and guards malformed JSON', () => {
+    const rawMbox = [
+      'From alice@example.com Sat Jan 10 10:00:00 2026',
+      'From: =?UTF-8?B?QWxpY2UgU21pdGg=?= <alice@example.com>',
+      'Subject: =?UTF-8?Q?Q4_Report=3A_Final?=',
+      'Date: Sat, 10 Jan 2026 10:00:00 GMT',
+      'Message-ID: <mime-1@example.com>',
+      'Content-Type: multipart/mixed; boundary="BOUND42"',
+      '',
+      '--BOUND42',
+      'Content-Type: text/plain; charset="UTF-8"',
+      'Content-Transfer-Encoding: quoted-printable',
+      '',
+      'Hello=20team,=0ASee attached CSV and PDF.',
+      '--BOUND42',
+      'Content-Type: text/csv; name="metrics.csv"',
+      'Content-Disposition: attachment; filename="metrics.csv"',
+      'Content-Transfer-Encoding: base64',
+      '',
+      btoa('quarter,revenue\nQ4,125000'),
+      '--BOUND42',
+      'Content-Type: application/pdf; name="board.pdf"',
+      'Content-Disposition: attachment; filename="board.pdf"',
+      'Content-Transfer-Encoding: base64',
+      '',
+      btoa('%PDF-1.4 fake'),
+      '--BOUND42--',
+    ].join('\r\n');
+
+    const batch = parseArchiveContent('mbox', rawMbox);
+    expect(batch.items).toHaveLength(3);
+    expect(batch.items[0]?.title).toBe('Q4 Report: Final');
+    expect(batch.items[0]?.sender?.identities[0]?.display_name).toBe('Alice Smith');
+    expect(batch.items[0]?.body_text).toContain('Hello team,');
+    expect(batch.items[0]?.body_text).toContain('See attached CSV and PDF.');
+    // Text attachment child extracts inline text
+    expect(batch.items[1]?.parent_external_id).toBe('mime-1@example.com');
+    expect(batch.items[1]?.title).toBe('metrics.csv');
+    expect(batch.items[1]?.body_text).toBe('quarter,revenue\nQ4,125000');
+    // Binary attachment child emits searchable placeholder + MIME metadata
+    expect(batch.items[2]?.parent_external_id).toBe('mime-1@example.com');
+    expect(batch.items[2]?.title).toBe('board.pdf');
+    expect(batch.items[2]?.body_text).toBe('[Attachment: board.pdf]');
+    expect(batch.items[2]?.metadata?.mime_type).toBe('application/pdf');
+
+    // Batch chunking bounds conversations and items to maxItems
+    const batches = parseArchiveContentBatches('mbox', rawMbox, { maxItems: 2 });
+    expect(batches).toHaveLength(2);
+    expect(batches[0]?.items).toHaveLength(2);
+    expect(batches[0]?.done).toBe(false);
+    expect(batches[1]?.items).toHaveLength(1);
+    expect(batches[1]?.done).toBe(true);
+    expect(chunkArchiveBatch(batch, 10)).toHaveLength(1);
+
+    // Malformed JSON raises ArchiveParseError cleanly instead of raw SyntaxError/TypeError
+    const expectArchiveErr = (fn: () => unknown, pattern: RegExp) => {
+      let caught: unknown;
+      try {
+        fn();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught instanceof ArchiveParseError).toBe(true);
+      expect(caught instanceof Error ? caught.message : '').toMatch(pattern);
+    };
+    expectArchiveErr(
+      () => parseArchiveContent('telegram', '{bad json'),
+      /Invalid telegram archive/,
+    );
+    expectArchiveErr(
+      () => parseArchiveContent('chatgpt', '{"not":"an array"}'),
+      /Invalid chatgpt archive/,
+    );
+    expectArchiveErr(() => parseArchiveContent('claude', 'null'), /Invalid claude archive/);
+    expectArchiveErr(() => parseArchiveContent('reflect', '42'), /Invalid reflect archive/);
+    expectArchiveErr(() => parseArchiveContent('roam', '{}'), /Invalid roam archive/);
   });
 });

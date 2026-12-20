@@ -17,6 +17,7 @@ import {
 import type { OwnedDir } from '@olympus/memory-core/owned-dir';
 import {
   AUDIO_MIME_TYPES,
+  HEIF_IMAGE_MIME_TYPES,
   IMAGE_MIME_TYPES,
   prepareAudioInSandbox,
   prepareImageInSandbox,
@@ -35,6 +36,7 @@ import {
 import type { ExtractErrorCode } from './boundary.ts';
 import {
   getBunRuntime,
+  probeFfmpegMajorVersion,
   readStdinJson,
   resolveAbsoluteExecutable,
   resolveFileSandbox,
@@ -99,6 +101,7 @@ export interface ExtractRunnerOptions {
   readonly allowedRoot?: string;
   readonly sandbox?: SandboxProbe;
   readonly ffmpegCommand?: string;
+  readonly heifConvertCommand?: string;
   readonly bwrapCommand?: string;
   readonly priority?: 'interactive' | 'background';
   readonly onProgress?: (progress: AudioProgress) => void;
@@ -181,6 +184,8 @@ interface MediaExtractDeps {
   readonly scratch: OwnedDir;
   readonly allowedRoot?: string;
   readonly ffmpegCmd: string | null;
+  readonly heifConvertCmd: string | null;
+  readonly ffmpegHeifCapable: boolean;
   readonly priority?: 'interactive' | 'background';
   readonly onProgress?: (progress: AudioProgress) => void;
   readonly getSandbox: () => SandboxResolution;
@@ -229,9 +234,14 @@ async function extractMediaWithModel(
         scratchDir,
         stallMs: deps.limits.EXTRACT_CHILD_STALL_MS,
         ffmpegCmd,
+        heifConvertCmd: deps.heifConvertCmd,
+        ffmpegHeifCapable: deps.ffmpegHeifCapable,
         signal: req.signal,
       });
       if (!prepared.ok) {
+        if (prepared.error === 'unsupported_mime') {
+          return { status: 'skipped', reason: 'unsupported_mime' };
+        }
         return { status: 'failed', error: prepared.error, retryable: prepared.retryable };
       }
       try {
@@ -396,6 +406,10 @@ export function createExtractRunner(options: ExtractRunnerOptions): ExtractRunne
   const stallMs = options.limits.EXTRACT_CHILD_STALL_MS;
   const runtimeBin = resolveAbsoluteExecutable(process.execPath);
   const ffmpegCmd = resolveToolPath(options.ffmpegCommand ?? 'ffmpeg', searchPath);
+  const heifConvertCmd = resolveToolPath(options.heifConvertCommand ?? 'heif-convert', searchPath);
+  const ffmpegMajor = ffmpegCmd ? probeFfmpegMajorVersion(ffmpegCmd) : null;
+  const ffmpegHeifCapable = ffmpegMajor !== null && ffmpegMajor >= 7; // number-ok: FFmpeg 7+ supports tiled HEIF/HEIC decode
+  const heifSupported = Boolean(ffmpegCmd && (heifConvertCmd || ffmpegHeifCapable));
   const bwrapCmd = resolveToolPath(options.bwrapCommand ?? 'bwrap', searchPath);
   const probeCtx = { scratch, bwrapBin: bwrapCmd };
   let cachedSandbox: SandboxResolution | null = null;
@@ -418,6 +432,8 @@ export function createExtractRunner(options: ExtractRunnerOptions): ExtractRunne
         scratch,
         allowedRoot: options.allowedRoot,
         ffmpegCmd,
+        heifConvertCmd,
+        ffmpegHeifCapable,
         priority: options.priority,
         onProgress: options.onProgress,
         getSandbox,
@@ -426,10 +442,13 @@ export function createExtractRunner(options: ExtractRunnerOptions): ExtractRunne
 
   return {
     name: options.name ?? 'extract-runner',
-    capabilityVersion: 'extract-runner:4',
+    capabilityVersion: heifSupported ? 'extract-runner:5:heif' : 'extract-runner:5',
     get supportedMimeTypes(): readonly string[] {
       const mimes = readers.flatMap((r) => [...r.supportedMimeTypes]);
-      if (mediaDeps) mimes.push(...AUDIO_MIME_TYPES, ...IMAGE_MIME_TYPES);
+      if (mediaDeps) {
+        mimes.push(...AUDIO_MIME_TYPES, ...IMAGE_MIME_TYPES);
+        if (heifSupported) mimes.push(...HEIF_IMAGE_MIME_TYPES);
+      }
       return [...new Set(mimes)];
     },
     register(reader: RegisteredReader): void {
@@ -452,7 +471,9 @@ export function createExtractRunner(options: ExtractRunnerOptions): ExtractRunne
     supports(mimeType: string, filename?: string): boolean {
       if (findReader(mimeType, filename) !== undefined) return true;
       return Boolean(
-        mediaDeps && (supportsAudio(mimeType, filename) || supportsImage(mimeType, filename)),
+        mediaDeps &&
+          (supportsAudio(mimeType, filename) ||
+            supportsImage(mimeType, filename, { heif: heifSupported })),
       );
     },
     async extract(req: ExtractRequest): Promise<ExtractResult> {
@@ -463,7 +484,7 @@ export function createExtractRunner(options: ExtractRunnerOptions): ExtractRunne
           if (supportsAudio(req.mime_type, req.filename)) {
             return extractMediaWithModel(mediaDeps, req, 'transcribe');
           }
-          if (supportsImage(req.mime_type, req.filename)) {
+          if (supportsImage(req.mime_type, req.filename, { heif: heifSupported })) {
             return extractMediaWithModel(mediaDeps, req, 'see');
           }
         }

@@ -1058,4 +1058,82 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     expect(doneCursor.phase).toBeUndefined();
     expect(typeof doneCursor.folders_synced_at).toBe('number');
   });
+
+  test('posts part emits part="posts", folder partial p.errors does not abort, and large folder lists chunk cleanly', async () => {
+    const connector = createXConnector({ pageSize: 2 });
+
+    // 1. posts part emits items with part='posts' (not hardcoded 'bookmarks')
+    const postsRun = createScriptedConnectorContext('x', {
+      partId: 'posts',
+      http: X_SOURCE_DESCRIPTOR.http,
+      httpHandler: (req) => {
+        const url = new URL(req.url);
+        if (url.pathname === '/2/users/me') {
+          return okJson({ data: { id: 'u1', name: 'Owner', username: 'owner' } });
+        }
+        if (url.pathname === '/2/users/u1/tweets') {
+          return okJson({
+            data: [
+              {
+                id: 'p1',
+                text: 'My own post',
+                author_id: 'u1',
+                created_at: '2026-01-01T00:00:00Z',
+              },
+            ],
+            includes: { users: [{ id: 'u1', name: 'Owner', username: 'owner' }] },
+            meta: { result_count: 1 },
+          });
+        }
+        return { outcome: 'item_bad', status: 404, message: `Unexpected ${url.pathname}` };
+      },
+    });
+    const postsRes = await connector.sync(postsRun.ctx);
+    expect(postsRes.outcome).toBe('ok');
+    expect(postsRun.emittedBatches.flatMap((b) => b.items).map((i) => i.part)).toEqual(['posts']);
+
+    // 2. Folder page with partial p.errors alongside p.data succeeds + chunks folders > PUSH_BATCH_MAX_ITEMS
+    const foldersRun = createScriptedConnectorContext('x', {
+      partId: 'bookmarks',
+      http: X_SOURCE_DESCRIPTOR.http,
+      limits: { ...DEFAULT_LIMITS, PUSH_BATCH_MAX_ITEMS: 2 },
+      httpHandler: (req) => {
+        const url = new URL(req.url);
+        if (url.pathname === '/2/users/me') {
+          return okJson({ data: { id: 'u1', name: 'Owner', username: 'owner' } });
+        }
+        if (url.pathname === '/2/users/u1/bookmarks') {
+          return okJson({ data: [], meta: { result_count: 0 } });
+        }
+        if (url.pathname === '/2/users/u1/bookmarks/folders') {
+          return okJson({
+            data: [
+              { id: 'f1', name: 'Folder 1' },
+              { id: 'f2', name: 'Folder 2' },
+              { id: 'f3', name: 'Folder 3' },
+            ],
+            meta: { result_count: 3 },
+          });
+        }
+        if (url.pathname.startsWith('/2/users/u1/bookmarks/folders/')) {
+          return okJson({
+            data: [{ id: 't1' }],
+            errors: [
+              { detail: 'Could not find tweet with id [deleted-99].', title: 'Not Found Error' },
+            ],
+            meta: { result_count: 1 },
+          });
+        }
+        return { outcome: 'item_bad', status: 404, message: `Unexpected ${url.pathname}` };
+      },
+    });
+    const foldersRes = await connector.sync(foldersRun.ctx);
+    expect(foldersRes.outcome).toBe('ok');
+    for (const batch of foldersRun.emittedBatches) {
+      expect((batch.folders ?? []).length).toBeLessThanOrEqual(2);
+      expect((batch.folder_members ?? []).length).toBeLessThanOrEqual(2);
+    }
+    const allFolders = foldersRun.emittedBatches.flatMap((b) => b.folders ?? []);
+    expect(allFolders.map((f) => f.external_id)).toEqual(['f1', 'f2', 'f3']);
+  });
 });

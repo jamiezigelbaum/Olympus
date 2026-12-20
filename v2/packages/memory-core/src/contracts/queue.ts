@@ -114,6 +114,7 @@ export interface Queue {
   ): Promise<FreshnessReport>;
   status(): Promise<QueueStatus>;
   reconcileIngestion?(options?: { readonly force?: boolean }): Promise<ReconcileIngestionResult>;
+  refreshSchedule?(): Promise<void>;
   prioritizeJudge?(
     target: Omit<JudgePriorityTarget, 'requested_at'>,
   ): Promise<PrioritizeJudgeResult>;

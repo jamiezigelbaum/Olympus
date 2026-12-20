@@ -14,11 +14,17 @@ export const AUDIO_MIME_TYPES: readonly string[] =
   );
 export const IMAGE_MIME_TYPES: readonly string[] =
   'image/png image/jpeg image/webp image/gif image/bmp image/tiff'.split(' ');
+export const HEIF_IMAGE_MIME_TYPES: readonly string[] =
+  'image/heic image/heif image/heic-sequence image/heif-sequence image/avif'.split(' ');
 
 const AUDIO_EXTS = new Set(
   '.wav .wave .ogg .oga .opus .mp3 .m4a .aac .webm .flac .amr .caf'.split(' '),
 );
 const IMAGE_EXTS = new Set('.png .jpg .jpeg .webp .gif .bmp .tif .tiff'.split(' '));
+const HEIF_IMAGE_EXTS = new Set('.heic .heif .avif'.split(' '));
+const HEIF_BRANDS = new Set(
+  'heic heix hevc hevx heim heis hevm hevs mif1 msf1 avif avis'.split(' '),
+);
 
 export interface AudioProgress {
   readonly item_id: string;
@@ -129,13 +135,35 @@ export function supportsAudio(mimeType: string, filename?: string): boolean {
   );
 }
 
-export function supportsImage(mimeType: string, filename?: string): boolean {
+export function supportsImage(
+  mimeType: string,
+  filename?: string,
+  opts?: { readonly heif?: boolean },
+): boolean {
   const norm = normalizeMime(mimeType);
   if (IMAGE_MIME_TYPES.includes(norm)) return true;
-  return (
-    (!norm || norm === 'application/octet-stream') &&
-    Boolean(filename && IMAGE_EXTS.has(extname(filename).toLowerCase()))
-  );
+  if (opts?.heif && HEIF_IMAGE_MIME_TYPES.includes(norm)) return true;
+  if (!norm || norm === 'application/octet-stream') {
+    const ext = filename ? extname(filename).toLowerCase() : '';
+    if (ext && IMAGE_EXTS.has(ext)) return true;
+    if (opts?.heif && ext && HEIF_IMAGE_EXTS.has(ext)) return true;
+  }
+  return false;
+}
+
+const FTYP_BRAND_OFFSET = 8; // number-ok: ISO BMFF major_brand offset after size + 'ftyp'
+const FTYP_COMPAT_OFFSET = 16; // number-ok: ISO BMFF compatible_brands list offset
+
+function isHeifFtypHeader(head: Buffer): boolean {
+  if (!hasSig(head, SIG_FTYP, FOURCC_OFFSET) || head.length < FTYP_BRAND_OFFSET + 4) return false;
+  const major = head.subarray(FTYP_BRAND_OFFSET, FTYP_BRAND_OFFSET + 4).toString('ascii');
+  if (HEIF_BRANDS.has(major)) return true;
+  const boxSize = Math.min(head.length, head.readUInt32BE(0));
+  for (let off = FTYP_COMPAT_OFFSET; off + 4 <= boxSize; off += 4) {
+    const brand = head.subarray(off, off + 4).toString('ascii');
+    if (HEIF_BRANDS.has(brand)) return true;
+  }
+  return false;
 }
 
 /** Chooses an allowlisted ffmpeg demuxer from leading magic bytes; never allows playlists/concat. */
@@ -150,6 +178,10 @@ export async function sniffMediaDemuxer(
     const head = buf.subarray(0, bytesRead);
     for (const [demuxer, sig1, off2, sig2] of kind === 'image' ? IMAGE_SIGS : AUDIO_SIGS) {
       if (hasSig(head, sig1) && (!sig2 || hasSig(head, sig2, off2))) return demuxer;
+    }
+    if (kind === 'image') {
+      if (isHeifFtypHeader(head)) return 'heif';
+      return null;
     }
     if (kind === 'audio') {
       if (hasSig(head, SIG_FTYP, FOURCC_OFFSET)) return 'mov';
@@ -384,22 +416,77 @@ export async function prepareAudioInSandbox(
 
 /** Decodes source image to raw RGBA pixels (PAM) and freshly re-encodes to clean PNG inside sandbox. */
 export async function prepareImageInSandbox(
-  opts: FfmpegBaseOpts & { readonly inputPath: string; readonly scratchDir: string },
+  opts: FfmpegBaseOpts & {
+    readonly inputPath: string;
+    readonly scratchDir: string;
+    readonly heifConvertCmd?: string | null;
+    readonly ffmpegHeifCapable?: boolean;
+  },
 ): Promise<ImagePrepOutcome> {
-  const demuxer = await sniffMediaDemuxer(opts.inputPath, 'image').catch(() => null);
-  if (!demuxer) return { ok: false, error: 'invalid_media', retryable: false };
+  const sniffed = await sniffMediaDemuxer(opts.inputPath, 'image').catch(() => null);
+  if (!sniffed) return { ok: false, error: 'invalid_media', retryable: false };
+  let sourcePath = opts.inputPath;
+  let sourceDemuxer = sniffed;
+  let decodeScope: SandboxFileScope = { inputPath: opts.inputPath, scratchDir: opts.scratchDir };
+
+  if (sniffed === 'heif') {
+    if (opts.heifConvertCmd) {
+      const heifOut = join(opts.scratchDir, 'heif-src.png');
+      const conv = await runSandboxedChild({
+        sandbox: opts.sandbox,
+        scope: { inputPath: opts.inputPath, scratchDir: opts.scratchDir },
+        command: opts.heifConvertCmd,
+        args: [opts.inputPath, heifOut],
+        stallMs: opts.stallMs,
+        label: 'heif-convert',
+        signal: opts.signal,
+      });
+      if (conv.aborted) return { ok: false, error: 'aborted', retryable: true };
+      if (conv.stalled) return { ok: false, error: 'child_stalled', retryable: true };
+      if (!conv.ok) {
+        const retryable =
+          conv.signal !== null ||
+          (conv.exitCode !== null &&
+            conv.exitCode >= LINUX_SIGNAL_EXIT_MIN &&
+            conv.exitCode <= LINUX_SIGNAL_EXIT_MAX);
+        return { ok: false, error: 'invalid_media', retryable };
+      }
+      // heif-convert writes <out>.png for single images and <out>-1.png / <out>-0.png for multi-image containers.
+      let decodedPng: string | null = null;
+      for (const candidate of [
+        heifOut,
+        join(opts.scratchDir, 'heif-src-1.png'),
+        join(opts.scratchDir, 'heif-src-0.png'),
+      ]) {
+        const st = await stat(candidate).catch(() => null);
+        if (st && st.size > 0) {
+          decodedPng = candidate;
+          break;
+        }
+      }
+      if (!decodedPng) return { ok: false, error: 'invalid_media', retryable: false };
+      sourcePath = decodedPng;
+      sourceDemuxer = 'png_pipe';
+      decodeScope = { scratchDir: opts.scratchDir };
+    } else if (opts.ffmpegHeifCapable) {
+      sourceDemuxer = 'mov';
+    } else {
+      return { ok: false, error: 'unsupported_mime', retryable: false };
+    }
+  }
+
   const encodeAtMaxDim = async (maxDim: number, suffix: string): Promise<ImagePrepOutcome> => {
     const pamPath = join(opts.scratchDir, `pixels${suffix}.pam`);
     const scaleFilter = `scale='min(${maxDim},iw)':'min(${maxDim},ih)':force_original_aspect_ratio=decrease`;
     const dec = await runFfmpegStep(
       opts,
-      { inputPath: opts.inputPath, scratchDir: opts.scratchDir },
+      decodeScope,
       [
         ...FFMPEG_QUIET_IN,
         '-f',
-        demuxer,
+        sourceDemuxer,
         '-i',
-        opts.inputPath,
+        sourcePath,
         '-vf',
         scaleFilter,
         ...FFMPEG_PAM_OUT,

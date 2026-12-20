@@ -282,4 +282,86 @@ ab.close()
       }
     });
   });
+
+  test('stages local attachments into spool/media, emits attachment_ref + multi-attachment child items, and declares local scheduled sync', () => {
+    const freshness = APPLE_MESSAGES_SOURCE_DESCRIPTOR.parts[0]?.freshness;
+    expect(freshness?.mode).toBe('push');
+    if (freshness?.mode === 'push') {
+      expect(freshness.localScheduledIntervalLimit).toBe('SYNC_INTERVAL_FREQUENT_MS');
+    }
+
+    const batch = buildAppleMessagesBatch({
+      contacts: [{ display_name: 'Alice Rivera', phones: ['+14155550199'] }],
+      chats: [
+        {
+          chat_guid: 'iMessage;-;+14155550199',
+          display_name: null,
+          is_group: false,
+          participants: ['+14155550199'],
+        },
+      ],
+      messages: [
+        {
+          rowid: 201,
+          guid: 'msg-att-1',
+          chat_guid: 'iMessage;-;+14155550199',
+          text: 'Check these two files',
+          handle: '+14155550199',
+          is_from_me: false,
+          apple_date: 788_918_400 * 1_000_000_000,
+          attachments: [
+            {
+              filename: 'receipt.heic',
+              mime: 'image/heic',
+              local_rel: 'spool/media/201-0-receipt.heic',
+              size_bytes: 2048,
+            },
+            {
+              filename: 'invoice.pdf',
+              mime: 'application/pdf',
+              local_rel: 'spool/media/201-1-invoice.pdf',
+              size_bytes: 4096,
+            },
+          ],
+        },
+        {
+          rowid: 202,
+          guid: 'msg-att-2',
+          chat_guid: 'iMessage;-;+14155550199',
+          text: null,
+          handle: '+14155550199',
+          is_from_me: false,
+          apple_date: 788_918_460 * 1_000_000_000,
+          attachment_filename: 'voice.caf',
+          attachment_mime: 'audio/x-caf',
+          attachment_local_rel: 'spool/media/202-0-voice.caf',
+          attachment_size_bytes: 1024,
+        },
+      ],
+      done: true,
+    });
+
+    expect(batch.items).toHaveLength(3);
+    // Captioned multi-attachment primary item keeps caption + attachment_ref
+    expect(batch.items[0]?.external_id).toBe('msg-att-1');
+    expect(batch.items[0]?.media_kind).toBe('image');
+    expect(batch.items[0]?.body_text).toBe('Check these two files');
+    expect(batch.items[0]?.attachment_ref).toEqual({
+      local_path: 'spool/media/201-0-receipt.heic',
+      mime_type: 'image/heic',
+      filename: 'receipt.heic',
+      size_bytes: 2048,
+    });
+    // Secondary attachment emitted as child item
+    expect(batch.items[1]?.external_id).toBe('msg-att-1:att:1');
+    expect(batch.items[1]?.parent_external_id).toBe('msg-att-1');
+    expect(batch.items[1]?.media_kind).toBe('document');
+    expect(batch.items[1]?.body_text).toBeNull();
+    expect(batch.items[1]?.attachment_ref?.local_path).toBe('spool/media/201-1-invoice.pdf');
+    // Uncaptioned local audio attachment sets body_text=null so @olympus/extract transcribes it
+    expect(batch.items[2]?.external_id).toBe('msg-att-2');
+    expect(batch.items[2]?.media_kind).toBe('audio');
+    expect(batch.items[2]?.body_text).toBeNull();
+    expect(batch.items[2]?.attachment_ref?.local_path).toBe('spool/media/202-0-voice.caf');
+  });
 });

@@ -150,7 +150,9 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
     const fPage = async (path: string, tok?: string) => {
       const p = await getJson(ctx, path, pq(tok), owned);
       const e = N.asRec(Array.isArray(p.errors) ? p.errors[0] : null);
-      if (e) throw bad(N.str(e.detail) ?? N.str(e.title) ?? N.str(e.type) ?? 'X folder error');
+      if (e && !Array.isArray(p.data)) {
+        throw bad(N.str(e.detail) ?? N.str(e.title) ?? N.str(e.type) ?? 'X folder error');
+      }
       return p;
     };
     try {
@@ -199,18 +201,30 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
           const page = N.parsePostsPage(await getJson(ctx, listPath, q, owned));
           const items: Core.NormalizedItem[] = [];
           nextToken = page.nextToken;
+          const itemPart: 'bookmarks' | 'posts' = isPosts ? POSTS_PART : PART;
+          const overlapStop =
+            cur.force_full_crawl === true
+              ? Number.POSITIVE_INFINITY
+              : ctx.limits.CONNECTOR_OVERLAP_STOP_ITEMS;
           for (const raw of page.posts) {
             const known = await ctx.isKnownExternalId(N.idStr(raw.id)!);
             consec = known ? consec + 1 : 0;
-            const it = N.normalizePost(raw, page, userId, anchor - offset);
+            const it = N.normalizePost(raw, page, userId, anchor - offset, itemPart);
             if (!known || it.status === 'deleted') items.push((nextTs(), it));
-            if (consec >= ctx.limits.CONNECTOR_OVERLAP_STOP_ITEMS) {
+            if (consec >= overlapStop) {
               nextToken = undefined;
               break;
             }
           }
-          for (const id of page.deletedIds) items.push(N.makeTombstone(id, nextTs(), 'not_found'));
-          const ex = nextToken ? { next_token: nextToken, consecutive_known: consec } : {};
+          for (const id of page.deletedIds)
+            items.push(N.makeTombstone(id, nextTs(), 'not_found', itemPart));
+          const ex = nextToken
+            ? {
+                next_token: nextToken,
+                consecutive_known: consec,
+                ...(cur.force_full_crawl === true ? { force_full_crawl: true } : {}),
+              }
+            : {};
           await save({ items }, nextToken ? 'bookmarks' : due ? 'folders' : afterF(), ex);
           if (!nextToken) break;
         }
@@ -234,6 +248,12 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
           [nextIds, listing] = [emitF.map((f) => f.external_id), crypto.randomUUID()];
         }
         const maxB = Math.max(1, ctx.limits.PUSH_BATCH_MAX_ITEMS);
+        if (emitF && emitF.length > maxB) {
+          for (let i = 0; i < emitF.length; i += maxB) {
+            await ctx.emit({ folders: emitF.slice(i, i + maxB), items: [], done: false });
+          }
+          emitF = undefined;
+        }
         do {
           const members: Core.NormalizedFolderMembers[] = [];
           if (fIdx < nextIds.length) {
@@ -251,8 +271,6 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
               if (!keep.has(id)) members.push(...chunkMembers(id, [], listing, true, maxB));
             [foldersAt, knownF] = [ctx.nowMs(), nextIds];
           }
-          const batch: Batch = { items: [], ...(emitF?.length ? { folders: emitF } : {}) };
-          if (members.length) Object.assign(batch, { folder_members: members });
           const ex: N.Rec = fDone
             ? {}
             : {
@@ -261,8 +279,26 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
                 folder_token: fTok,
                 folder_listing: listing,
               };
-          await save(batch, fDone ? afterF() : 'folders', ex);
-          emitF = undefined;
+          if (members.length > maxB) {
+            if (emitF?.length) {
+              await ctx.emit({ folders: emitF, items: [], done: false });
+              emitF = undefined;
+            }
+            for (let i = 0; i < members.length; i += maxB) {
+              const slice = members.slice(i, i + maxB);
+              const isTail = i + maxB >= members.length;
+              if (isTail) {
+                await save({ items: [], folder_members: slice }, fDone ? afterF() : 'folders', ex);
+              } else {
+                await ctx.emit({ items: [], folder_members: slice, done: false });
+              }
+            }
+          } else {
+            const batch: Batch = { items: [], ...(emitF?.length ? { folders: emitF } : {}) };
+            if (members.length) Object.assign(batch, { folder_members: members });
+            await save(batch, fDone ? afterF() : 'folders', ex);
+            emitF = undefined;
+          }
         } while (fIdx < nextIds.length);
       }
       const lSize = Math.min(pageSize, X_LOOKUP_BATCH_SIZE);
@@ -273,9 +309,10 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
         const q = { ids: chunk.join(','), ...RICH_QUERY };
         const lp = N.parsePostsPage(await getJson(ctx, 'tweets', q, sp));
         const got = new Set([...lp.posts.map((r) => N.idStr(r.id)!), ...lp.deletedIds]);
-        const tomb = (r: string) => (id: string) => N.makeTombstone(id, nextTs(), r);
+        const itemPart: 'bookmarks' | 'posts' = isPosts ? POSTS_PART : PART;
+        const tomb = (r: string) => (id: string) => N.makeTombstone(id, nextTs(), r, itemPart);
         const items = [
-          ...lp.posts.map((raw) => N.normalizePost(raw, lp, userId, nextTs())),
+          ...lp.posts.map((raw) => N.normalizePost(raw, lp, userId, nextTs(), itemPart)),
           ...lp.deletedIds.map(tomb('not_found')),
           ...chunk.filter((c) => !got.has(c)).map(tomb('unavailable')),
         ];

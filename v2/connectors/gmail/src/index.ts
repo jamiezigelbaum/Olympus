@@ -252,7 +252,10 @@ export function createGmailConnector(options: GmailConnectorOptions = {}): Core.
       const [cur, profile] = [await ctx.getCursor(), await fetchProfile(ctx)];
       const owner = profile.identity.external_account_id;
       const labels = N.parseLabels(await getJson(ctx, `${ME}labels`));
-      const overlapStop = Math.max(1, ctx.limits.CONNECTOR_OVERLAP_STOP_ITEMS);
+      const overlapStop =
+        cur.force_full_crawl === true
+          ? Number.POSITIVE_INFINITY
+          : Math.max(1, ctx.limits.CONNECTOR_OVERLAP_STOP_ITEMS);
       const startHid = !N.str(cur.listPageToken) ? N.idStr(cur.historyId) : undefined;
       if (startHid) {
         const [up, del] = [new Set<string>(), new Set<string>()];
@@ -349,6 +352,7 @@ export function createGmailConnector(options: GmailConnectorOptions = {}): Core.
           listPageToken: nextTok,
           pendingHistoryId: targetHid,
           consecutiveKnown: consec,
+          ...(cur.force_full_crawl === true ? { force_full_crawl: true } : {}),
         });
         const c = nextTok ? lp : targetHid ? { historyId: targetHid } : {};
         total += await emitChunked(
