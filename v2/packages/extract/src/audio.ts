@@ -76,9 +76,10 @@ const MPEG_SYNC_MASK = 0xe0; // number-ok: MPEG frame sync mask
 const MPEG_LAYER_MASK = 0x06; // number-ok: MPEG layer bits mask
 const ADTS_MASK = 0xf6; // number-ok: ADTS sync mask
 const ADTS_VAL = 0xf0; // number-ok: ADTS sync value
-const IMAGE_PREP_MAX_DIM = 2048; // number-ok: crisp OCR/vision ceiling that avoids >16 MiB raw PNG blowup
-const IMAGE_PREP_FALLBACK_DIM = 1280; // number-ok: secondary cap if dense 2048px PNG still exceeds safe size
-const IMAGE_PREP_MAX_PNG_BYTES = 12 * 1024 * 1024; // number-ok: keeps clean PNG below 16 MiB model max_image_bytes
+const IMAGE_PREP_MAX_DIM = 2048; // number-ok: crisp OCR/vision ceiling that avoids raw PNG blowup
+const IMAGE_PREP_FALLBACK_DIM = 1280; // number-ok: secondary cap if dense 2048px PNG exceeds safe size
+const IMAGE_PREP_MIN_DIM = 960; // number-ok: tertiary cap so noisy high-MP photos stay under 6 MiB PNG (~8 MiB base64)
+const IMAGE_PREP_MAX_PNG_BYTES = 6 * 1024 * 1024; // number-ok: keeps base64 JSON payload <= 8 MiB (under 10 MiB router/provider limits)
 
 const FFMPEG_QUIET_IN = '-v error -y -nostdin -protocol_whitelist file'.split(' ');
 const FFMPEG_AUDIO_DEC_OUT =
@@ -428,5 +429,7 @@ export async function prepareImageInSandbox(
 
   const first = await encodeAtMaxDim(IMAGE_PREP_MAX_DIM, '');
   if (!first.ok || first.bytes.byteLength <= IMAGE_PREP_MAX_PNG_BYTES) return first;
-  return encodeAtMaxDim(IMAGE_PREP_FALLBACK_DIM, '-sm');
+  const second = await encodeAtMaxDim(IMAGE_PREP_FALLBACK_DIM, '-sm');
+  if (!second.ok || second.bytes.byteLength <= IMAGE_PREP_MAX_PNG_BYTES) return second;
+  return encodeAtMaxDim(IMAGE_PREP_MIN_DIM, '-xs');
 }

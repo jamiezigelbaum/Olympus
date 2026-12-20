@@ -426,7 +426,7 @@ export function createExtractRunner(options: ExtractRunnerOptions): ExtractRunne
 
   return {
     name: options.name ?? 'extract-runner',
-    capabilityVersion: 'extract-runner:3',
+    capabilityVersion: 'extract-runner:4',
     get supportedMimeTypes(): readonly string[] {
       const mimes = readers.flatMap((r) => [...r.supportedMimeTypes]);
       if (mediaDeps) mimes.push(...AUDIO_MIME_TYPES, ...IMAGE_MIME_TYPES);
