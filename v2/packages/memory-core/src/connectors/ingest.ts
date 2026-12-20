@@ -551,6 +551,8 @@ export function createIngestHandler(deps: {
   readonly store: Store;
   readonly limits: Limits;
   readonly onEmit?: () => void;
+  readonly onSuccess?: () => void;
+  readonly nowMs?: () => number;
 }): IngestHandler {
   return Object.freeze({
     async ingest(
@@ -558,7 +560,7 @@ export function createIngestHandler(deps: {
       batch: unknown,
       _token: SurfaceTokenRecord,
     ): Promise<IngestResponse> {
-      const { validationFailed: _, ...reply } = await commitNormalizedBatch(batch, {
+      const { validationFailed, ...reply } = await commitNormalizedBatch(batch, {
         store: deps.store,
         limits: deps.limits,
         accountId: envelope.account_id,
@@ -567,6 +569,21 @@ export function createIngestHandler(deps: {
         mode: 'push',
         onEmit: deps.onEmit,
       });
+      if (!validationFailed && reply.rejected === 0) {
+        const existing = await deps.store.getAccount(envelope.account_id);
+        if (existing) {
+          const now = (deps.nowMs ?? Date.now)();
+          await deps.store.updateAccountHealth(envelope.account_id, {
+            status: existing.status === 'paused' ? 'paused' : 'active',
+            last_success_at: now,
+            last_attempt_at: now,
+            next_attempt_at: null,
+            consecutive_failures: 0,
+            last_error: null,
+          });
+        }
+        deps.onSuccess?.();
+      }
       return reply;
     },
   });

@@ -8,7 +8,8 @@ import {
   isJunkFilePath,
   resolveEffectiveSyncMode,
 } from '../../src/connectors/ingest-filter.ts';
-import { commitNormalizedBatch } from '../../src/connectors/ingest.ts';
+import { commitNormalizedBatch, createIngestHandler } from '../../src/connectors/ingest.ts';
+import type { SurfaceTokenRecord } from '../../src/contracts/surface-client.ts';
 import { DEFAULT_LIMITS } from '../../src/limits.ts';
 import { createSecretScreen } from '../../src/secrets/index.ts';
 import { openStore } from '../../src/store/index.ts';
@@ -483,5 +484,152 @@ test('commitNormalizedBatch ingests items whose local spool attachment is alread
     assert.equal(audit.accounting_balanced, true);
     assert.equal(audit.pending_not_in_work_owed, 0);
     assert.equal(audit.work_owed_not_pending, 0);
+    await store.close();
+  }));
+
+test('createIngestHandler updates account last_success_at on accepted push batches and skips invalid/rejected ones', () =>
+  withTempDir('olympus-push-health-', async (dir) => {
+    const store = await openStore(dir, {
+      limits: DEFAULT_LIMITS,
+      secretScreen: createSecretScreen(),
+    });
+    const acct = await store.upsertAccount({
+      source: 'test-push',
+      part: 'messages',
+      external_account_id: 'test-push:local',
+      display_name: 'Test Push',
+    });
+    await store.updateAccountHealth(acct.id, {
+      status: 'stale',
+      consecutive_failures: 2,
+      last_error: 'transient',
+      last_success_at: 1_700_000_000_000,
+    });
+
+    let clock = 1_797_700_000_000;
+    let onSuccessCalls = 0;
+    const handler = createIngestHandler({
+      store,
+      limits: DEFAULT_LIMITS,
+      nowMs: () => clock,
+      onSuccess: () => {
+        onSuccessCalls += 1;
+      },
+    });
+    const fakeToken: SurfaceTokenRecord = {
+      id: 'tok_ingest_1',
+      surface: 'cli',
+      label: 'Test Push Sync',
+      is_secure_model_agent: false,
+      may_vouch_owner_turn: false,
+      approval_channels: [],
+      created_at: 1_700_000_000_000,
+      revoked_at: null,
+    };
+
+    // 1. Accepted push batch with items advances cursor and refreshes last_success_at.
+    const r1 = await handler.ingest(
+      { account_id: acct.id, source: 'test-push', part: 'messages' },
+      {
+        items: [
+          {
+            part: 'messages',
+            external_id: 'msg:1',
+            media_kind: 'text',
+            message_kind: 'message',
+            body_text: 'Hello from push sync',
+            authored_at: 1_797_699_999_000,
+            saved_at: 1_797_699_999_000,
+            status: 'live',
+          },
+        ],
+        cursor: { last_rowid: 101540 },
+        done: true,
+      },
+      fakeToken,
+    );
+    assert.equal(r1.accepted, 1);
+    assert.equal(r1.rejected, 0);
+    assert.equal(onSuccessCalls, 1);
+    let updated = await store.getAccount(acct.id);
+    assert.equal(updated?.status, 'active');
+    assert.equal(updated?.last_success_at, clock);
+    assert.equal(updated?.last_attempt_at, clock);
+    assert.equal(updated?.consecutive_failures, 0);
+    assert.equal(updated?.last_error, null);
+    assert.equal(updated?.cursor_json, JSON.stringify({ last_rowid: 101540 }));
+
+    // 2. Roster-only push batch (0 items) also refreshes last_success_at.
+    clock += 86_400_000;
+    const r2 = await handler.ingest(
+      { account_id: acct.id, source: 'test-push', part: 'messages' },
+      {
+        conversations: [
+          {
+            external_id: 'chat:1',
+            kind: 'dm',
+            title: 'Test Thread',
+          },
+        ],
+        items: [],
+        done: true,
+      },
+      fakeToken,
+    );
+    assert.equal(r2.rejected, 0);
+    assert.equal(onSuccessCalls, 2);
+    updated = await store.getAccount(acct.id);
+    assert.equal(updated?.last_success_at, clock);
+
+    // 3. Invalid batch and rejected-item batch do NOT advance last_success_at.
+    const prevSuccess = clock;
+    clock += 60_000;
+    const rInvalid = await handler.ingest(
+      { account_id: acct.id, source: 'test-push', part: 'messages' },
+      { items: 'not-an-array' },
+      fakeToken,
+    );
+    assert.ok(rInvalid.rejected > 0);
+    assert.equal(onSuccessCalls, 2);
+    assert.equal((await store.getAccount(acct.id))?.last_success_at, prevSuccess);
+
+    clock += 60_000;
+    const rRejected = await handler.ingest(
+      { account_id: acct.id, source: 'test-push', part: 'messages' },
+      {
+        items: [
+          {
+            part: 'messages',
+            external_id: 'msg:orphan',
+            parent_external_id: 'msg:does-not-exist',
+            media_kind: 'text',
+            message_kind: 'message',
+            body_text: 'Orphan child',
+            authored_at: clock,
+            saved_at: clock,
+            status: 'live',
+          },
+        ],
+        done: true,
+      },
+      fakeToken,
+    );
+    assert.equal(rRejected.rejected, 1);
+    assert.equal(onSuccessCalls, 2);
+    assert.equal((await store.getAccount(acct.id))?.last_success_at, prevSuccess);
+
+    // 4. Paused account keeps paused status while recording last_success_at.
+    await store.updateAccountHealth(acct.id, { status: 'paused' });
+    clock += 60_000;
+    const rPaused = await handler.ingest(
+      { account_id: acct.id, source: 'test-push', part: 'messages' },
+      { items: [], done: true },
+      fakeToken,
+    );
+    assert.equal(rPaused.rejected, 0);
+    updated = await store.getAccount(acct.id);
+    assert.equal(updated?.status, 'paused');
+    assert.equal(updated?.last_success_at, clock);
+
     await store.close();
   }));

@@ -710,6 +710,8 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
       createIngestHandler({
         store: postDeps.store,
         limits: postDeps.limits,
+        nowMs: postDeps.nowMs,
+        onSuccess: invalidateSourcesCache,
       }),
 
     statusParts: (postDeps): StatusParts => {
