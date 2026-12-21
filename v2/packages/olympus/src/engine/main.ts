@@ -790,9 +790,11 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
           return entries;
         })();
         sourcesRefreshInFlight = run;
-        void run.finally(() => {
-          if (sourcesRefreshInFlight === run) sourcesRefreshInFlight = null;
-        });
+        void run
+          .finally(() => {
+            if (sourcesRefreshInFlight === run) sourcesRefreshInFlight = null;
+          })
+          .catch(() => undefined);
         return run;
       };
 
