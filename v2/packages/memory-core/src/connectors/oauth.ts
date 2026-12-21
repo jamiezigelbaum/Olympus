@@ -88,15 +88,22 @@ export interface BeginOAuth2Options {
 export async function beginOAuth2(auth: OAuth2Spec, opts: BeginOAuth2Options) {
   let clientId = opts.clientId ?? '';
   let clientSecret: string | undefined;
-  if (auth.dcr && !clientId && opts.registrationUrl) {
-    const res = await sendOAuthRequest(opts.registrationUrl, {
-      headers: { 'content-type': 'application/json' },
+  const registrationUrl = opts.registrationUrl ?? auth.registrationUrl;
+  if (auth.dcr && !clientId && registrationUrl) {
+    const res = await sendOAuthRequest(registrationUrl, {
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
       body: JSON.stringify({
         client_name: 'Olympus',
         redirect_uris: [opts.redirectUri],
         grant_types: ['authorization_code', 'refresh_token'],
         response_types: ['code'],
-        token_endpoint_auth_method: auth.clientAuth === 'none' ? 'none' : 'client_secret_post',
+        token_endpoint_auth_method:
+          auth.clientAuth === 'none'
+            ? 'none'
+            : auth.clientAuth === 'header'
+              ? 'client_secret_basic'
+              : 'client_secret_post',
+        ...(auth.scopes.length > 0 ? { scope: auth.scopes.join(' ') } : {}),
       }),
       stallMs: opts.limits.CONNECTOR_HTTP_STALL_MS,
     });
@@ -114,6 +121,7 @@ export async function beginOAuth2(auth: OAuth2Spec, opts: BeginOAuth2Options) {
   if (clientId) qp.set('client_id', clientId);
   qp.set('redirect_uri', opts.redirectUri);
   if (auth.scopes.length > 0) qp.set('scope', auth.scopes.join(' '));
+  if (auth.resource) qp.set('resource', auth.resource);
   qp.set('state', state);
   let codeVerifier: string | undefined;
   if (auth.pkce) {
@@ -266,6 +274,7 @@ export async function completeOAuth2(
       code: input.code,
       redirect_uri: input.redirectUri,
       ...(input.codeVerifier ? { code_verifier: input.codeVerifier } : {}),
+      ...(auth.resource ? { resource: auth.resource } : {}),
     });
     const exchanged = await exchangeToken(auth, params, {
       clientId: input.clientId,
@@ -279,8 +288,14 @@ export async function completeOAuth2(
       client_id: input.clientId,
       provenance: input.provenance,
     };
-    if (input.clientSecret)
+    if (input.clientSecret) {
       await store.set(oauthClientSecretKey(accountId), input.clientSecret, meta);
+    } else {
+      await store.delete(oauthClientSecretKey(accountId));
+    }
+    if (!payload.refresh_token) {
+      await store.delete(oauthRefreshKey(accountId));
+    }
     await persistTokens(store, accountId, payload, (input.nowMs ?? Date.now)(), meta);
   });
 }
@@ -322,7 +337,11 @@ export async function refreshOAuth2TokenDetailed(
     const clientId = refresh.metadata?.client_id ?? cur?.metadata?.client_id;
     const exchanged = await exchangeToken(
       auth,
-      new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refresh.secret }),
+      new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: refresh.secret,
+        ...(auth.resource ? { resource: auth.resource } : {}),
+      }),
       {
         clientId,
         clientSecret: secretRec?.secret,

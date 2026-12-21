@@ -176,6 +176,53 @@ export function renderRelaySystemdSystemUnit(opts: SystemdSystemUnitOptions): st
   ].join('\n');
 }
 
+export interface LaunchdDaemonOptions extends ServiceFileOptions {
+  readonly userName: string;
+  readonly groupName?: string;
+  readonly keyBackend?: 'auto' | 'keyring' | 'key-file';
+}
+
+/**
+ * macOS headless LaunchDaemon plist (`/Library/LaunchDaemons/ai.olympusplugin.engine.plist`):
+ * runs the Olympus engine at boot with no logged-in GUI session under the specified macOS user
+ * and defaults `OLYMPUS_KEY_BACKEND=key-file` so startup does not block on a locked login Keychain.
+ */
+export function renderLaunchdDaemonPlist(opts: LaunchdDaemonOptions): string {
+  const argsXml = [opts.execPath, ...(opts.args ?? [])]
+    .map((a) => `    <string>${escXml(a)}</string>`)
+    .join('\n');
+  const logDir = opts.logDir ?? opts.dataDir;
+  const keyBackend = opts.keyBackend ?? 'key-file';
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0"><dict>',
+    '  <key>Label</key><string>ai.olympusplugin.engine</string>',
+    `  <key>UserName</key><string>${escXml(opts.userName)}</string>`,
+    ...(opts.groupName ? [`  <key>GroupName</key><string>${escXml(opts.groupName)}</string>`] : []),
+    '  <key>ProgramArguments</key><array>',
+    argsXml,
+    '  </array>',
+    '  <key>EnvironmentVariables</key><dict>',
+    `    <key>${ENV_DATA_DIR}</key><string>${escXml(opts.dataDir)}</string>`,
+    `    <key>${ENV_PORT}</key><string>${opts.port}</string>`,
+    `    <key>OLYMPUS_KEY_BACKEND</key><string>${escXml(keyBackend)}</string>`,
+    ...(opts.pathEnv ? [`    <key>PATH</key><string>${escXml(opts.pathEnv)}</string>`] : []),
+    ...(opts.dashboardBaseUrl
+      ? [
+          `    <key>${ENV_DASHBOARD_BASE_URL}</key><string>${escXml(opts.dashboardBaseUrl)}</string>`,
+        ]
+      : []),
+    '  </dict>',
+    '  <key>RunAtLoad</key><true/>',
+    '  <key>KeepAlive</key><true/>',
+    `  <key>StandardOutPath</key><string>${escXml(join(logDir, 'engine.stdout.log'))}</string>`,
+    `  <key>StandardErrorPath</key><string>${escXml(join(logDir, 'engine.stderr.log'))}</string>`,
+    '</dict></plist>',
+    '',
+  ].join('\n');
+}
+
 export function renderLaunchdAgentPlist(opts: ServiceFileOptions): string {
   const argsXml = [opts.execPath, ...(opts.args ?? [])]
     .map((a) => `    <string>${escXml(a)}</string>`)

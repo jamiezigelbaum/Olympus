@@ -10,6 +10,8 @@ export const ENGINE_DEFAULT_PORT = 41900; // number-ok: the engine's default por
 export const ENV_DATA_DIR = 'OLYMPUS_DATA_DIR';
 export const ENV_PORT = 'OLYMPUS_PORT';
 export const ENV_DASHBOARD_BASE_URL = 'OLYMPUS_DASHBOARD_BASE_URL';
+export const ENV_TOKEN = 'OLYMPUS_TOKEN';
+export const ENV_TOKEN_FILE = 'OLYMPUS_TOKEN_FILE';
 
 const PORT_MAX = 65535; // number-ok: the largest TCP port
 

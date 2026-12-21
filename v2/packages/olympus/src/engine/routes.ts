@@ -78,7 +78,7 @@ interface TokenRuleProof {
   readonly ingest: { readonly source: string; readonly record: SurfaceTokenRecord };
   readonly surface: { readonly caller: GateCaller };
   readonly dashboard: Readonly<Record<string, never>>;
-  readonly dashboard_or_cli: Readonly<Record<string, never>>;
+  readonly dashboard_or_cli: { readonly surface: 'dashboard' | 'cli' };
   readonly sign_in: Readonly<Record<string, never>>;
 }
 
@@ -101,6 +101,7 @@ interface HandlerContext<P = unknown, B = unknown> {
 
 interface RouteOptions<Unlocked extends boolean = false> {
   readonly requireUnlockedDashboard?: Unlocked;
+  readonly requireFreshTouch?: boolean;
   readonly errorPolicy?: ErrorPolicy;
 }
 
@@ -109,6 +110,7 @@ interface RouteRow<R extends TokenRule = TokenRule, Unlocked extends boolean = b
   readonly pattern: string;
   readonly rule: R;
   readonly requireUnlockedDashboard?: Unlocked;
+  readonly requireFreshTouch?: boolean;
   readonly errorPolicy?: ErrorPolicy;
   readonly validateBody?: (raw: unknown) => unknown;
   readonly handle: (ctx: HandlerContext<ProofFor<R, Unlocked>>) => Promise<HttpResponseSpec>;
@@ -581,6 +583,55 @@ function buildRouteTable(
       },
       { requireUnlockedDashboard: true, errorPolicy: 'code_only' },
     ),
+    tokensList: get(
+      ENGINE_V1_ROUTES.tokensList,
+      'dashboard_or_cli',
+      async ({ rt }) => okJson({ tokens: await rt.tokens.list() }),
+      { requireUnlockedDashboard: true },
+    ),
+    tokensIssue: post(
+      ENGINE_V1_ROUTES.tokensIssue,
+      'dashboard_or_cli',
+      v.issueToken,
+      async ({ rt, body, proof }) => {
+        if (body.is_secure_model_agent === true && proof.surface !== 'dashboard') {
+          return errorResponse(
+            'fresh_touch_required',
+            'Registering a secure-model agent token requires a fresh dashboard touch',
+          );
+        }
+        // Delegated MCP/relay tokens cannot self-approve Confidential reads; only OpenClaw's
+        // host-enforced approval card channel is enabled on OpenClaw tokens.
+        const approvalChannels =
+          body.surface === 'openclaw' ? (['openclaw'] as const) : ([] as const);
+        const issued = await rt.tokens.issue({
+          surface: body.surface,
+          label: body.label,
+          grant: { kind: 'surface' },
+          is_secure_model_agent: body.is_secure_model_agent === true,
+          approval_channels: approvalChannels,
+        });
+        return okJson({ token: issued.token, record: issued.record });
+      },
+      { requireUnlockedDashboard: true, requireFreshTouch: true },
+    ),
+    tokenRevoke: post(
+      ENGINE_V1_ROUTES.tokenRevoke,
+      'dashboard_or_cli',
+      () => ({}),
+      async ({ rt, params }) => {
+        const tokenId = params.token_id ?? '';
+        const target = (await rt.tokens.list()).find((t) => t.id === tokenId);
+        if (!target) return errorResponse('not_found', 'Token not found');
+        if (target.surface === 'dashboard') {
+          return errorResponse('forbidden', 'Built-in dashboard token cannot be revoked');
+        }
+        const revoked = await rt.tokens.revoke(tokenId);
+        if (!revoked) return errorResponse('not_found', 'Token not found');
+        return okJson({ revoked: true, token_id: tokenId });
+      },
+      { requireUnlockedDashboard: true, requireFreshTouch: true },
+    ),
   };
 }
 
@@ -672,6 +723,10 @@ export function createEngineRouter(
         }
         dashboardUnlocked = true;
         unlockedFacts = { unlocked: chk.unlocked, fresh_touch: chk.fresh_touch };
+        if (matched.requireFreshTouch && !chk.fresh_touch) {
+          finalSpec = errorResponse('fresh_touch_required', 'Fresh touch required');
+          return finalSpec;
+        }
       }
 
       // 4. Read and validate body (if any) under the route's byte cap.
@@ -711,6 +766,8 @@ export function createEngineRouter(
           return finalSpec;
         }
         proof = { source: ruleResult.source, record: ruleResult.record };
+      } else if (ruleResult.kind === 'dashboard_or_cli') {
+        proof = { surface: ruleResult.record.surface };
       } else if (ruleResult.kind === 'dashboard' && unlockedFacts) {
         proof = {
           caller: {

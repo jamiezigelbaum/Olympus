@@ -38,6 +38,10 @@ export type SourceAuthSpec =
       readonly clientAuth: 'none' | 'header' | 'body';
       readonly extraAuthParams?: Readonly<Record<string, string>>;
       readonly dcr?: boolean;
+      /** Optional OAuth 2.0 Dynamic Client Registration endpoint (RFC 7591) used when `dcr` is true. */
+      readonly registrationUrl?: string;
+      /** Optional RFC 8707 resource indicator passed on authorization, token exchange, and refresh. */
+      readonly resource?: string;
       /** Optional publisher public OAuth client ID (PKCE / Desktop app); overridden by BYO credentials. */
       readonly defaultClientId?: string;
       /** Optional publisher installed-app non-confidential client secret (e.g. Google Desktop); overridden by BYO. */

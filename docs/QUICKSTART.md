@@ -39,9 +39,20 @@ Installs a per-user LaunchAgent (macOS) or systemd user unit (Linux), provisions
 ./bin/olympus setup
 ```
 
-(`olympus init` is an alias for `olympus setup`.)
+(`olympus init` is an alias for `olympus setup`. Pass `--dashboard-url https://<host>.<tailnet>.ts.net` to persist a Tailscale Serve HTTPS origin for phone/laptop WebAuthn passkeys and mobile approvals.)
 
-### Option B: Manual / foreground start (containers, headless hosts, or dry runs)
+### Option B: Headless / nobody-logged-in service (`--system`)
+
+On macOS (e.g., an always-on Mac Studio with nobody logged in), switch `credentials.enc` to a `0600` key file while the engine is stopped and generate a `LaunchDaemon`:
+
+```bash
+./bin/olympus credentials rekey --backend key-file
+./bin/olympus setup --system [--dashboard-url https://<studio>.<tailnet>.ts.net]
+```
+
+> Note: macOS TCC / Full Disk Access (such as Apple Messages `chat.db`) can behave differently outside a logged-in GUI session; run `olympus doctor` after starting.
+
+### Option C: Manual / foreground start (containers, headless hosts, or dry runs)
 
 Initialize the `0700` data directory and CLI bearer token without installing a LaunchAgent/systemd unit:
 
@@ -89,7 +100,19 @@ Run the local stdio MCP server:
 ./bin/olympus mcp
 ```
 
-The engine creates the server's owner-only token (`tokens/mcp.token` in the data folder) the first time it starts, so the MCP client config needs only the command. To use an engine on another machine, run it over SSH, for example `ssh <host> 'OLYMPUS_PORT=<port> OLYMPUS_DATA_DIR=<dir> /path/to/olympus/bin/olympus mcp'`.
+The engine creates the server's owner-only token (`tokens/mcp.token` in the data folder) the first time it starts, so the MCP client config needs only the command.
+
+To connect an agent running under a **separate OS user account** on the same machine (with zero access to your home folder or database), mint a dedicated revocable token and pass it via `--token-file` (or `OLYMPUS_TOKEN_FILE` / `OLYMPUS_TOKEN`):
+
+```bash
+# As the engine owner:
+./bin/olympus token create --label "ai-claude" --surface mcp --out /path/for/ai/olympus.token
+
+# As the agent user (connects over 127.0.0.1:41900 without reading the owner's data folder):
+./bin/olympus mcp --token-file /path/for/ai/olympus.token
+```
+
+You can also list, create, and revoke per-agent tokens in **Settings → Connected agents & tokens** or via `olympus token list` / `olympus token revoke <id>`. To use an engine on another machine, run it over SSH, for example `ssh <host> 'OLYMPUS_PORT=<port> OLYMPUS_DATA_DIR=<dir> /path/to/olympus/bin/olympus mcp'`.
 
 ### Remote MCP apps (ChatGPT, Claude, Grok, Cursor)
 
@@ -114,5 +137,7 @@ olympus folder-mode <folder> <full|names_only|skip|inherit>
 olympus prune [--dry-run]                  # Remove junk files & skipped-folder items
 olympus backup --out <path>                # Create AES-256-GCM encrypted backup
 olympus export-all --out <path>            # Export all non-Secret data
+olympus token <list|create|revoke>         # Manage per-agent/per-surface bearer tokens
+olympus credentials rekey --backend <mode> # Migrate credentials.enc key backend offline
 olympus update [--now]                     # Check for (or run) configured updates
 ```

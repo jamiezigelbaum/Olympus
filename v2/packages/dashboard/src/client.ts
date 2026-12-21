@@ -19,6 +19,7 @@ import type {
   SearchInput,
   SearchResult,
   StatusResponse,
+  SurfaceTokenSummary,
   TurnFacts,
   UnlockChallengeResponse,
   UnlockSessionResponse,
@@ -178,6 +179,44 @@ export class DashboardApiClient {
 
   health(auth: RequestAuthForward): Promise<ApiResult<{ readonly engine_version: string }>> {
     return this.#callJson<{ readonly engine_version: string }>('GET', '/v1/health', auth);
+  }
+
+  listTokens(
+    auth: RequestAuthForward,
+  ): Promise<ApiResult<{ readonly tokens: readonly SurfaceTokenSummary[] }>> {
+    return this.#callJson<{ readonly tokens: readonly SurfaceTokenSummary[] }>(
+      'GET',
+      '/v1/tokens',
+      auth,
+    );
+  }
+
+  issueToken(
+    auth: RequestAuthForward,
+    input: {
+      readonly surface: 'mcp' | 'openclaw' | 'relay';
+      readonly label: string;
+      readonly is_secure_model_agent?: boolean;
+    },
+  ): Promise<ApiResult<{ readonly token: string; readonly record: SurfaceTokenSummary }>> {
+    return this.#callJson<{ readonly token: string; readonly record: SurfaceTokenSummary }>(
+      'POST',
+      '/v1/tokens',
+      auth,
+      input,
+    );
+  }
+
+  revokeToken(
+    auth: RequestAuthForward,
+    tokenId: string,
+  ): Promise<ApiResult<{ readonly revoked: boolean; readonly token_id: string }>> {
+    return this.#callJson<{ readonly revoked: boolean; readonly token_id: string }>(
+      'POST',
+      `/v1/tokens/${encodeURIComponent(tokenId)}/revoke`,
+      auth,
+      {},
+    );
   }
 
   status(auth: RequestAuthForward): Promise<ApiResult<StatusResponse>> {

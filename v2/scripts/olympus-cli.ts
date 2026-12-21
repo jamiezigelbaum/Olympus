@@ -4,15 +4,17 @@
 
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, open } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { chmod, mkdir, open, writeFile } from 'node:fs/promises';
+import { homedir, userInfo } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { createCredentialStore } from '../packages/lifecycle/src/index.ts';
+import { createCredentialStore, rekeyCredentialStore } from '../packages/lifecycle/src/index.ts';
 import { loadLimitsFromDataDir } from '../packages/memory-core/src/index.ts';
 import {
   renderLaunchdAgentPlist,
+  renderLaunchdDaemonPlist,
+  renderSystemdSystemUnit,
   renderSystemdUserUnit,
 } from '../packages/olympus/src/engine/service-files.ts';
 import { createInitialCliToken } from '../packages/olympus/src/engine/tokens.ts';
@@ -98,6 +100,7 @@ function serviceSpecFor(opts: {
   readonly homeDir: string;
   readonly dataDir: string;
   readonly port: number;
+  readonly dashboardBaseUrl?: string;
 }): { readonly path: string; readonly content: string } {
   const execPath = process.execPath;
   const args = ['--no-env-file', ENGINE_ENTRY];
@@ -111,6 +114,7 @@ function serviceSpecFor(opts: {
         args,
         dataDir: opts.dataDir,
         port: opts.port,
+        ...(opts.dashboardBaseUrl ? { dashboardBaseUrl: opts.dashboardBaseUrl } : {}),
         logDir,
         pathEnv,
       }),
@@ -124,6 +128,7 @@ function serviceSpecFor(opts: {
       args,
       dataDir: opts.dataDir,
       port: opts.port,
+      ...(opts.dashboardBaseUrl ? { dashboardBaseUrl: opts.dashboardBaseUrl } : {}),
     }),
   };
 }
@@ -194,11 +199,14 @@ async function runInitOnly(argv: readonly string[]): Promise<number> {
     await writeTokenFileExclusive(tokenPath, issued.token);
     tokenCreated = true;
   }
+  const dashboardBaseUrl =
+    flagStr(parsed, 'dashboard-url')?.trim().replace(/\/+$/, '') || undefined;
   const spec = serviceSpecFor({
     platform: facts.platform,
     homeDir: facts.home,
     dataDir: install.dataDir,
     port: install.port,
+    ...(dashboardBaseUrl ? { dashboardBaseUrl } : {}),
   });
   const payload = {
     data_dir: install.dataDir,
@@ -206,7 +214,7 @@ async function runInitOnly(argv: readonly string[]): Promise<number> {
     token_path: tokenPath,
     token_created: tokenCreated,
     service_path: spec.path,
-    dashboard_url: `http://localhost:${install.port}`,
+    dashboard_url: dashboardBaseUrl ?? `http://localhost:${install.port}`,
   };
   if (asJson) {
     process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
@@ -223,6 +231,168 @@ async function runInitOnly(argv: readonly string[]): Promise<number> {
   return 0;
 }
 
+async function runCredentialsCommand(argv: readonly string[]): Promise<number> {
+  const parsed = parseArgv(argv);
+  const asJson = parsed.bools.get('json') === true;
+  const sub = (parsed.positionals[0] ?? '').trim().toLowerCase();
+  if (sub !== 'rekey') {
+    process.stderr.write(
+      'Usage: olympus credentials rekey --backend <key-file|keyring|systemd-cred> [--data-dir <dir>] [--json]\n',
+    );
+    return 2;
+  }
+  const rawTarget = (flagStr(parsed, 'backend') ?? parsed.positionals[1] ?? '').trim();
+  if (rawTarget !== 'key-file' && rawTarget !== 'keyring' && rawTarget !== 'systemd-cred') {
+    process.stderr.write('credentials rekey requires --backend <key-file|keyring|systemd-cred>\n');
+    return 2;
+  }
+  const facts = readInstallFacts(process.platform, homedir(), process.env);
+  const install = resolveSurfaceInstall(
+    { dataDir: flagStr(parsed, 'data-dir'), port: flagInt(parsed, 'port') },
+    facts,
+  );
+  const { values: limits } = await loadLimitsFromDataDir(install.dataDir);
+  const res = await rekeyCredentialStore({
+    dataDir: install.dataDir,
+    limits,
+    toBackend: rawTarget,
+    ...(process.env.CREDENTIALS_DIRECTORY
+      ? { systemdCredentialsDir: process.env.CREDENTIALS_DIRECTORY }
+      : {}),
+  });
+  const payload = {
+    data_dir: install.dataDir,
+    ...res,
+  };
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+  } else if (!res.changed) {
+    process.stdout.write(
+      `Credentials in ${install.dataDir} already use key backend "${res.new_backend}" (${res.record_count} record(s)).\n`,
+    );
+  } else {
+    process.stdout.write(
+      `Rekeyed ${res.record_count} credential record(s) in ${install.dataDir}: ${res.previous_backend ?? 'new'} -> ${res.new_backend}\n`,
+    );
+  }
+  return 0;
+}
+
+async function runSystemSetup(argv: readonly string[]): Promise<number> {
+  const filtered = argv.filter((a) => a !== '--system' && a !== '--daemon');
+  const parsed = parseArgv(filtered);
+  const asJson = parsed.bools.get('json') === true;
+  const facts = readInstallFacts(process.platform, homedir(), process.env);
+  const install = resolveSurfaceInstall(
+    { dataDir: flagStr(parsed, 'data-dir'), port: flagInt(parsed, 'port') },
+    facts,
+  );
+  const dashboardBaseUrl =
+    flagStr(parsed, 'dashboard-url')?.trim().replace(/\/+$/, '') || undefined;
+  const userName = flagStr(parsed, 'user')?.trim() || userInfo().username;
+  const groupName = flagStr(parsed, 'group')?.trim() || undefined;
+  const execPath = process.execPath;
+  const args = ['--no-env-file', ENGINE_ENTRY];
+
+  let defaultPath: string;
+  let content: string;
+  if (facts.platform === 'darwin') {
+    const logDir = join(facts.home, 'Library', 'Logs', 'Olympus');
+    const pathEnv = `${dirname(execPath)}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`;
+    defaultPath = '/Library/LaunchDaemons/ai.olympusplugin.engine.plist';
+    content = renderLaunchdDaemonPlist({
+      execPath,
+      args,
+      dataDir: install.dataDir,
+      port: install.port,
+      userName,
+      ...(groupName ? { groupName } : {}),
+      keyBackend: 'key-file',
+      ...(dashboardBaseUrl ? { dashboardBaseUrl } : {}),
+      logDir,
+      pathEnv,
+    });
+  } else {
+    defaultPath = '/etc/systemd/system/olympus-v2.service';
+    content = renderSystemdSystemUnit({
+      execPath,
+      args,
+      dataDir: install.dataDir,
+      port: install.port,
+      user: userName,
+      ...(groupName ? { group: groupName } : {}),
+      ...(dashboardBaseUrl ? { dashboardBaseUrl } : {}),
+    });
+  }
+
+  const outFlag = flagStr(parsed, 'out')?.trim();
+  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+  const targetPath = outFlag ? resolve(outFlag) : defaultPath;
+  let installed = false;
+  if (outFlag || isRoot) {
+    await mkdir(dirname(targetPath), { recursive: true });
+    // Exclusive create (`wx`) refuses pre-existing files and symlinks in shared directories.
+    const fh = await open(targetPath, 'wx', 0o644);
+    try {
+      await fh.writeFile(content, 'utf8');
+      await fh.chmod(0o644);
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    installed = !outFlag && isRoot;
+  }
+
+  const payload = {
+    platform: facts.platform,
+    service_path: targetPath,
+    installed,
+    user: userName,
+    data_dir: install.dataDir,
+    port: install.port,
+    dashboard_url: dashboardBaseUrl ?? `http://localhost:${install.port}`,
+    ...(facts.platform === 'darwin' ? { key_backend: 'key-file' } : {}),
+    content,
+  };
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    return 0;
+  }
+
+  if (outFlag) {
+    process.stdout.write(`Wrote system service file to ${targetPath}\n`);
+  } else if (installed) {
+    process.stdout.write(`Installed system service file at ${targetPath}\n`);
+  } else {
+    process.stdout.write(`${content}\n`);
+  }
+
+  if (facts.platform === 'darwin') {
+    process.stdout.write(
+      [
+        '',
+        'To run Olympus at boot with nobody logged in on macOS:',
+        '  1. Stop the user LaunchAgent (if running):',
+        `     launchctl bootout gui/$(id -u)/ai.olympusplugin.engine 2>/dev/null || true`,
+        '  2. Switch credentials.enc from Keychain to a 0600 key file (while engine is stopped):',
+        `     olympus credentials rekey --backend key-file --data-dir "${install.dataDir}"`,
+        ...(installed
+          ? []
+          : [
+              `  3. Install the plist to ${defaultPath} (owned by root:wheel, mode 644):`,
+              `     sudo sh -c 'olympus setup --system --user "${userName}"${dashboardBaseUrl ? ` --dashboard-url "${dashboardBaseUrl}"` : ''} --out ${defaultPath}'`,
+              `     sudo chown root:wheel ${defaultPath} && sudo chmod 644 ${defaultPath}`,
+            ]),
+        `  ${installed ? '3' : '4'}. Load the LaunchDaemon:`,
+        `     sudo launchctl bootstrap system ${defaultPath}`,
+        '',
+        'Note: macOS TCC / Full Disk Access (e.g. Apple Messages chat.db) can behave differently outside a logged-in GUI session; run `olympus doctor` after starting.',
+      ].join('\n') + '\n',
+    );
+  }
+  return 0;
+}
+
 async function main(): Promise<void> {
   const rawArgv = process.argv.slice(2);
   if (rawArgv[0] === '--__issue-cli-token') {
@@ -233,8 +403,22 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (rawArgv[0] === 'credentials') {
+    const code = await runCredentialsCommand(rawArgv);
+    process.exit(code);
+  }
+
   // Accept `olympus init` as an alias for `olympus setup`.
   const normalizedArgv = rawArgv[0] === 'init' ? ['setup', ...rawArgv.slice(1)] : rawArgv;
+
+  // Support `olympus setup --system` / `--daemon` for headless macOS LaunchDaemon or Linux systemd system unit.
+  if (
+    normalizedArgv[0] === 'setup' &&
+    (normalizedArgv.includes('--system') || normalizedArgv.includes('--daemon'))
+  ) {
+    const code = await runSystemSetup(normalizedArgv);
+    process.exit(code);
+  }
 
   // Support `olympus setup --no-start` / `olympus init --no-start` for headless, container, or
   // manual-daemon initialization without writing launchd/systemd user units.

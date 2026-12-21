@@ -94,6 +94,7 @@ export interface ComposeEngineOptions {
   readonly host: string;
   readonly port: number;
   readonly dashboardBaseUrl?: string;
+  readonly keyBackend?: 'auto' | 'keyring' | 'systemd-cred' | 'key-file';
   readonly homeDir?: string;
   readonly installBinDir?: string;
   readonly searchPath?: readonly string[];
@@ -422,7 +423,12 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
   const deps: EngineDependencies = {
     credentials:
       options.credentials ??
-      (async ({ dataDir, limits }) => createCredentialStore({ dataDir, limits })),
+      (async ({ dataDir, limits }) =>
+        createCredentialStore({
+          dataDir,
+          limits,
+          ...(options.keyBackend ? { keyBackend: options.keyBackend } : {}),
+        })),
 
     openStore: async (limits) =>
       openStore(options.dataDir, {
@@ -1034,11 +1040,20 @@ if (import.meta.main) {
   const diagnosticLog = rawDiag === '1' || rawDiag === 'true';
   const rawDashBase = process.env[ENV_DASHBOARD_BASE_URL]?.trim();
   const dashboardBaseUrl = rawDashBase ? rawDashBase.replace(/\/+$/, '') : undefined;
+  const rawKeyBackend = process.env.OLYMPUS_KEY_BACKEND?.trim();
+  const keyBackend =
+    rawKeyBackend === 'key-file' ||
+    rawKeyBackend === 'keyring' ||
+    rawKeyBackend === 'systemd-cred' ||
+    rawKeyBackend === 'auto'
+      ? rawKeyBackend
+      : undefined;
   const engine = await startComposedEngine({
     dataDir: resolved.dataDir,
     host: resolved.host,
     port: resolved.port,
     ...(dashboardBaseUrl ? { dashboardBaseUrl } : {}),
+    ...(keyBackend ? { keyBackend } : {}),
     homeDir: home,
     searchPath,
     diagnosticLog,

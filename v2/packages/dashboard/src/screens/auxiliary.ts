@@ -37,11 +37,11 @@ export function renderApprovalScreen(input: {
 
   const freshNote =
     statusLabel === 'pending' && !input.freshTouch
-      ? `<div class="panel warn" data-unlock-next="${escapeHtml(`/approvals/${ap.approval_id}`)}">
-           <p style="margin:0 0 8px">A fresh touch is required to approve this request.</p>
-           <div class="rowform">
-             <button class="btn primary sm" type="button" data-passkey-action="fresh_touch">Confirm with passkey</button>
-             <a class="btn sm" href="/unlock?fresh=1&amp;next=${encodeURIComponent(`/approvals/${ap.approval_id}`)}">Use unlock phrase</a>
+      ? `<div class="panel warn approval-fresh" data-unlock-next="${escapeHtml(`/approvals/${ap.approval_id}`)}">
+           <p style="margin:0 0 10px">A fresh touch is required to approve this request.</p>
+           <div class="rowform approval-actions">
+             <button class="btn primary" type="button" data-passkey-action="fresh_touch">Confirm with passkey</button>
+             <a class="btn" href="/unlock?fresh=1&amp;next=${encodeURIComponent(`/approvals/${ap.approval_id}`)}">Use unlock phrase</a>
              <span class="actmsg" data-passkey-msg role="status"></span>
            </div>
          </div>`
@@ -49,7 +49,7 @@ export function renderApprovalScreen(input: {
 
   const buttons =
     statusLabel === 'pending'
-      ? `<div class="pbuttons" style="margin-top:14px">
+      ? `<div class="pbuttons approval-actions" style="margin-top:16px">
            <button class="btn primary" type="button" data-approval-id="${escapeHtml(ap.approval_id)}" data-approval-decision="approve"${
              !input.freshTouch ? ' disabled' : ''
            }>Approve</button>
@@ -64,13 +64,13 @@ export function renderApprovalScreen(input: {
     <p class="pnote"><a href="/">&larr; Back to Home</a></p>
     <h1 class="ptitle">Approval request</h1>
     ${freshNote}
-    <div class="panel">
-      <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap">
+    <div class="panel approval-card">
+      <div class="approval-meta">
         <span class="${pillCls}">${escapeHtml(statusLabel)}</span>
         <span class="pill">${escapeHtml(ap.kind)}</span>
         <span class="pnote" style="margin:0">Requested by <b>${escapeHtml(ap.caller_label)}</b></span>
       </div>
-      <p style="font-size:var(--fs-row);margin:0 0 8px">${escapeHtml(ap.summary)}</p>
+      <p class="approval-summary">${escapeHtml(ap.summary)}</p>
       <p class="pnote" style="margin:0">Created ${formatDateTime(ap.created_at)} · Expires ${formatDateTime(ap.expires_at)}</p>
       ${buttons}
     </div>

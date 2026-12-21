@@ -17,9 +17,13 @@ import {
   type DecideApprovalRequest,
   type DecideApprovalResponse,
   type HealthResponse,
+  type IssueTokenRequest,
+  type IssueTokenResponse,
   type ManageOperation,
   type ManageRequest,
   type ManageResult,
+  type RevokeTokenResponse,
+  type TokensListResponse,
   type VerbReadResponse,
 } from '../../engine/api-types.ts';
 import {
@@ -48,6 +52,7 @@ export interface EngineSurfaceClientOptions {
   readonly host?: string;
   readonly port?: number;
   readonly token?: string;
+  readonly tokenFile?: string;
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -60,6 +65,9 @@ export interface EngineSurfaceClient
     callId?: string,
   ): Promise<VerbOutcome<ManageResult>>;
   exportOriginal?(itemId: string, turn: TurnFacts): Promise<TransportBinaryResult>;
+  listTokens?(): Promise<TokensListResponse>;
+  issueToken?(input: IssueTokenRequest): Promise<IssueTokenResponse>;
+  revokeToken?(tokenId: string): Promise<RevokeTokenResponse>;
 }
 
 export type ResolvedSurfaceInstall = ReturnType<typeof resolveInstall>;
@@ -128,14 +136,19 @@ export function createEngineSurfaceClient(
   options: EngineSurfaceClientOptions,
 ): EngineSurfaceClient {
   let tokenPath: string | null = null;
-  if (options.dataDir !== undefined) {
+  if (options.tokenFile !== undefined) {
+    if (!isAbsolute(options.tokenFile)) {
+      throw new Error(`token file must be an absolute path: ${options.tokenFile}`);
+    }
+    tokenPath = options.tokenFile;
+  } else if (options.dataDir !== undefined) {
     if (!isAbsolute(options.dataDir)) {
       throw new Error(`data folder must be an absolute path: ${options.dataDir}`);
     }
     rejectLegacyOlympusDir(options.dataDir);
     tokenPath = surfaceTokenPath(options.dataDir, options.surfaceKind);
   } else if (options.token === undefined) {
-    throw new Error('EngineSurfaceClient requires either dataDir or token');
+    throw new Error('EngineSurfaceClient requires dataDir, tokenFile, or token');
   }
 
   const baseUrl =
@@ -245,5 +258,14 @@ export function createEngineSurfaceClient(
       } satisfies DecideApprovalRequest);
       return { approval_id: approval.approval_id, status: approval.status };
     },
+    listTokens: () => requestJson<TokensListResponse>('GET', ENGINE_V1_ROUTES.tokensList),
+    issueToken: (input) =>
+      requestJson<IssueTokenResponse>('POST', ENGINE_V1_ROUTES.tokensIssue, input),
+    revokeToken: (tokenId) =>
+      requestJson<RevokeTokenResponse>(
+        'POST',
+        ENGINE_V1_ROUTES.tokenRevoke.replace(':token_id', encodeURIComponent(tokenId)),
+        {},
+      ),
   };
 }

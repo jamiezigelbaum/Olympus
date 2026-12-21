@@ -62,6 +62,15 @@ export interface PasskeySummary {
   readonly last_used_at: number | null;
 }
 
+export interface SurfaceTokenSummary {
+  readonly id: string;
+  readonly surface: 'openclaw' | 'mcp' | 'relay' | 'dashboard' | 'cli';
+  readonly label: string;
+  readonly is_secure_model_agent: boolean;
+  readonly created_at: number;
+  readonly revoked_at: number | null;
+}
+
 export interface UnlockStatusResponse {
   readonly claimed: boolean;
   readonly unlocked: boolean;

@@ -65,6 +65,7 @@ export interface CliSetupProvisioner {
     readonly homeDir: string;
     readonly dataDir: string;
     readonly port: number;
+    readonly dashboardBaseUrl?: string;
   }): Promise<CliSetupServiceSpec> | CliSetupServiceSpec;
   /** Starts the installed engine service and waits until it answers (defaults to launchctl / systemctl). */
   startEngine?(opts: {
@@ -89,6 +90,7 @@ export interface RunCliSetupOptions {
   readonly dataDir?: string;
   readonly host?: string;
   readonly port?: number;
+  readonly dashboardBaseUrl?: string;
   readonly platform?: 'darwin' | 'linux';
   readonly homeDir?: string;
   readonly pathEnv?: string;
@@ -283,7 +285,31 @@ export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetup
     const platform: 'darwin' | 'linux' = rawPlatform ?? 'linux';
 
     // 1. Render service file, verify OS service manager, and check both targets before writing.
-    const spec = await provisioner.renderServiceFile({ platform, homeDir, dataDir, port });
+    const dashboardBaseUrl = options.dashboardBaseUrl?.trim().replace(/\/+$/, '') || undefined;
+    if (dashboardBaseUrl) {
+      let parsed: URL;
+      try {
+        parsed = new URL(dashboardBaseUrl);
+      } catch {
+        throw new Error(`Invalid --dashboard-url: "${dashboardBaseUrl}"`);
+      }
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new Error(`--dashboard-url must use https:// or http://: "${dashboardBaseUrl}"`);
+      }
+      const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+      if (!isLocal && parsed.protocol !== 'https:') {
+        throw new Error(
+          `Remote --dashboard-url must use https:// for WebAuthn passkeys (e.g. Tailscale Serve): "${dashboardBaseUrl}"`,
+        );
+      }
+    }
+    const spec = await provisioner.renderServiceFile({
+      platform,
+      homeDir,
+      dataDir,
+      port,
+      ...(dashboardBaseUrl ? { dashboardBaseUrl } : {}),
+    });
     const pathEnv = options.pathEnv ?? options.installFacts?.env.PATH;
     const program = platform === 'darwin' ? 'launchctl' : 'systemctl';
     const programPath = provisioner.startEngine
@@ -343,9 +369,11 @@ export async function runCliSetup(options: RunCliSetupOptions): Promise<CliSetup
     await verifyClient.limits();
 
     // 4. Report dashboard address.
-    const dashboardUrl = provisioner.dashboardUrl
-      ? await provisioner.dashboardUrl({ dataDir, port })
-      : `http://localhost:${port}`;
+    const dashboardUrl =
+      dashboardBaseUrl ??
+      (provisioner.dashboardUrl
+        ? await provisioner.dashboardUrl({ dataDir, port })
+        : `http://localhost:${port}`);
 
     return {
       data_dir: dataDir,

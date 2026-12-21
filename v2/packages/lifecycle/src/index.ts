@@ -7,6 +7,7 @@ export {
   CredentialStoreError,
   FileCredentialStore,
   createCredentialStore,
+  rekeyCredentialStore,
   type CredentialErrorCode,
   type CredentialFileIo,
   type CredentialKeyBackend,
@@ -14,6 +15,8 @@ export {
   type KeyringAdapter,
   type KeyringGetResult,
   type KeyringSetResult,
+  type RekeyCredentialStoreOptions,
+  type RekeyCredentialStoreResult,
 } from './credentials.ts';
 export {
   BACKUP_FORMAT_VERSION,

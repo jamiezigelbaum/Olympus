@@ -405,6 +405,8 @@ export class FileCredentialStore implements CredentialStore {
   private readonly limits: Limits;
   private readonly systemdKeyPath: string | null;
   private readonly keyBackendMode: 'auto' | 'keyring' | 'systemd-cred' | 'key-file';
+  private readonly targetPlatform: NodeJS.Platform;
+  private readonly keyringCommand?: string;
   private readonly keyring: KeyringAdapter | null;
   private readonly keyringAccount: string;
   private readonly onBeforeAtomicRename?: (targetPath: string, tmpPath: string) => void;
@@ -434,6 +436,8 @@ export class FileCredentialStore implements CredentialStore {
       (targetPlatform === 'linux' ? SYSTEMD_DEFAULT_DIR : undefined);
     this.systemdKeyPath = sdDir ? join(resolve(sdDir), SYSTEMD_CRED_FILENAME) : null;
     this.keyBackendMode = options.keyBackend ?? 'auto';
+    this.targetPlatform = targetPlatform;
+    this.keyringCommand = options.keyringCommand;
     const skipKeyring =
       this.keyBackendMode === 'key-file' || this.keyBackendMode === 'systemd-cred';
     this.keyring =
@@ -704,8 +708,81 @@ export class FileCredentialStore implements CredentialStore {
   getLimits(): Limits {
     return this.limits;
   }
+
+  /**
+   * Re-encrypts `credentials.enc` under a new key backend while preserving every stored secret.
+   * Caller must stop the engine first (`holdDataFolder` rejects concurrent engine writers).
+   */
+  async rekeyTo(
+    target: 'keyring' | 'systemd-cred' | 'key-file',
+  ): Promise<RekeyCredentialStoreResult> {
+    holdDataFolder(this.dataDir);
+    return this.serializeWrite(() => {
+      const existing = this.readExisting();
+      const records = existing
+        ? toNullProtoRecords(existing.payload.records)
+        : (Object.create(null) as Record<string, StoredRecord>);
+      const recordCount = Object.keys(records).length;
+      if (existing && matchesRequestedMode(target, existing.backend)) {
+        return {
+          previous_backend: existing.backend,
+          new_backend: existing.backend,
+          record_count: recordCount,
+          changed: false,
+        };
+      }
+      const targetStore = new FileCredentialStore({
+        dataDir: this.dataDir,
+        limits: this.limits,
+        credentialsPath: this.credentialsPath,
+        keyFilePath: this.keyFilePath,
+        ...(this.systemdKeyPath ? { systemdCredentialsDir: dirname(this.systemdKeyPath) } : {}),
+        keyBackend: target,
+        platform: this.targetPlatform,
+        ...(this.keyringCommand ? { keyringCommand: this.keyringCommand } : {}),
+        ...(this.keyring ? { keyring: this.keyring } : {}),
+        onBeforeAtomicRename: this.onBeforeAtomicRename,
+        io: this.io,
+      });
+      targetStore.writePayload(records, null);
+      const written = targetStore.readExisting();
+      const newBackend: CredentialKeyBackend =
+        written?.backend ??
+        (target === 'key-file'
+          ? 'key-file'
+          : target === 'systemd-cred'
+            ? 'systemd-cred'
+            : 'macos-keychain');
+      return {
+        previous_backend: existing?.backend ?? null,
+        new_backend: newBackend,
+        record_count: recordCount,
+        changed: true,
+      };
+    });
+  }
+}
+
+export interface RekeyCredentialStoreOptions
+  extends Omit<FileCredentialStoreOptions, 'keyBackend'> {
+  readonly toBackend: 'keyring' | 'systemd-cred' | 'key-file';
+}
+
+export interface RekeyCredentialStoreResult {
+  readonly previous_backend: CredentialKeyBackend | null;
+  readonly new_backend: CredentialKeyBackend;
+  readonly record_count: number;
+  readonly changed: boolean;
 }
 
 export function createCredentialStore(options: FileCredentialStoreOptions): FileCredentialStore {
   return new FileCredentialStore(options);
+}
+
+export function rekeyCredentialStore(
+  options: RekeyCredentialStoreOptions,
+): Promise<RekeyCredentialStoreResult> {
+  const { toBackend, ...storeOpts } = options;
+  const store = new FileCredentialStore({ ...storeOpts, keyBackend: 'auto' });
+  return store.rekeyTo(toBackend);
 }

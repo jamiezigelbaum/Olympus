@@ -17,6 +17,7 @@ import type {
   ApprovalCheckRequest,
   DecideApprovalRequest,
   DeliveryAckRequest,
+  IssueTokenRequest,
   ItemOriginalRequest,
   ManageOperation,
   ManageRequest,
@@ -56,6 +57,7 @@ export interface EngineValidators {
   readonly redeemOneTimeLink: (raw: unknown) => RedeemOneTimeLinkRequest;
   readonly unlockRevoke: (raw: unknown) => UnlockRevokeRequest;
   readonly signInSecret: (raw: unknown) => SignInSecretRequest;
+  readonly issueToken: (raw: unknown) => IssueTokenRequest;
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -178,6 +180,14 @@ const UNLOCK_PHRASE_VALIDATOR = bodyValidator<UnlockVerifyPhraseRequest>(
 );
 const REDEEM_LINK_VALIDATOR = bodyValidator<RedeemOneTimeLinkRequest>({ token: str(1) }, ['token']);
 const UNLOCK_REVOKE_VALIDATOR = bodyValidator<UnlockRevokeRequest>({ all: bool });
+const ISSUE_TOKEN_VALIDATOR = bodyValidator<IssueTokenRequest>(
+  {
+    surface: strEnum(['mcp', 'openclaw', 'relay']),
+    label: str(1),
+    is_secure_model_agent: bool,
+  },
+  ['surface', 'label'],
+);
 const SIGN_IN_OAUTH_APP_VALIDATOR = bodyValidator<
   Extract<SignInSecretRequest, { readonly kind: 'oauth_app' }>
 >(
@@ -356,5 +366,6 @@ export function createEngineValidators(limits: Limits): EngineValidators {
     redeemOneTimeLink: REDEEM_LINK_VALIDATOR,
     unlockRevoke: UNLOCK_REVOKE_VALIDATOR,
     signInSecret: SIGN_IN_SECRET_VALIDATOR,
+    issueToken: ISSUE_TOKEN_VALIDATOR,
   };
 }

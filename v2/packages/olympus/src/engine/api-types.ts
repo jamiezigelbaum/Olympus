@@ -30,6 +30,8 @@ import type {
   ResolvedLimitEntry,
   SearchInput,
   SearchResult,
+  SurfaceKind,
+  SurfaceTokenRecord,
   SyncMode,
   TurnFacts,
   VerbOutcome,
@@ -74,6 +76,9 @@ export const ENGINE_V1_ROUTES = {
   signInCallback: '/v1/sign-in/callback',
   signInCallbackRelay: '/oauth/callback/:source',
   signInSecret: '/v1/sign-in/secret',
+  tokensList: '/v1/tokens',
+  tokensIssue: '/v1/tokens',
+  tokenRevoke: '/v1/tokens/:token_id/revoke',
 } as const;
 
 // --- Shared error envelope ---
@@ -628,4 +633,28 @@ export type SignInSecretRequest =
 
 export interface SignInSecretResponse {
   readonly ok: true;
+}
+
+// --- /v1/tokens (per-agent & per-surface bearer token management) ---
+
+export type IssuableTokenSurface = Exclude<SurfaceKind, 'dashboard' | 'cli'>;
+
+export interface TokensListResponse {
+  readonly tokens: readonly SurfaceTokenRecord[];
+}
+
+export interface IssueTokenRequest {
+  readonly surface: IssuableTokenSurface;
+  readonly label: string;
+  readonly is_secure_model_agent?: boolean;
+}
+
+export interface IssueTokenResponse {
+  readonly token: string;
+  readonly record: SurfaceTokenRecord;
+}
+
+export interface RevokeTokenResponse {
+  readonly revoked: boolean;
+  readonly token_id: string;
 }

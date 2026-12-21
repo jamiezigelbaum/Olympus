@@ -2,14 +2,18 @@
 // Technical diagnostics, models, limits, spend, and custom OAuth live in Advanced (/advanced).
 
 import { escapeHtml, formatDateTime } from '../html.ts';
-import type { PasskeySummary, UnlockStatusResponse } from '../types.ts';
+import type { PasskeySummary, SurfaceTokenSummary, UnlockStatusResponse } from '../types.ts';
 
 export function renderSettingsScreen(input: {
   readonly engineVersion: string;
   readonly unlock: UnlockStatusResponse;
   readonly passkeys: readonly PasskeySummary[];
+  readonly tokens?: readonly SurfaceTokenSummary[];
 }): string {
   const passkeys = input.passkeys.length > 0 ? input.passkeys : input.unlock.passkeys;
+  const activeTokens = (input.tokens ?? []).filter(
+    (t) => t.revoked_at === null && t.surface !== 'dashboard',
+  );
 
   const passkeyRows =
     passkeys.length === 0
@@ -59,6 +63,40 @@ export function renderSettingsScreen(input: {
           <span class="actmsg" role="status"></span>
         </div>
       </div>
+    </div>
+
+    <h2 class="sect">Connected agents &amp; tokens</h2>
+    <div class="srows">${
+      activeTokens.length === 0
+        ? '<div class="srow nodot"><div class="smain"><div class="sline">No active agent tokens yet.</div></div></div>'
+        : activeTokens
+            .map(
+              (tok) => `<div class="srow nodot">
+                <div class="smain">
+                  <div class="stitle">
+                    <span>${escapeHtml(tok.label)}</span>
+                    <span class="pill" style="margin-left:6px">${escapeHtml(tok.surface)}</span>
+                    ${tok.is_secure_model_agent ? '<span class="pill good" style="margin-left:4px">secure model</span>' : ''}
+                  </div>
+                  <div class="sline"><code>${escapeHtml(tok.id)}</code> · Added ${formatDateTime(tok.created_at)}</div>
+                </div>
+                <button class="btn sm danger" type="button" data-token-revoke="${escapeHtml(tok.id)}">Revoke</button>
+              </div>`,
+            )
+            .join('')
+    }</div>
+    <div class="panel">
+      <form class="rowform" data-token-create-form>
+        <input type="text" name="label" required placeholder="Agent label (e.g. ai-claude)" autocomplete="off" style="flex:1 1 180px">
+        <select name="surface" aria-label="Surface">
+          <option value="mcp">MCP (local / another account)</option>
+          <option value="openclaw">OpenClaw</option>
+          <option value="relay">Relay</option>
+        </select>
+        <button class="btn sm primary" type="submit">Create token</button>
+        <span class="actmsg" role="status"></span>
+      </form>
+      <div data-token-output style="margin-top:10px" hidden></div>
     </div>
 
     <h2 class="sect">AI apps &amp; links</h2>

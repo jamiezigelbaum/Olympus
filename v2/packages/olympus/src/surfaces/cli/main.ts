@@ -3,7 +3,7 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +19,7 @@ import type {
   TurnFacts,
   VerbOutcome,
 } from '@olympus/memory-core';
-import type { ManageResult } from '../../engine/api-types.ts';
+import type { IssuableTokenSurface, ManageResult } from '../../engine/api-types.ts';
 import type { InstallFacts } from '../../install-defaults.ts';
 import {
   ENGINE_DOWN_MESSAGE,
@@ -97,9 +97,10 @@ const KNOWN_COMMANDS = new Set([
   'update',
   'tunnel',
   'push',
+  'token',
 ]);
 const USAGE =
-  'Usage: olympus <setup|sign-in|status|doctor|list|read|search|answer|export|backup|export-all|prioritize-judge|delete|folder-mode|prune|update|tunnel|push> [options] [--json]\n';
+  'Usage: olympus <setup|sign-in|status|doctor|list|read|search|answer|export|backup|export-all|prioritize-judge|delete|folder-mode|prune|update|tunnel|push|token> [options] [--json]\n';
 const LIMITS_UNAVAILABLE_NOTE = 'Engine is not answering with limits; defaults are not shown.';
 
 const VERB_HELP: Readonly<
@@ -203,6 +204,7 @@ export async function runCli(
       const res = await runCliSetup({
         dataDir: flagStr(p, 'data-dir'),
         port: flagInt(p, 'port'),
+        dashboardBaseUrl: flagStr(p, 'dashboard-url'),
         installFacts: options.installFacts,
         provisioner: options.setupProvisioner,
       });
@@ -699,6 +701,113 @@ export async function runCli(
           ),
           (m) => `${m.summary}\n`,
         );
+      }
+      case 'token': {
+        const sub = (p.positionals[0] ?? 'list').trim().toLowerCase();
+        if (sub === 'list') {
+          if (!client.listTokens) {
+            return {
+              exitCode: 1,
+              stdout: '',
+              stderr: 'Token listing is not supported by this client\n',
+            };
+          }
+          const res = await client.listTokens();
+          return emit(res, (data) => {
+            if (data.tokens.length === 0) return 'No surface tokens registered.\n';
+            return (
+              data.tokens
+                .map((t) => {
+                  const status = t.revoked_at !== null ? 'revoked' : 'active';
+                  const secure = t.is_secure_model_agent ? ' [secure-agent]' : '';
+                  const created = new Date(t.created_at).toISOString().slice(0, 19) + 'Z';
+                  return `${t.id}\t${t.surface}\t${status}${secure}\t${t.label}\t${created}`;
+                })
+                .join('\n') + '\n'
+            );
+          });
+        }
+        if (sub === 'create' || sub === 'issue') {
+          if (!client.issueToken) {
+            return {
+              exitCode: 1,
+              stdout: '',
+              stderr: 'Token creation is not supported by this client\n',
+            };
+          }
+          const label = (optStr('label') ?? p.positionals[1] ?? '').trim();
+          if (!label) {
+            return {
+              exitCode: 2,
+              stdout: '',
+              stderr:
+                'Usage: olympus token create --label <name> [--surface mcp|openclaw|relay] [--out <path>]\n',
+            };
+          }
+          const rawSurface = (optStr('surface') ?? 'mcp').trim().toLowerCase();
+          if (rawSurface !== 'mcp' && rawSurface !== 'openclaw' && rawSurface !== 'relay') {
+            return {
+              exitCode: 2,
+              stdout: '',
+              stderr: `Invalid surface "${rawSurface}". Expected one of: mcp, openclaw, relay.\n`,
+            };
+          }
+          const issued = await client.issueToken({
+            surface: rawSurface as IssuableTokenSurface,
+            label,
+            ...(p.bools.get('secure-agent') ? { is_secure_model_agent: true } : {}),
+          });
+          const rawOut = optStr('out');
+          if (rawOut) {
+            const destPath = resolve(rawOut);
+            await mkdir(dirname(destPath), { recursive: true });
+            const fh = await open(destPath, 'wx', 0o600);
+            try {
+              await fh.writeFile(`${issued.token}\n`, 'utf8');
+              await fh.chmod(0o600);
+              await fh.sync();
+            } finally {
+              await fh.close();
+            }
+            const payload = {
+              token_id: issued.record.id,
+              surface: issued.record.surface,
+              label: issued.record.label,
+              is_secure_model_agent: issued.record.is_secure_model_agent,
+              saved_path: destPath,
+            };
+            return emit(
+              payload,
+              (d) =>
+                `Created ${d.surface} token "${d.label}" (${d.token_id})\nSaved to: ${d.saved_path} (mode 0600)\nUse with MCP: olympus mcp --token-file "${d.saved_path}"\n`,
+            );
+          }
+          return emit(
+            issued,
+            (d) =>
+              `Created ${d.record.surface} token "${d.record.label}" (${d.record.id})\nToken (shown once): ${d.token}\n`,
+          );
+        }
+        if (sub === 'revoke') {
+          if (!client.revokeToken) {
+            return {
+              exitCode: 1,
+              stdout: '',
+              stderr: 'Token revocation is not supported by this client\n',
+            };
+          }
+          const tokenId = (optStr('id') ?? p.positionals[1] ?? '').trim();
+          if (!tokenId) {
+            return { exitCode: 2, stdout: '', stderr: 'Usage: olympus token revoke <token_id>\n' };
+          }
+          const revoked = await client.revokeToken(tokenId);
+          return emit(revoked, (d) => `Revoked token ${d.token_id}.\n`);
+        }
+        return {
+          exitCode: 2,
+          stdout: '',
+          stderr: 'Usage: olympus token <list|create|revoke> [options]\n',
+        };
       }
       default:
         return { exitCode: 2, stdout: '', stderr: `Unknown command: ${p.command}\n${USAGE}` };

@@ -1196,6 +1196,93 @@ export const DASHBOARD_APP_JS = `(function () {
     }
   });
 
+  // Per-agent token creation & revocation on Settings (auto-prompts fresh touch when required)
+  function withFreshTouchRetry(msgEl, nextPath, sendFn) {
+    return sendFn().then(function (res) {
+      if (res.ok) return res;
+      var code = res.data && res.data.error && res.data.error.code;
+      if (code !== 'fresh_touch_required') return res;
+      return performInlineFreshTouch(msgEl).then(function (touch) {
+        if (touch && touch.ok) return sendFn();
+        window.location.href = '/unlock?fresh=1&next=' + encodeURIComponent(nextPath);
+        return { redirected: true };
+      });
+    });
+  }
+
+  document.addEventListener('submit', function (ev) {
+    var form = ev.target && ev.target.closest ? ev.target.closest('[data-token-create-form]') : null;
+    if (!form) return;
+    ev.preventDefault();
+    var msgEl = form.querySelector('.actmsg');
+    var labelInput = form.querySelector('input[name="label"]');
+    var surfaceSelect = form.querySelector('select[name="surface"]');
+    var btn = form.querySelector('button[type="submit"]');
+    var outEl = form.parentElement ? form.parentElement.querySelector('[data-token-output]') : null;
+    var label = labelInput ? labelInput.value.trim() : '';
+    var surface = surfaceSelect ? surfaceSelect.value : 'mcp';
+    if (!label) {
+      setMsg(msgEl, 'Enter an agent label.', 'error');
+      return;
+    }
+    if (btn) btn.disabled = true;
+    setMsg(msgEl, 'Creating token…', '');
+    withFreshTouchRetry(msgEl, '/settings', function () {
+      return postJson('/dashboard/api/tokens/issue', { surface: surface, label: label });
+    }).then(function (res) {
+      if (btn) btn.disabled = false;
+      if (!res || res.redirected) return;
+      if (!res.ok || !res.data || !res.data.token) {
+        setMsg(
+          msgEl,
+          (res.data && res.data.error && res.data.error.message) || 'Could not create token.',
+          'error',
+        );
+        return;
+      }
+      setMsg(msgEl, 'Token created (shown once below).', 'ok');
+      if (labelInput) labelInput.value = '';
+      if (outEl) {
+        outEl.hidden = false;
+        outEl.textContent = '';
+        var note = document.createElement('p');
+        note.className = 'pnote';
+        note.style.margin = '0 0 6px';
+        note.textContent =
+          'Copy this token now (it will not be shown again). Save it to a 0600 file and run olympus mcp --token-file <path>:';
+        var pre = document.createElement('pre');
+        pre.className = 'verbatim';
+        pre.style.margin = '0';
+        pre.textContent = res.data.token;
+        outEl.appendChild(note);
+        outEl.appendChild(pre);
+      }
+    });
+  });
+
+  document.addEventListener('click', function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest('[data-token-revoke]') : null;
+    if (!btn) return;
+    var tokenId = btn.getAttribute('data-token-revoke');
+    if (!tokenId) return;
+    if (!window.confirm('Revoke this agent token immediately?')) return;
+    btn.disabled = true;
+    var msgEl = document.querySelector('[data-token-create-form] .actmsg');
+    withFreshTouchRetry(msgEl, '/settings', function () {
+      return postJson('/dashboard/api/tokens/' + encodeURIComponent(tokenId) + '/revoke', {});
+    }).then(function (res) {
+      if (!res || res.redirected) return;
+      if (!res.ok) {
+        btn.disabled = false;
+        showBanner(
+          (res.data && res.data.error && res.data.error.message) || 'Could not revoke token.',
+        );
+        return;
+      }
+      window.location.reload();
+    });
+  });
+
   // Instant visual feedback on top-nav / sub-tab clicks so navigation feels immediate
   document.addEventListener('click', function (ev) {
     if (ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;

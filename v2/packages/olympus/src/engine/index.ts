@@ -21,7 +21,9 @@ export type {
 export type { PolicyPatch, PolicyStep, PolicyStore, PolicyWriter } from './policy.ts';
 export {
   renderLaunchdAgentPlist,
+  renderLaunchdDaemonPlist,
   renderSystemdUserUnit,
+  type LaunchdDaemonOptions,
   type ServiceFileOptions,
 } from './service-files.ts';
 export {

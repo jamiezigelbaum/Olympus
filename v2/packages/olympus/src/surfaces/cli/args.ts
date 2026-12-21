@@ -46,6 +46,13 @@ const VALUE_FLAGS = new Set([
   'state-dir',
   'watch',
   'interval',
+  'label',
+  'surface',
+  'id',
+  'dashboard-url',
+  'backend',
+  'user',
+  'group',
 ]);
 
 const BOOL_FLAGS = new Set([
@@ -71,6 +78,9 @@ const BOOL_FLAGS = new Set([
   'status',
   'open-settings',
   'clear',
+  'secure-agent',
+  'system',
+  'daemon',
 ]);
 
 const STRING_FILTERS: readonly [string, keyof ItemFilter][] = [

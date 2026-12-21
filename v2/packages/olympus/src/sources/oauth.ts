@@ -102,11 +102,17 @@ export function createOAuthCoordinator(
       const byoClientId = idRec?.secret.trim() ?? '';
       const publisherClientId = auth.defaultClientId?.trim() ?? '';
       const usingPublisher = !byoClientId && publisherClientId.length > 0;
+      const registrationUrl = auth.registrationUrl?.trim() ?? '';
+      const usingDcr =
+        !byoClientId && !usingPublisher && auth.dcr === true && registrationUrl.length > 0;
       const clientId = byoClientId || publisherClientId;
       const clientSecret = usingPublisher
         ? auth.defaultClientSecret?.trim() || undefined
         : secretRec?.secret;
-      if (!clientId || (!usingPublisher && auth.clientAuth !== 'none' && !clientSecret)) {
+      if (
+        !usingDcr &&
+        (!clientId || (!usingPublisher && auth.clientAuth !== 'none' && !clientSecret))
+      ) {
         await lifecycle.end(record);
         return { kind: 'owner_step', step: 'app_registration_at_terminal' };
       }
@@ -120,7 +126,8 @@ export function createOAuthCoordinator(
       if (
         !authOrigin ||
         !checkConnectorUrl({ signed: [], open: [authOrigin] }, auth.authUrl).ok ||
-        !checkConnectorUrl(descriptor.http, auth.tokenUrl).ok
+        !checkConnectorUrl(descriptor.http, auth.tokenUrl).ok ||
+        (usingDcr && !checkConnectorUrl(descriptor.http, registrationUrl).ok)
       ) {
         throw new EngineApiError('bad_request', 'Source sign-in host is not declared.');
       }
@@ -160,7 +167,8 @@ export function createOAuthCoordinator(
       }
       const begun = await beginOAuth2(auth, {
         redirectUri,
-        clientId,
+        ...(clientId ? { clientId } : {}),
+        ...(usingDcr ? { registrationUrl } : {}),
         ...(relayState ? { state: relayState } : {}),
         limits: deps.limits,
       });
@@ -176,7 +184,7 @@ export function createOAuthCoordinator(
         codeVerifier: begun.codeVerifier,
         clientId: begun.clientId || clientId,
         clientSecret: begun.clientSecret ?? clientSecret,
-        provenance: usingPublisher ? 'publisher' : 'byo',
+        provenance: usingPublisher || usingDcr ? 'publisher' : 'byo',
         cookieValue: null,
       };
       const openUrl = engineUrl(deps.signInOpenPath);

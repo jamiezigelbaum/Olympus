@@ -17,6 +17,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import {
   loadLimitsFromDataDir,
+  parseLimitsYaml,
   type AnswerInput,
   type ConnectorRegistryView,
   type ListInput,
@@ -29,6 +30,7 @@ import {
   type VerbOutcome,
 } from '@olympus/memory-core';
 import { ENGINE_V1_ROUTES, type ManageOperation } from '../../engine/api-types.ts';
+import { ENV_TOKEN, ENV_TOKEN_FILE } from '../../install-defaults.ts';
 import {
   createToolTable,
   getToolDefinition,
@@ -363,17 +365,68 @@ export async function startMcpStdioServer(
   return { server, close: () => server.close() };
 }
 
+function parseMcpCliArgs(argv: readonly string[]): {
+  readonly dataDir?: string;
+  readonly port?: number;
+  readonly tokenFile?: string;
+} {
+  let dataDir: string | undefined;
+  let port: number | undefined;
+  let tokenFile: string | undefined;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] ?? '';
+    const nextVal = (): string | undefined => {
+      const eq = arg.indexOf('=');
+      if (eq >= 0) return arg.slice(eq + 1);
+      i += 1;
+      return argv[i];
+    };
+    if (arg === '--data-dir' || arg.startsWith('--data-dir=')) {
+      const v = nextVal()?.trim();
+      if (v) dataDir = resolve(v);
+    } else if (arg === '--port' || arg.startsWith('--port=')) {
+      const v = nextVal()?.trim();
+      if (v && /^\d+$/.test(v)) port = Number(v);
+    } else if (arg === '--token-file' || arg.startsWith('--token-file=')) {
+      const v = nextVal()?.trim();
+      if (v) tokenFile = resolve(v);
+    }
+  }
+  return {
+    ...(dataDir ? { dataDir } : {}),
+    ...(port !== undefined ? { port } : {}),
+    ...(tokenFile ? { tokenFile } : {}),
+  };
+}
+
 if (
   typeof process !== 'undefined' &&
   typeof process.argv[1] === 'string' &&
   resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
 ) {
-  const install = resolveSurfaceInstall(
-    {},
-    readInstallFacts(process.platform, homedir(), process.env),
-  );
+  const cliArgs = parseMcpCliArgs(process.argv.slice(2));
+  const facts = readInstallFacts(process.platform, homedir(), process.env);
+  const envToken = facts.env[ENV_TOKEN]?.trim() || undefined;
+  const envTokenFile = facts.env[ENV_TOKEN_FILE]?.trim()
+    ? resolve(facts.env[ENV_TOKEN_FILE]!.trim())
+    : undefined;
+  const tokenFile = cliArgs.tokenFile ?? envTokenFile;
+  const install = resolveSurfaceInstall({ dataDir: cliArgs.dataDir, port: cliArgs.port }, facts);
+  const clientOpts = cliArgs.tokenFile
+    ? { host: install.host, port: install.port, tokenFile: cliArgs.tokenFile }
+    : envTokenFile
+      ? { host: install.host, port: install.port, tokenFile: envTokenFile }
+      : envToken
+        ? { host: install.host, port: install.port, token: envToken }
+        : install;
   await startMcpStdioServer({
-    client: createMcpSurfaceClient(install),
-    fallbackLimits: async () => (await loadLimitsFromDataDir(install.dataDir)).entries,
+    client: createMcpSurfaceClient(clientOpts),
+    fallbackLimits: async () => {
+      try {
+        return (await loadLimitsFromDataDir(install.dataDir)).entries;
+      } catch {
+        return parseLimitsYaml('').entries;
+      }
+    },
   });
 }

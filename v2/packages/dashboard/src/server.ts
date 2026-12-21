@@ -362,6 +362,47 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         return jsonProxyResponse(await client.storeSignInSecret(auth, body));
       }
 
+      if (req.path === '/dashboard/api/tokens/issue') {
+        const body = (await req.readJsonBody(DEFAULT_MAX_PROXY_BODY_BYTES)) as {
+          surface?: 'mcp' | 'openclaw' | 'relay';
+          label?: string;
+          is_secure_model_agent?: boolean;
+        };
+        const surface =
+          body?.surface === 'mcp' || body?.surface === 'openclaw' || body?.surface === 'relay'
+            ? body.surface
+            : null;
+        const label = typeof body?.label === 'string' ? body.label.trim() : '';
+        if (!surface || !label) {
+          return {
+            status: 400,
+            body: {
+              ok: false,
+              error: { code: 'bad_request', message: 'Valid surface and label are required' },
+            },
+          };
+        }
+        return jsonProxyResponse(
+          await client.issueToken(auth, {
+            surface,
+            label,
+            ...(body?.is_secure_model_agent === true ? { is_secure_model_agent: true } : {}),
+          }),
+        );
+      }
+
+      const tokenRevokeMatch = /^\/dashboard\/api\/tokens\/([^/]+)\/revoke$/.exec(req.path);
+      if (tokenRevokeMatch) {
+        const tokenId = decodeSegment(tokenRevokeMatch[1]!);
+        if (!tokenId) {
+          return {
+            status: 400,
+            body: { ok: false, error: { code: 'bad_request', message: 'Invalid token_id' } },
+          };
+        }
+        return jsonProxyResponse(await client.revokeToken(auth, tokenId));
+      }
+
       const approvalMatch = /^\/dashboard\/api\/approvals\/([^/]+)\/decide$/.exec(req.path);
       if (approvalMatch) {
         const approvalId = decodeSegment(approvalMatch[1]!);
@@ -822,9 +863,9 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       );
     }
 
-    // 4. Settings (minimal everyday settings — fast via /v1/health, zero heavy DB scans)
+    // 4. Settings (minimal everyday settings — fast via /v1/health + /v1/tokens, zero heavy DB scans)
     if (req.path === '/settings') {
-      const h = await client.health(auth);
+      const [h, tokRes] = await Promise.all([client.health(auth), client.listTokens(auth)]);
       return renderAuthedPage(
         'Settings',
         'settings',
@@ -833,6 +874,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           engineVersion: h.ok && h.data ? h.data.engine_version : '2.0.0',
           unlock: gate.status,
           passkeys: gate.status.passkeys,
+          tokens: tokRes.ok && tokRes.data ? tokRes.data.tokens : [],
         }),
         gate.setCookie,
       );

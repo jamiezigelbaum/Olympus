@@ -935,6 +935,27 @@ details.sheet .sheet-body { padding: 4px 14px 14px; }
   flex-wrap: wrap;
 }
 
+.approval-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px 10px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+.approval-summary {
+  font-size: 1.04rem;
+  line-height: 1.45;
+  margin: 0 0 10px;
+  overflow-wrap: anywhere;
+}
+.approval-actions {
+  gap: 10px;
+}
+.approval-actions .btn {
+  min-height: 44px;
+  padding: 10px 18px;
+}
+
 @media (max-width: 700px) {
   .wrap { padding: 14px 14px 44px; }
   .srow .sact { justify-content: flex-start; }
@@ -942,5 +963,8 @@ details.sheet .sheet-body { padding: 4px 14px 14px; }
   .frow { flex-wrap: wrap; }
   .frow-ctrl { padding-left: 32px; }
   .frow.this-row .frow-ctrl { padding-left: 0; }
+  .approval-card, .approval-fresh { padding: 16px; }
+  .approval-actions { flex-direction: column; align-items: stretch; }
+  .approval-actions .btn { width: 100%; justify-content: center; text-align: center; min-height: 48px; font-size: 1rem; }
 }
 `;
