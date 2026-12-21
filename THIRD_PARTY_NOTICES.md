@@ -775,7 +775,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## @tinfoilsh/verifier 1.4.0
+## @tinfoilsh/verifier 2.1.0
 
 Licence: Apache-2.0. Source: https://www.npmjs.com/package/@tinfoilsh/verifier
 
@@ -1068,7 +1068,7 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-## ehbp 0.5.0
+## ehbp 0.8.0
 
 Licence: MIT. Source: https://www.npmjs.com/package/ehbp
 
@@ -1466,7 +1466,7 @@ SOFTWARE.
 (The package ships without a licence file; this is its upstream licence, from https://github.com/stopwords-iso/stopwords-iso/blob/master/LICENSE.)
 ```
 
-## tinfoil 1.4.0
+## tinfoil 2.1.0
 
 Licence: Apache-2.0. Source: https://www.npmjs.com/package/tinfoil
 
@@ -1703,7 +1703,7 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-## ws 8.21.3
+## ws 8.23.4
 
 Licence: MIT. Source: https://www.npmjs.com/package/ws
 

@@ -1,7 +1,14 @@
-// Tinfoil adapter: default secure provider using official SecureClient (EHBP + attestation).
+// Tinfoil adapter: default secure provider using official RouterHTTPClient (V3 attestation + pinned TLS/EHBP).
 // Pure data + pure functions; transport.ts executes ready(), fetch(), timers, and spend metering.
 
-import { AttestationError, ConfigurationError, SecureClient } from 'tinfoil';
+import {
+  AttestationError,
+  ConfigurationError,
+  RouterHTTPClient,
+  type Fetch as TinfoilFetch,
+  type RouterOptions,
+  type Transport as TinfoilTransport,
+} from 'tinfoil';
 import { LEVEL_PRIVATE, LEVEL_SECURE } from '@olympus/memory-core';
 import type * as MC from '@olympus/memory-core';
 import {
@@ -24,13 +31,69 @@ export type TinfoilAttestedClient = AttestedClientHandle;
 export interface TinfoilProviderOptions {
   readonly apiKey?: string;
   readonly userCacheSecret?: string;
+  readonly transport?: TinfoilTransport;
   readonly limits: MC.Limits;
   readonly spending?: MC.ModelSpendLedger;
   readonly spendBucket?: string;
-  readonly clientFactory?: (config: {
-    readonly transport: 'ehbp';
-    readonly userCacheSecret?: string;
-  }) => TinfoilAttestedClient;
+  readonly clientFactory?: (config: RouterOptions) => TinfoilAttestedClient;
+}
+
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
+
+export interface RouterClientLike {
+  readonly baseURL: string;
+  readonly fetch: TinfoilFetch;
+  ensureVerified(options?: { readonly signal?: AbortSignal }): Promise<unknown>;
+}
+
+/**
+ * Adapts Tinfoil SDK v2's async `RouterHTTPClient` factory to Olympus's `AttestedClientHandle`:
+ * lazily creates and verifies the router client on first `ready()`, re-verifies on subsequent
+ * preflights when needed, and resolves relative paths (e.g. `/v1/chat/completions`) against
+ * `client.baseURL` (preserving any proxy mount path).
+ */
+export function createRouterAttestedClient(
+  config: RouterOptions,
+  createRouter: (options?: RouterOptions) => Promise<RouterClientLike> = (opts) =>
+    RouterHTTPClient.create(opts),
+): TinfoilAttestedClient {
+  let client: RouterClientLike | null = null;
+  let initInFlight: Promise<RouterClientLike> | null = null;
+
+  const ensureClient = async (): Promise<RouterClientLike> => {
+    if (client) return client;
+    if (!initInFlight) {
+      const pending = createRouter(config).then(
+        (created) => {
+          client = created;
+          initInFlight = null;
+          return created;
+        },
+        (err) => {
+          initInFlight = null;
+          throw err;
+        },
+      );
+      pending.catch(() => undefined);
+      initInFlight = pending;
+    }
+    return await initInFlight;
+  };
+
+  return {
+    async ready() {
+      const resolved = await ensureClient();
+      await resolved.ensureVerified();
+    },
+    fetch: (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const resolved = await ensureClient();
+      const target =
+        typeof input === 'string' && !URL_SCHEME_RE.test(input)
+          ? new URL(input.replace(/^\/+/, ''), resolved.baseURL).toString()
+          : input;
+      return await resolved.fetch(target, init);
+    }) as typeof fetch,
+  };
 }
 
 export const tinfoilDescriptor: ProviderDescriptor = {
@@ -161,9 +224,9 @@ export function createTinfoilProvider(options: TinfoilProviderOptions): MC.Model
   let cached: TinfoilAttestedClient | null = null;
   const getClient = (): TinfoilAttestedClient => {
     if (!cached) {
-      const factory = options.clientFactory ?? ((cfg) => new SecureClient(cfg));
+      const factory = options.clientFactory ?? ((cfg) => createRouterAttestedClient(cfg));
       cached = factory({
-        transport: 'ehbp',
+        ...(options.transport ? { transport: options.transport } : {}),
         ...(options.userCacheSecret ? { userCacheSecret: options.userCacheSecret } : {}),
       });
     }
