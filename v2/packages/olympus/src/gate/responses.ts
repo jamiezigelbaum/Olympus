@@ -81,7 +81,7 @@ export function emptyManage(
       action: 'status',
       summary,
       data: {
-        engine_version: '2.0.2',
+        engine_version: '2.0.3',
         uptime_ms: 0,
         summary_line: summary,
         sources: [],

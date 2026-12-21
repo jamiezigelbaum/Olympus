@@ -6,7 +6,7 @@
 
 Olympus 2.0 is a local-first memory engine and OpenClaw/MCP plugin that keeps your email, files, notes, and messages on your own computer and enforces per-item privacy gates across every AI app you connect. Runs on macOS (13+) and Linux (Ubuntu 24.04 LTS and Omarchy). Free and open source under the MIT License.
 
-[![version](https://img.shields.io/badge/version-2.0.2-534AB7)](CHANGELOG.md) [![license](https://img.shields.io/badge/license-MIT-0F6E56)](LICENSE) [![openclaw](https://img.shields.io/badge/OpenClaw-2026.12.5%2B-378ADD)](openclaw.plugin.json) [![runtime](https://img.shields.io/badge/runtime-Bun%201.4.5%20%2B%20TypeScript-B45309)](https://bun.sh)
+[![version](https://img.shields.io/badge/version-2.0.3-534AB7)](CHANGELOG.md) [![license](https://img.shields.io/badge/license-MIT-0F6E56)](LICENSE) [![openclaw](https://img.shields.io/badge/OpenClaw-2026.12.5%2B-378ADD)](openclaw.plugin.json) [![runtime](https://img.shields.io/badge/runtime-Bun%201.4.5%20%2B%20TypeScript-B45309)](https://bun.sh)
 
 [Quickstart](docs/QUICKSTART.md) · [Upgrade from 1.x](docs/UPGRADE_V1_TO_V2.md) · [How Privacy Works](#privacy-and-security-model) · [Supported Sources](#supported-sources) · [AI Surfaces](#ai-surfaces-and-tools) · [CLI Reference](#command-reference) · [Changelog](CHANGELOG.md)
 

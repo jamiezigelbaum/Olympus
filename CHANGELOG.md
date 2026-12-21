@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.3 - 2026-12-21
+
+### Connectors, multi-user tokens, headless macOS, and query performance
+
+- **Evernote MCP OAuth 2.1 + PKCE + DCR connector (`@olympus/connector-evernote`, `@olympus/memory-core`, `@olympus/olympus`):** Replaced the API-key placeholder with the official Evernote MCP OAuth connector (`https://mcp.evernote.com/mcp`, `read` scope, Dynamic Client Registration, RFC 8707 `resource` indicator). Supports Streamable HTTP JSON & SSE responses, `readOnlyHint` enforcement, owned-notebook filtering, >100 notebook fragment enumeration, 2,000-cap date splitting, `full`/`names_only`/`skip` notebook sync modes, shared-note exclusion, ENML-to-text, safe deletion caps, and attachment `fetchOriginal` with MD5 verification.
+- **Per-agent tokens & separate-user MCP (`@olympus/olympus`, `@olympus/dashboard`):** Added `/v1/tokens` list/issue/revoke endpoints (with fresh passkey touch on dashboard mint/revoke, dashboard-only gating for secure-model agents, no delegated CLI token minting, and `approval_channels: []` on delegated MCP/relay tokens), `olympus token list|create|revoke`, Dashboard **Settings → Connected agents & tokens**, and `olympus mcp --token-file` / `OLYMPUS_TOKEN_FILE` / `OLYMPUS_TOKEN` so agents running under another OS user account can connect directly to `127.0.0.1:41900` without filesystem access to the owner's data directory.
+- **Headless macOS `LaunchDaemon` & offline credential re-key (`@olympus/lifecycle`, `@olympus/olympus`):** Wired `OLYMPUS_KEY_BACKEND` into the engine daemon, added offline `olympus credentials rekey --backend <key-file|keyring|systemd-cred>` to migrate `credentials.enc` without losing stored secrets, and added `olympus setup --system` (`renderLaunchdDaemonPlist` with `UserName` + `OLYMPUS_KEY_BACKEND=key-file`).
+- **Remote HTTPS dashboard & mobile approvals (`@olympus/olympus`, `@olympus/dashboard`):** Added `--dashboard-url <https://...>` to `olympus setup` (persisting `OLYMPUS_DASHBOARD_BASE_URL` for Tailscale Serve HTTPS + WebAuthn passkeys) and made `/approvals/:approval_id` mobile-friendly with full-width touch buttons.
+- **Query performance, MCP source registration, Messages idle heartbeat, and shutdown safety (`@olympus/memory-core`, `@olympus/olympus`):** Added migration `0014` dated-first list/FTS indexes eliminating temp B-tree sorts, wired registered sources into MCP tool schemas, added Apple Messages idle heartbeat, and fixed unhandled rejections on background source/status pre-warm `.finally()` chains during engine shutdown.
+
 ## 2.0.2 - 2026-12-20
 
 ### Ingestion reliability, extractors, and performance

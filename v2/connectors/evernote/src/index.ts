@@ -327,7 +327,7 @@ class EvernoteMcpSession {
     await this.postJsonRpc('initialize', {
       protocolVersion: MCP_PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: { name: 'olympus', version: '2.0.2' },
+      clientInfo: { name: 'olympus', version: '2.0.3' },
     });
     await this.postJsonRpc('notifications/initialized', undefined, true);
 

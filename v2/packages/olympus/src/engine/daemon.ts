@@ -138,7 +138,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
   if (parsedDashboardUrl.protocol !== 'http:' && parsedDashboardUrl.protocol !== 'https:') {
     throw new Error(`dashboardBaseUrl must use http or https: ${dashboardBaseUrl}`);
   }
-  const engineVersion = config.engineVersion ?? '2.0.2';
+  const engineVersion = config.engineVersion ?? '2.0.3';
 
   const hold = config.holdDataFolder(dataDir);
   if (activeDaemonFolders.has(hold.canonicalDir)) {
