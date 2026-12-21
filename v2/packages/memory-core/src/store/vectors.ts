@@ -227,11 +227,14 @@ export async function scanVectorsPaged(
            WHERE c.rowid IN (${placeholders(slice.length)})
              AND c.index_version = ? AND c.embedding IS NOT NULL
              AND i.status = 'live' AND i.tier != ?${extraWhere}
-             AND NOT EXISTS (
-               SELECT 1 FROM chunk_members cm
-               JOIN items m ON m.id = cm.item_id
-               WHERE cm.chunk_id = c.id AND cm.item_id != c.item_id
-                 AND (m.status != 'live' OR m.tier = ?)
+             AND (
+               c.last_item_id IS NULL
+               OR NOT EXISTS (
+                 SELECT 1 FROM chunk_members cm
+                 JOIN items m ON m.id = cm.item_id
+                 WHERE cm.chunk_id = c.id AND cm.item_id != c.item_id
+                   AND (m.status != 'live' OR m.tier = ?)
+               )
              )`,
           'read_vec_rerank',
         )
@@ -275,11 +278,14 @@ export async function scanVectorsPaged(
          AND i.rowid <= ? AND i.rowid >= ?
          AND c.index_version = ? AND c.embedding IS NOT NULL
          AND (i.rowid < ? OR (c.chunk_index < ? OR (c.chunk_index = ? AND c.rowid < ?)))
-         AND NOT EXISTS (
-           SELECT 1 FROM chunk_members cm
-           JOIN items m ON m.id = cm.item_id
-           WHERE cm.chunk_id = c.id AND cm.item_id != c.item_id
-             AND (m.status != 'live' OR m.tier = ?)
+         AND (
+           c.last_item_id IS NULL
+           OR NOT EXISTS (
+             SELECT 1 FROM chunk_members cm
+             JOIN items m ON m.id = cm.item_id
+             WHERE cm.chunk_id = c.id AND cm.item_id != c.item_id
+               AND (m.status != 'live' OR m.tier = ?)
+           )
          )
        ORDER BY i.rowid DESC, c.chunk_index DESC, c.rowid DESC
        LIMIT ?`,
@@ -334,16 +340,16 @@ export async function scanVectorsPaged(
     'i.id IS NOT NULL',
     "i.status = 'live'",
     'i.tier != ?',
-    `NOT EXISTS (
+    `(p.last_item_id IS NULL OR NOT EXISTS (
        SELECT 1 FROM chunk_members cm
        JOIN items m ON m.id = cm.item_id
        WHERE cm.chunk_id = p.chunk_id AND cm.item_id != p.item_id
          AND (m.status != 'live' OR m.tier = ?)
-     )`,
+     ))`,
   ].join(' AND ');
   const stmt = db.prepare(
     `WITH page AS MATERIALIZED (
-       SELECT c.rowid AS _rowid, c.id AS chunk_id, c.item_id
+       SELECT c.rowid AS _rowid, c.id AS chunk_id, c.item_id, c.last_item_id
        FROM chunks c INDEXED BY idx_chunks_vec_ver
        WHERE c.index_version = ? AND c.embedding IS NOT NULL AND c.rowid > ?
        ORDER BY c.rowid ASC

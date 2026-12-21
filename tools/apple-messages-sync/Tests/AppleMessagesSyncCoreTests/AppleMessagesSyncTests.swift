@@ -114,7 +114,47 @@ final class AppleMessagesSyncTests: XCTestCase {
         XCTAssertEqual(res2.batches, 0)
         XCTAssertEqual(res2.items_pushed, 0)
         XCTAssertEqual(res2.last_rowid, 3)
+        XCTAssertNil(res2.heartbeat_sent)
         XCTAssertEqual(transport.received.count, 2)
+
+        // Third run after heartbeat interval (10 min) sends one empty heartbeat batch to refresh last_success_at
+        let res3 = await engine.runOnce(
+            options: SyncRunOptions(
+                url: targetURL,
+                accountId: "acct-test",
+                token: "oly_test_secret_token",
+                chatDBPath: chatDB,
+                contactsDirs: [contactsDir.path],
+                storage: storage,
+                nowMs: { 1_790_000_720_000 }
+            )
+        )
+        XCTAssertEqual(res3.status, "ok")
+        XCTAssertEqual(res3.batches, 0)
+        XCTAssertEqual(res3.items_pushed, 0)
+        XCTAssertEqual(res3.last_rowid, 3)
+        XCTAssertEqual(res3.heartbeat_sent, true)
+        XCTAssertEqual(transport.received.count, 3)
+        XCTAssertTrue(transport.received[2].payload.batch.items.isEmpty)
+        XCTAssertTrue(transport.received[2].payload.batch.conversations.isEmpty)
+        XCTAssertEqual(transport.received[2].payload.batch.cursor, ["last_rowid": 3])
+        XCTAssertEqual(transport.received[2].payload.batch.done, true)
+
+        // Fourth run 2 minutes later stays quiet (within heartbeat interval)
+        let res4 = await engine.runOnce(
+            options: SyncRunOptions(
+                url: targetURL,
+                accountId: "acct-test",
+                token: "oly_test_secret_token",
+                chatDBPath: chatDB,
+                contactsDirs: [contactsDir.path],
+                storage: storage,
+                nowMs: { 1_790_000_840_000 }
+            )
+        )
+        XCTAssertEqual(res4.status, "ok")
+        XCTAssertNil(res4.heartbeat_sent)
+        XCTAssertEqual(transport.received.count, 3)
     }
 
     func testLaunchAgentPlistContainsNoSecret() throws {

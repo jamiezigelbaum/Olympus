@@ -51,6 +51,7 @@ export type ToolTableLimits = Limits | readonly ResolvedLimitEntry[];
 export interface ToolTableOptions {
   readonly limits: ToolTableLimits;
   readonly registry?: Pick<ConnectorRegistryView, 'listSourceIds'>;
+  readonly sourceIds?: readonly string[];
 }
 
 type KeysOfUnion<T> = T extends unknown ? keyof T : never;
@@ -438,7 +439,11 @@ function buildManageProperties(sourceIds: readonly string[]): Record<ManageFlatK
 export function createToolTable(options: ToolTableOptions): readonly OlympusToolDefinition[] {
   const limitMap = toLimitMap(options?.limits);
   const lim = (name: LimitName): number => requireLimit(limitMap, name);
-  const sourceIds = options.registry ? [...options.registry.listSourceIds()] : [];
+  const sourceIds = options.registry
+    ? [...options.registry.listSourceIds()]
+    : options.sourceIds
+      ? [...options.sourceIds]
+      : [];
   const filterProps = buildItemFilterProperties(sourceIds);
   const filter = obj<ItemFilter>(filterProps);
 

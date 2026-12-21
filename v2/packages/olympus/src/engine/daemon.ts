@@ -452,7 +452,11 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       tokens,
       unlock,
       limits: resolvedLimits.values,
-      limitsResponse: { engine_version: engineVersion, limits: resolvedLimits.entries },
+      limitsResponse: {
+        engine_version: engineVersion,
+        limits: resolvedLimits.entries,
+        registered_sources: config.deps.connectorRegistry.listSourceIds(),
+      },
       getHealth,
       isAllowedHost,
       diagnostics,

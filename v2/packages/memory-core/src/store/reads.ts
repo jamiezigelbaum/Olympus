@@ -240,13 +240,6 @@ function createStoreReadersCore<S extends VerifiedReadAccess>(
       const built = buildItemFilterSql(query.filter, 'i');
       const base = ["i.status = 'live'", 'i.tier != ?', ...built.clauses];
       const baseP: SqlParam[] = [LEVEL_SECRET, ...built.params];
-      const cnt = countCapped(
-        db,
-        limits,
-        `SELECT 1 FROM items i WHERE ${base.join(' AND ')}`,
-        'read_list_cnt',
-        baseP,
-      );
       const authoredSort = sort !== 'newest_saved';
       const sortExpr = authoredSort ? 'COALESCE(i.authored_at, i.saved_at)' : 'i.saved_at';
       const asc = sort === 'oldest_authored';
@@ -280,6 +273,17 @@ function createStoreReadersCore<S extends VerifiedReadAccess>(
           `read_list_items${s.suffix}`,
         )
         .all<Record<string, unknown>>(limit + 1, ...pageP, limit + 1);
+      // If page 1 returned all matching rows (<= limit), skip the separate capped count scan.
+      const cnt =
+        !query.cursor && rows.length <= limit
+          ? rows.length
+          : countCapped(
+              db,
+              limits,
+              `SELECT 1 FROM items i WHERE ${base.join(' AND ')}`,
+              'read_list_cnt',
+              baseP,
+            );
       const page = slicePage(rows, limit);
       const items = hydrate(db, page.items, scope, limits);
       const last = page.last ? items[items.length - 1] : undefined;

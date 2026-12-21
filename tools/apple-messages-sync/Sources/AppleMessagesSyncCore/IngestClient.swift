@@ -170,6 +170,7 @@ public struct SyncRunOptions: Sendable {
     public let contactsDirs: [String]
     public let storage: SyncStoragePaths
     public let batchSize: Int
+    public let heartbeatIntervalMs: Int64
     public let nowMs: @Sendable () -> Int64
 
     public init(
@@ -180,6 +181,7 @@ public struct SyncRunOptions: Sendable {
         contactsDirs: [String] = AppleMessagesSQLiteReader.defaultContactsDirs(),
         storage: SyncStoragePaths = SyncStoragePaths(),
         batchSize: Int = NormalizationConstants.batchSize,
+        heartbeatIntervalMs: Int64 = NormalizationConstants.heartbeatIntervalMs,
         nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000.0) }
     ) {
         self.url = url
@@ -189,6 +191,7 @@ public struct SyncRunOptions: Sendable {
         self.contactsDirs = contactsDirs
         self.storage = storage
         self.batchSize = batchSize
+        self.heartbeatIntervalMs = heartbeatIntervalMs
         self.nowMs = nowMs
     }
 }
@@ -339,6 +342,34 @@ public final class SyncEngine {
                 }
             }
 
+            var heartbeatSent = false
+            if pushedBatches > 0 {
+                state.last_heartbeat_at = nowMs
+            } else if options.heartbeatIntervalMs > 0,
+                      (nowMs - (state.last_heartbeat_at ?? 0)) >= options.heartbeatIntervalMs {
+                let heartbeatBatch = NormalizedBatch(
+                    conversations: [],
+                    items: [],
+                    cursor: lastRowid > 0 ? ["last_rowid": lastRowid] : [:],
+                    done: true
+                )
+                let resp = try await transport.postIngest(
+                    url: options.url,
+                    token: options.token,
+                    payload: IngestRequestBody(
+                        account_id: options.accountId,
+                        source: "apple-messages",
+                        part: "messages",
+                        batch: heartbeatBatch
+                    )
+                )
+                if (resp.rejected ?? 0) > 0 {
+                    throw IngestError.rejected(resp.error ?? "rejected=\(resp.rejected ?? 0)")
+                }
+                state.last_heartbeat_at = nowMs
+                heartbeatSent = true
+            }
+
             state.last_sync_at = nowMs
             state.last_status = "ok"
             state.last_error = nil
@@ -349,7 +380,8 @@ public final class SyncEngine {
                 batches: pushedBatches,
                 itemsPushed: pushedItems,
                 chats: allChats.count,
-                lastRowid: lastRowid
+                lastRowid: lastRowid,
+                heartbeatSent: heartbeatSent ? true : nil
             )
         } catch {
             state.last_sync_at = nowMs

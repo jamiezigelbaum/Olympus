@@ -270,14 +270,21 @@ function createStoreSearchReadersCore<S extends VerifiedReadAccess>(
       const sqlMax = sqlMaxLevelForScope(scope);
       const inC = [
         'chunks_fts MATCH ?',
-        'cel.is_live = 1',
-        'cel.effective_tier != ?',
+        "i.status = 'live'",
+        'i.tier != ?',
+        `(c.last_item_id IS NULL OR (
+          EXISTS (SELECT 1 FROM chunk_members cm WHERE cm.chunk_id = c.id)
+          AND NOT EXISTS (
+            SELECT 1 FROM chunk_members cm
+            JOIN items m ON m.id = cm.item_id
+            WHERE cm.chunk_id = c.id AND (m.status != 'live' OR m.tier = ?)
+          )
+        ))`,
         ...b.clauses,
       ];
       const textCols = `cel.effective_tier AS tier, ${scopedChunkTextCols(meta)}`;
-      const inP: SqlParam[] = meta
-        ? [ftsExpr, LEVEL_SECRET, ...b.params]
-        : [sqlMax, sqlMax, ftsExpr, LEVEL_SECRET, ...b.params];
+      const inP: SqlParam[] = [ftsExpr, LEVEL_SECRET, LEVEL_SECRET, ...b.params];
+      const outerTextP: SqlParam[] = meta ? [] : [sqlMax, sqlMax];
       let outW = '';
       const outP: SqlParam[] = [];
       if (query.cursor) {
@@ -306,21 +313,40 @@ function createStoreSearchReadersCore<S extends VerifiedReadAccess>(
         sort === 'newest'
           ? 'ORDER BY sort_ts DESC, chunk_id DESC'
           : 'ORDER BY bm25_score ASC, chunk_id ASC';
+      const outerOrd =
+        sort === 'newest'
+          ? 'ORDER BY r.sort_ts DESC, r.chunk_id DESC'
+          : 'ORDER BY r.bm25_score ASC, r.chunk_id ASC';
       const rows = db
         .prepare(
           `WITH scored AS (
              SELECT c.item_id, c.id AS chunk_id, bm25(chunks_fts) AS bm25_score,
-               COALESCE(i.authored_at, i.saved_at) AS sort_ts, c.start_char, c.end_char,
-               cel.protected_members_json, ${textCols}
+               COALESCE(i.authored_at, i.saved_at) AS sort_ts, c.start_char, c.end_char
              FROM chunks_fts
              JOIN chunks c ON c.rowid = chunks_fts.rowid
-             JOIN chunk_effective_levels cel ON cel.chunk_id = c.id
              JOIN items i ON i.id = c.item_id
              WHERE ${inC.join(' AND ')}
-           ) SELECT * FROM scored ${outW} ${ord} LIMIT ?`,
+           ),
+           ranked AS MATERIALIZED (
+             SELECT * FROM scored ${outW} ${ord} LIMIT ?
+           )
+           SELECT r.item_id, r.chunk_id, r.bm25_score, r.sort_ts, r.start_char, r.end_char,
+             cel.protected_members_json, ${textCols}
+           FROM ranked r
+           JOIN chunks c ON c.id = r.chunk_id
+           JOIN chunk_effective_levels cel ON cel.chunk_id = r.chunk_id
+           WHERE cel.is_live = 1 AND cel.effective_tier != ?
+           ${outerOrd}`,
           meta ? 'read_fts_meta' : 'read_fts',
         )
-        .all<Record<string, unknown>>(limit + 1, ...inP, ...outP, limit + 1);
+        .all<Record<string, unknown>>(
+          limit + 1,
+          ...inP,
+          ...outP,
+          limit + 1,
+          ...outerTextP,
+          LEVEL_SECRET,
+        );
 
       const hasMore = rows.length > limit;
       const slice = hasMore ? rows.slice(0, limit) : rows;
@@ -513,11 +539,14 @@ function createStoreSearchReadersCore<S extends VerifiedReadAccess>(
              FROM chunks_fts
              CROSS JOIN chunks c ON c.rowid = chunks_fts.rowid
              WHERE chunks_fts MATCH ?
-               AND NOT EXISTS (
-                 SELECT 1 FROM chunk_members cm
-                 JOIN items m ON m.id = cm.item_id
-                 WHERE cm.chunk_id = c.id AND cm.item_id != c.item_id
-                   AND (m.status != 'live' OR m.tier = ?)
+               AND (
+                 c.last_item_id IS NULL
+                 OR NOT EXISTS (
+                   SELECT 1 FROM chunk_members cm
+                   JOIN items m ON m.id = cm.item_id
+                   WHERE cm.chunk_id = c.id AND cm.item_id != c.item_id
+                     AND (m.status != 'live' OR m.tier = ?)
+                 )
                )
            )`,
         );

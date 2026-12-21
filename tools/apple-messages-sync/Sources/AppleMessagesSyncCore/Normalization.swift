@@ -9,6 +9,7 @@ public enum NormalizationConstants {
     public static let msPerSec: Int64 = 1_000
     public static let groupChatStyle = 43
     public static let rosterRefreshIntervalMs: Int64 = 86_400_000
+    public static let heartbeatIntervalMs: Int64 = 600_000
 }
 
 public enum URLValidationError: Error, LocalizedError, Equatable {

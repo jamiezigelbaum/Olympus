@@ -21,6 +21,7 @@ const MIGRATION_FILES = [
   '0011_participant_joined_at.sql',
   '0012_judge_scheduling_indexes.sql',
   '0013_folder_sync_dirty.sql',
+  '0014_list_perf_indexes.sql',
 ] as const;
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'migrations');
 const STRONG_KINDS_SQL = STRONG_IDENTITY_KINDS.map((k) => `'${k.replace(/'/g, "''")}'`).join(', ');

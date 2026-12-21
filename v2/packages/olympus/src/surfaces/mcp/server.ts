@@ -235,15 +235,20 @@ export function createMcpServer(config: McpServerConfig): OlympusMcpServer {
   }
 
   async function loadLimits() {
-    const { limits } = await fetchLiveLimitsWithBudget();
-    cachedVerbatimMaxChars = findLimitValue(limits, 'TOOL_RESULT_VERBATIM_MAX_CHARS');
-    return limits;
+    const res = await fetchLiveLimitsWithBudget();
+    cachedVerbatimMaxChars = findLimitValue(res.limits, 'TOOL_RESULT_VERBATIM_MAX_CHARS');
+    return res;
   }
 
   async function listTools(): Promise<readonly OlympusToolDefinition[]> {
     if (cachedTools !== null) return cachedTools;
     try {
-      cachedTools = createToolTable({ limits: await loadLimits(), registry: config.registry });
+      const live = await loadLimits();
+      cachedTools = createToolTable({
+        limits: live.limits,
+        registry: config.registry,
+        sourceIds: live.registered_sources,
+      });
       return cachedTools;
     } catch (err) {
       if (!config.fallbackLimits) throw err;

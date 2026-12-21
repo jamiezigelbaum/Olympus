@@ -420,7 +420,9 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
           : undefined;
       const transportOpts = resolveTransportOptions(options, api.pluginConfig, install);
 
-      const buildRuntime = (limitsRes: Pick<LimitsResponse, 'limits'>): SurfaceRuntime => {
+      const buildRuntime = (
+        limitsRes: Pick<LimitsResponse, 'limits' | 'registered_sources'>,
+      ): SurfaceRuntime => {
         const limits = limitsFromStatusEntries(limitsRes.limits);
         const client = createOpenClawClient({ ...transportOpts, limits });
         const secureClient = transportOpts.secureBearerToken
@@ -430,7 +432,11 @@ export function createOpenClawPlugin(options: OpenClawPluginOptions = {}) {
               limits,
             })
           : undefined;
-        const table = createToolTable({ limits: limitsRes.limits, registry: options.registry });
+        const table = createToolTable({
+          limits: limitsRes.limits,
+          registry: options.registry,
+          sourceIds: limitsRes.registered_sources,
+        });
         const toolsByName: Partial<Record<OlympusToolName, OlympusToolDefinition>> = {};
         for (const entry of table) {
           toolsByName[entry.name] = entry;

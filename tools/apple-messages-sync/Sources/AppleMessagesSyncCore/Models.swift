@@ -151,6 +151,7 @@ public struct SyncState: Codable, Equatable, Sendable {
     public var last_rowid: Int64
     public var roster_synced_at: Int64
     public var last_sync_at: Int64?
+    public var last_heartbeat_at: Int64?
     public var last_status: String?
     public var last_error: String?
     public var items_pushed_total: Int64?
@@ -159,6 +160,7 @@ public struct SyncState: Codable, Equatable, Sendable {
         lastRowid: Int64 = 0,
         rosterSyncedAt: Int64 = 0,
         lastSyncAt: Int64? = nil,
+        lastHeartbeatAt: Int64? = nil,
         lastStatus: String? = nil,
         lastError: String? = nil,
         itemsPushedTotal: Int64? = nil
@@ -166,6 +168,7 @@ public struct SyncState: Codable, Equatable, Sendable {
         self.last_rowid = lastRowid
         self.roster_synced_at = rosterSyncedAt
         self.last_sync_at = lastSyncAt
+        self.last_heartbeat_at = lastHeartbeatAt
         self.last_status = lastStatus
         self.last_error = lastError
         self.items_pushed_total = itemsPushedTotal
@@ -180,6 +183,7 @@ public struct SyncRunResult: Codable, Equatable, Sendable {
     public let items_pushed: Int
     public let chats: Int
     public let last_rowid: Int64
+    public let heartbeat_sent: Bool?
 
     public init(
         status: String,
@@ -188,7 +192,8 @@ public struct SyncRunResult: Codable, Equatable, Sendable {
         batches: Int = 0,
         itemsPushed: Int = 0,
         chats: Int = 0,
-        lastRowid: Int64 = 0
+        lastRowid: Int64 = 0,
+        heartbeatSent: Bool? = nil
     ) {
         self.status = status
         self.reason = reason
@@ -197,5 +202,6 @@ public struct SyncRunResult: Codable, Equatable, Sendable {
         self.items_pushed = itemsPushed
         self.chats = chats
         self.last_rowid = lastRowid
+        self.heartbeat_sent = heartbeatSent
     }
 }

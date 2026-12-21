@@ -75,6 +75,7 @@ export interface SurfaceHealth {
 export interface LimitsResponse {
   readonly engine_version: string;
   readonly limits: readonly ResolvedLimitEntry[];
+  readonly registered_sources?: readonly string[];
 }
 
 export interface SurfaceManageInput {

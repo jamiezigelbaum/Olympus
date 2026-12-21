@@ -40,6 +40,7 @@ describe('MCP listTools resilience', () => {
           overridden: false,
           requiresOwnerTapToRaise: false,
         })),
+        registered_sources: ['demo-mail', 'demo-chat'],
       };
     });
 
@@ -61,11 +62,17 @@ describe('MCP listTools resilience', () => {
     ]);
     expect(liveCalls).toBe(1);
 
-    // Once the engine responds, listTools upgrades to live limits and caches them.
+    // Once the engine responds, listTools upgrades to live limits + registered_sources and caches them.
     liveReady = true;
     const liveTools = await server.listTools();
     expect(liveTools.length).toBe(5);
     expect(liveCalls).toBe(2);
+    const listProps = (liveTools.find((t) => t.name === 'olympus_list')?.inputSchema.properties ??
+      {}) as Record<string, { description?: string }>;
+    expect(listProps.source?.description).toBe('Source ID(s): "demo-mail", "demo-chat".');
+    const manageProps = (liveTools.find((t) => t.name === 'olympus_manage')?.inputSchema
+      .properties ?? {}) as Record<string, { description?: string }>;
+    expect(manageProps.source?.description).toBe('Source ID: "demo-mail", "demo-chat".');
 
     await server.listTools();
     expect(liveCalls).toBe(2);

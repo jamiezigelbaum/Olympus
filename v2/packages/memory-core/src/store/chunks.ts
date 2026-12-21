@@ -223,6 +223,12 @@ export function writeChunksForItem(
     return { applied: false, reason: validation.reason, hadChunks: false };
   }
 
+  const effectiveLastItemIds = chunks.map((chunk, idx) => {
+    if (chunk.last_item_id != null) return chunk.last_item_id;
+    const members = validation.memberLists[idx]!;
+    return members.length > 1 ? (members.find((id) => id !== anchor.id) ?? null) : null;
+  });
+
   if (chunks.length > 0) {
     const probeLimit = chunks.length + 1;
     const existing = db
@@ -255,7 +261,7 @@ export function writeChunksForItem(
           Number(ex.chunk_index) === chunk.chunk_index &&
           Number(ex.start_char) === chunk.start_char &&
           Number(ex.end_char) === chunk.end_char &&
-          (ex.last_item_id ?? null) === (chunk.last_item_id ?? null) &&
+          (ex.last_item_id ?? null) === effectiveLastItemIds[idx]! &&
           (ex.heading ?? null) === (chunk.heading ?? null) &&
           ex.text_hash === chunk.text_hash &&
           ex.text === chunk.text &&
@@ -332,7 +338,7 @@ export function writeChunksForItem(
       const inserted = insChunk.run(
         cid,
         anchor.id,
-        chunk.last_item_id ?? null,
+        effectiveLastItemIds[idx]!,
         chunk.chunk_index,
         chunk.start_char,
         chunk.end_char,
