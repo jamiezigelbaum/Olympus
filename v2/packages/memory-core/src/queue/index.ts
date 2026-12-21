@@ -938,9 +938,11 @@ export function createQueue(deps: QueueRuntimeDeps): Queue {
       return snap;
     })();
     statusRefreshInFlight = run;
-    void run.finally(() => {
-      if (statusRefreshInFlight === run) statusRefreshInFlight = null;
-    });
+    void run
+      .finally(() => {
+        if (statusRefreshInFlight === run) statusRefreshInFlight = null;
+      })
+      .catch(() => undefined);
     return run;
   };
 
