@@ -1,12 +1,23 @@
 import { readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
+import type { ModelRouter } from '@olympus/memory-core';
 import { describe, expect, test, withTempDir } from '../../../testkit.ts';
 import { startComposedEngine } from '../src/engine/main.ts';
 import { renderLaunchdDaemonPlist } from '../src/engine/service-files.ts';
 import { runCli } from '../src/surfaces/cli/main.ts';
 import { runCliSetup } from '../src/surfaces/cli/setup.ts';
 import { createEngineSurfaceClient } from '../src/surfaces/mcp/client.ts';
+
+function makeStubModels(): ModelRouter {
+  return {
+    getActiveModel: () => null,
+    listJobAssignments: () => [],
+    async run() {
+      throw new Error('stub model router');
+    },
+  };
+}
 
 function pickFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -30,6 +41,9 @@ describe('Per-agent tokens, MCP --token-file, and headless macOS setup', () => {
         host: '127.0.0.1',
         port,
         keyBackend: 'key-file',
+        connectors: [],
+        createModels: () => makeStubModels(),
+        installSignalHandlers: false,
       });
       try {
         const cliIssued = await engine.tokens.issue({ surface: 'cli', label: 'Test CLI' });
