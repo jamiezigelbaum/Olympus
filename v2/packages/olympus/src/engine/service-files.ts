@@ -1,7 +1,7 @@
 // OS service files (systemd user unit, launchd agent) and Milestone 1 engine doctor
 // (Plan 11.8, 11.11, R17, R27, freeze review F, Wall 3, Amendment 16).
 
-import { access } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import type { LimitName, ResolvedLimits, SurfaceTokenRecord } from '@olympus/memory-core';
@@ -314,7 +314,22 @@ export interface DoctorContext {
   readonly journalClearOwedSince?: number | null;
   readonly failedBackgroundParts?: readonly BackgroundStartPart[];
   readonly homeDir?: string;
+  readonly dataDir?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly isHeadlessSession?: boolean;
+  readonly credentialKeyBackend?: string | null;
   readonly ingestion?: DoctorIngestionReport;
+}
+
+async function readCredentialKeyBackend(dataDir?: string): Promise<string | null> {
+  if (!dataDir || !isAbsolute(dataDir)) return null;
+  try {
+    const raw = await readFile(join(dataDir, 'credentials.enc'), 'utf8');
+    const parsed = JSON.parse(raw) as { readonly key_backend?: unknown };
+    return typeof parsed?.key_backend === 'string' ? parsed.key_backend : null;
+  } catch {
+    return null;
+  }
 }
 
 function buildIngestionDoctorChecks(ing: DoctorIngestionReport): readonly DoctorCheck[] {
@@ -471,6 +486,22 @@ export async function runEngineDoctor(ctx: DoctorContext): Promise<{
         'Removing Secret text from the database journal file is waiting because another program ' +
         `has the database open (since ${new Date(ctx.journalClearOwedSince).toISOString()}).`,
     });
+  }
+
+  if (ctx.platform === 'darwin' && ctx.isHeadlessSession === true) {
+    const keyBackend =
+      ctx.credentialKeyBackend !== undefined
+        ? ctx.credentialKeyBackend
+        : await readCredentialKeyBackend(ctx.dataDir);
+    if (keyBackend === 'macos-keychain') {
+      checks.push({
+        name: 'macos_headless_keychain',
+        status: 'warn',
+        message:
+          'Credentials use macOS Keychain in an SSH/headless session; for always-on startup with nobody logged in, ' +
+          'stop the engine and run: olympus credentials rekey --backend key-file && olympus setup --system',
+      });
+    }
   }
 
   for (const part of ctx.failedBackgroundParts ?? []) {

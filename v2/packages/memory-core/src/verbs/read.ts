@@ -22,6 +22,7 @@ import {
   clampLimit,
   prepareFilter,
   resolveOmittedReason,
+  summarizeWithheldBySource,
   type ReadTarget,
 } from './shared.ts';
 
@@ -79,6 +80,7 @@ function buildPayload(
     ...baseItemMeta(item, att),
     attachments: att?.attachments ?? [],
     secure: item.tier > LEVEL_PRIVATE,
+    tier_source: item.tier_source,
     verbatim,
     text: verbatim ? text : null,
     start_char: blank ? 0 : start,
@@ -135,6 +137,7 @@ async function formatSelectedPage(
     const first = page.rows[0]!;
     const att = (await deps.store.getItemAttachments(scope, [first.id])).get(first.id);
     const payload = buildPayload(first, att, first.body_text, maxChars);
+    const withheldBySource = summarizeWithheldBySource([payload]);
     return {
       items: [payload],
       messages: [],
@@ -143,6 +146,7 @@ async function formatSelectedPage(
         ? { page_capped_reason: 'response_size_budget' as const }
         : {}),
       omitted_secure_count: first.content_withheld && first.tier > LEVEL_PRIVATE ? 1 : 0,
+      ...(withheldBySource ? { withheld_by_source: withheldBySource } : {}),
     };
   }
   const messages: FormattedMessage[] = [];
@@ -152,12 +156,14 @@ async function formatSelectedPage(
     if (item.content_withheld && item.tier > LEVEL_PRIVATE) omittedSecure += 1;
     messages.push(msg);
   }
+  const withheldBySource = summarizeWithheldBySource(messages);
   return {
     items: [],
     messages,
     ...(nextCursor ? { next_cursor: nextCursor } : {}),
     ...(budgetCapped && nextCursor ? { page_capped_reason: 'response_size_budget' as const } : {}),
     omitted_secure_count: omittedSecure,
+    ...(withheldBySource ? { withheld_by_source: withheldBySource } : {}),
   };
 }
 
@@ -173,9 +179,12 @@ async function executeSpanRead(
   const att = (await deps.store.getItemAttachments(scope, [span.item_id])).get(item.id);
   const maxChars = deps.limits.TOOL_RESULT_VERBATIM_MAX_CHARS;
   if (item.content_withheld || item.names_only || item.body_text === null) {
+    const payload = buildPayload(item, att, null, maxChars);
+    const withheldBySource = summarizeWithheldBySource([payload]);
     return {
-      items: [buildPayload(item, att, null, maxChars)],
+      items: [payload],
       omitted_secure_count: item.content_withheld && item.tier > LEVEL_PRIVATE ? 1 : 0,
+      ...(withheldBySource ? { withheld_by_source: withheldBySource } : {}),
     };
   }
   const body = item.body_text;
@@ -378,7 +387,12 @@ export async function executeRead(
         if (p.verbatim && p.text) remaining -= p.text.length;
         payloads.push(p);
       }
-      return { items: payloads, omitted_secure_count: omittedSecure };
+      const withheldBySource = summarizeWithheldBySource(payloads);
+      return {
+        items: payloads,
+        omitted_secure_count: omittedSecure,
+        ...(withheldBySource ? { withheld_by_source: withheldBySource } : {}),
+      };
     }
   }
 }

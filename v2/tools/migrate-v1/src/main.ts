@@ -24,6 +24,17 @@ import {
 } from './write/types.ts';
 import { resolveVectorCarryPolicy } from './write/vectors.ts';
 
+const REMOTE_SIGN_IN_SOURCES = new Set([
+  'gmail',
+  'gdrive',
+  'dropbox',
+  'telegram',
+  'whatsapp',
+  'evernote',
+  'x',
+  'readwise',
+]);
+
 function failureResult(code: string): MigrationResult {
   return { exitCode: 1, writes: 0, codes: [code], counts: emptyMigrationCounts() };
 }
@@ -72,6 +83,7 @@ export async function migrateV1(options: MigrationOptions): Promise<MigrationRes
   const failureCodes = new Set<string>();
   let writes = 0;
   let parityOk = true;
+  const migratedRemoteSources = new Set<string>();
 
   try {
     const accounts = new Map<string, Account>();
@@ -122,12 +134,22 @@ export async function migrateV1(options: MigrationOptions): Promise<MigrationRes
         } else {
           const res = await writeSourceBatch(ctx, page);
           writes += res.writes;
+          if (REMOTE_SIGN_IN_SOURCES.has(page.source)) {
+            migratedRemoteSources.add(page.source);
+          }
           if (!(await verifySourceBatch(ctx, res.accountId, page, res.preInspected))) {
             parityOk = false;
           }
         }
       } else if (!verifyOnly) {
         writes += await writePeoplePage(store, page, snapshot.ownerRules);
+      }
+    }
+    if (!verifyOnly) {
+      for (const acct of await store.listAccounts()) {
+        if (acct.last_success_at !== null) {
+          migratedRemoteSources.delete(acct.source);
+        }
       }
     }
   } finally {
@@ -137,7 +159,14 @@ export async function migrateV1(options: MigrationOptions): Promise<MigrationRes
   const ok = parityOk && failureCodes.size === 0;
   const codes = [...failureCodes];
   if (!verifyOnly && ok && writes === 0) codes.push('no_changes');
-  return { exitCode: ok ? 0 : 1, writes, codes, counts };
+  const sourcesNeedingSignIn = !verifyOnly && ok ? [...migratedRemoteSources].sort() : [];
+  return {
+    exitCode: ok ? 0 : 1,
+    writes,
+    codes,
+    counts,
+    ...(sourcesNeedingSignIn.length > 0 ? { sources_needing_sign_in: sourcesNeedingSignIn } : {}),
+  };
 }
 
 async function runCli(): Promise<void> {
@@ -216,6 +245,28 @@ async function runCli(): Promise<void> {
     onParityRow: (row) => console.log(JSON.stringify(row)),
   });
   console.log(JSON.stringify(result));
+  if (!verifyOnly && result.exitCode === 0 && (result.sources_needing_sign_in?.length ?? 0) > 0) {
+    const srcList = result.sources_needing_sign_in!.join(', ');
+    const ownerCfg = flags.get('--owner-config-dir');
+    console.error(
+      `\nNext steps — migrated items are indexed, but these sources need sign-in to resume live syncing: ${srcList}`,
+    );
+    if (ownerCfg) {
+      console.error(
+        `  1. Copy existing 1.x OAuth sign-ins: olympus migrate-v1 --copy-sign-ins --data-dir ${install.dataDir} --owner-config-dir ${ownerCfg}`,
+      );
+      console.error(
+        '  2. Or reconnect each source directly: olympus sign-in <source> (or Home -> Needs you -> Reconnect in the dashboard).',
+      );
+    } else {
+      console.error(
+        '  - Reconnect each source with `olympus sign-in <source>` (or Home -> Needs you -> Reconnect in the dashboard),',
+      );
+      console.error(
+        `    or copy 1.x OAuth sign-ins with \`olympus migrate-v1 --copy-sign-ins --data-dir ${install.dataDir} --owner-config-dir <v1-config-dir>\`.`,
+      );
+    }
+  }
   process.exitCode = result.exitCode;
 }
 

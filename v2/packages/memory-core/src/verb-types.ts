@@ -152,6 +152,8 @@ export interface CountBucket {
   readonly count: number;
 }
 
+export type WithheldBySource = Readonly<Partial<Record<TierSource, number>>>;
+
 export interface ListResult {
   readonly kind: ListKind;
   readonly items?: readonly ItemCard[];
@@ -167,6 +169,7 @@ export interface ListResult {
   readonly next_cursor: string | null;
   readonly candidates?: readonly DisambiguationCandidate[];
   readonly omitted_secure_count?: number;
+  readonly withheld_by_source?: WithheldBySource;
   readonly freshness?: FreshnessReport;
 }
 
@@ -207,6 +210,7 @@ export interface ReadItemPayload {
   readonly saved_at: number;
   readonly canonical_url: string | null;
   readonly secure: boolean;
+  readonly tier_source?: TierSource;
   readonly verbatim: boolean;
   readonly text: string | null;
   readonly start_char: number;
@@ -256,6 +260,7 @@ export interface ReadResult {
   readonly direct_send?: DirectSendReceipt;
   readonly secure_marker?: string;
   readonly omitted_secure_count: number;
+  readonly withheld_by_source?: WithheldBySource;
   readonly approval_required?: ApprovalPromptRef;
   readonly denied_reason?: string;
   readonly secure_units?: readonly SecureUnitRef[];
@@ -325,6 +330,7 @@ export interface SearchHit {
   readonly saved_at: number;
   readonly canonical_url: string | null;
   readonly secure: boolean;
+  readonly tier_source?: TierSource;
   readonly snippet: string | null;
   readonly omitted_reason?: OmittedReason;
   readonly notice?: string;
@@ -342,6 +348,7 @@ export interface SearchResult {
   readonly pool_capped: boolean;
   readonly degraded?: readonly SearchDegradation[];
   readonly candidates?: readonly DisambiguationCandidate[];
+  readonly withheld_by_source?: WithheldBySource;
   readonly freshness?: FreshnessReport;
 }
 

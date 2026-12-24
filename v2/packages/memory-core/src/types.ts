@@ -585,6 +585,7 @@ export interface FormattedMessage {
   readonly formatted_line: string | null;
   readonly text: string | null;
   readonly secure: boolean;
+  readonly tier_source?: TierSource;
   readonly omitted_reason?:
     | 'secure_withheld'
     | 'pending_extract'

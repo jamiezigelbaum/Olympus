@@ -760,6 +760,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
               media_kind: h.media_kind,
               timestamp: h.authored_at ?? h.saved_at,
               secure: h.secure,
+              ...(h.tier_source ? { tier_source: h.tier_source } : {}),
               snippet: h.snippet,
             }));
             nextCursor = searchRes.data.next_cursor ?? null;
@@ -783,6 +784,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
               media_kind: it.media_kind,
               timestamp: it.authored_at ?? it.saved_at,
               secure: it.secure,
+              tier_source: it.tier_source,
               preview: it.preview,
             }));
             nextCursor = listRes.data.next_cursor ?? null;

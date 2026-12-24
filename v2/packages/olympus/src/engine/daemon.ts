@@ -71,6 +71,7 @@ export interface EngineDaemonConfig {
   readonly holdDataFolder: HoldDataFolder;
   readonly dashboardBaseUrl: string;
   readonly homeDir?: string;
+  readonly isHeadlessSession?: boolean;
   readonly engineVersion?: string;
   readonly allowedOrigins?: readonly string[];
   readonly passkeyVerifier?: PasskeyVerifier;
@@ -311,6 +312,7 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       dataDir,
       dashboardBaseUrl,
       homeDir: config.homeDir,
+      isHeadlessSession: config.isHeadlessSession,
       engineVersion,
       limits: resolvedLimits,
       policy,

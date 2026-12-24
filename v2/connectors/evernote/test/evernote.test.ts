@@ -40,11 +40,15 @@ function createFakeEvernoteHttp(state: {
   cap?: number;
   sse?: boolean;
   rateLimitGetNoteAt?: number;
+  rateLimitSearchNotesAt?: number;
+  rateLimitSearchNotebooksAt?: number;
   readOnlyOverride?: Record<string, boolean>;
 }) {
   const cap = state.cap ?? 2_000;
   const calls: { tool: string; args: Record<string, unknown> }[] = [];
   let getNoteCount = 0;
+  let searchNotesCount = 0;
+  let searchNotebooksCount = 0;
 
   const rpcResponse = (id: unknown, result: unknown): ConnectorHttpResponse => {
     const payload = JSON.stringify({ jsonrpc: '2.0', id, result });
@@ -109,6 +113,18 @@ function createFakeEvernoteHttp(state: {
       calls.push({ tool: name, args });
 
       if (name === 'search_notebooks') {
+        searchNotebooksCount += 1;
+        if (
+          state.rateLimitSearchNotebooksAt !== undefined &&
+          searchNotebooksCount >= state.rateLimitSearchNotebooksAt
+        ) {
+          return {
+            outcome: 'rate_limited',
+            status: 429,
+            retryAfterMs: 30_000,
+            message: 'Too many notebook searches',
+          };
+        }
         const q = String(args.query ?? '').toLowerCase();
         const matching = state.notebooks.filter((b) => b.label.toLowerCase().includes(q));
         const max = Math.min(Number(args.maxResults ?? 100), 100);
@@ -127,6 +143,18 @@ function createFakeEvernoteHttp(state: {
       }
 
       if (name === 'search_notes') {
+        searchNotesCount += 1;
+        if (
+          state.rateLimitSearchNotesAt !== undefined &&
+          searchNotesCount >= state.rateLimitSearchNotesAt
+        ) {
+          return {
+            outcome: 'rate_limited',
+            status: 429,
+            retryAfterMs: 15_000,
+            message: 'Too many note searches',
+          };
+        }
         const q = String(args.query ?? '');
         const startIndex = Number(args.startIndex ?? 0);
         const max = Math.min(Number(args.maxResults ?? 100), 100);
@@ -457,5 +485,129 @@ describe('@olympus/connector-evernote (MCP OAuth 2.1 + PKCE + DCR)', () => {
     });
     expect(res.outcome).toBe('item_bad');
     expect(res.message).toContain('not read-only');
+  });
+
+  test('emits owned notebook folders before note listing and resumes across mid-pass rate limits without listing skipped notebooks', async () => {
+    const state = {
+      notebooks: [
+        { id: 'nb-a', label: 'Client A', primaryAccess: 'OWNED' },
+        { id: 'nb-skip', label: 'Archive Skip', primaryAccess: 'OWNED' },
+        { id: 'nb-b', label: 'Client B', primaryAccess: 'OWNED' },
+      ],
+      notes: [
+        {
+          id: 'na-1',
+          title: 'Alpha',
+          notebookId: 'nb-a',
+          created: 1_700_000_000_000,
+          updated: 1_700_000_000_000,
+          body: 'Note A',
+        },
+        {
+          id: 'ns-1',
+          title: 'Skipped',
+          notebookId: 'nb-skip',
+          created: 1_700_000_001_000,
+          updated: 1_700_000_001_000,
+          body: 'Should never be listed or read',
+        },
+        {
+          id: 'nb-1',
+          title: 'Beta',
+          notebookId: 'nb-b',
+          created: 1_700_000_002_000,
+          updated: 1_700_000_002_000,
+          body: 'Note B',
+        },
+      ] as FakeNote[],
+      rateLimitSearchNotesAt: 2 as number | undefined,
+    };
+
+    const fake = createFakeEvernoteHttp(state);
+    const conn = createEvernoteConnector();
+    const modes: Record<string, SyncMode> = { 'nb-skip': 'skip' };
+    const batches: NormalizedBatch[] = [];
+    let cursor: Record<string, unknown> = {};
+
+    const ctx = {
+      sourceId: 'evernote',
+      accountId: 'acct-en4',
+      partId: 'notes',
+      limits: DEFAULT_LIMITS,
+      signal: new AbortController().signal,
+      nowMs: () => 1_700_000_100_000,
+      getCursor: async () => cursor,
+      isKnownExternalId: async () => false,
+      getFolderSyncMode: async (id: string) => modes[id] ?? null,
+      http: fake.http,
+      emit: async (b: NormalizedBatch) => {
+        batches.push(b);
+        if (b.cursor) cursor = b.cursor as Record<string, unknown>;
+        return { accepted: b.items.length };
+      },
+    };
+
+    // Pass 1: notebook listing succeeds, nb-a syncs, nb-skip is skipped (0 search_notes calls),
+    // and nb-b hits 429 during search_notes. All owned notebook folders still arrive immediately.
+    const r1 = await conn.sync(ctx);
+    expect(r1.outcome).toBe('rate_limited');
+    expect(r1.retry_after_ms).toBe(15_000);
+    const folders = batches.flatMap((b) => b.folders ?? []);
+    expect(folders.map((f) => f.external_id)).toEqual(['nb-a', 'nb-skip', 'nb-b']);
+    expect(batches.flatMap((b) => b.items).map((i) => i.external_id)).toEqual(['na-1']);
+    expect(
+      fake.calls.some(
+        (c) => c.tool === 'search_notes' && String(c.args.query ?? '').includes('nb-skip'),
+      ),
+    ).toBe(false);
+    expect(cursor.pass_done_notebooks).toEqual(['nb-a', 'nb-skip']);
+
+    // Pass 2: clear rate limit and resume. Already-done nb-a is not re-listed; nb-b finishes.
+    state.rateLimitSearchNotesAt = undefined;
+    fake.calls.length = 0;
+    batches.length = 0;
+    const r2 = await conn.sync(ctx);
+    expect(r2.outcome).toBe('ok');
+    expect(
+      fake.calls.filter((c) => c.tool === 'search_notes').map((c) => String(c.args.query ?? '')),
+    ).toEqual(['nbGuid:"nb-b"']);
+    expect(batches.flatMap((b) => b.items).map((i) => i.external_id)).toEqual(['nb-1']);
+    expect(cursor.pass_done_notebooks).toBeUndefined();
+  });
+
+  test('emits partial notebooks discovered before a rate limit during >100-notebook fan-out', async () => {
+    const notebooks: FakeNotebook[] = Array.from({ length: 105 }, (_, i) => ({
+      id: `nb-${String(i).padStart(3, '0')}`,
+      label: `Notebook ${String(i).padStart(3, '0')}`,
+      primaryAccess: 'OWNED',
+    }));
+    const fake = createFakeEvernoteHttp({
+      notebooks,
+      notes: [],
+      rateLimitSearchNotebooksAt: 2,
+    });
+    const conn = createEvernoteConnector();
+    const batches: NormalizedBatch[] = [];
+    let cursor: Record<string, unknown> = {};
+
+    const res = await conn.sync({
+      sourceId: 'evernote',
+      accountId: 'acct-en5',
+      partId: 'notes',
+      limits: DEFAULT_LIMITS,
+      signal: new AbortController().signal,
+      nowMs: () => 1_700_000_100_000,
+      getCursor: async () => cursor,
+      isKnownExternalId: async () => false,
+      http: fake.http,
+      emit: async (b) => {
+        batches.push(b);
+        if (b.cursor) cursor = b.cursor as Record<string, unknown>;
+        return { accepted: b.items.length };
+      },
+    });
+    expect(res.outcome).toBe('rate_limited');
+    expect(batches.flatMap((b) => b.folders ?? []).length).toBe(100);
+    expect(Object.keys((cursor.notebooks as Record<string, unknown>) ?? {}).length).toBe(100);
   });
 });

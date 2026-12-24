@@ -30,6 +30,8 @@ export type MigrationResult = {
   readonly counts: Readonly<Omit<MigrationCounts, 'vectorEpochs'>> & {
     readonly vectorEpochs: Readonly<Record<string, number>>;
   };
+  /** Migrated remote sources that still need OAuth/bridge sign-in to resume live syncing. */
+  readonly sources_needing_sign_in?: readonly string[];
 };
 
 export type MigrationOptions = {

@@ -13,7 +13,9 @@ import {
   type OmittedReason,
   type ReadInput,
   type ReadScope,
+  type TierSource,
   type TotalMatching,
+  type WithheldBySource,
 } from '../types.ts';
 import { normalizeName } from './format.ts';
 
@@ -78,6 +80,21 @@ export function resolveOmittedReason(
     return 'unreadable';
   }
   return undefined;
+}
+
+export function summarizeWithheldBySource(
+  entries: readonly {
+    readonly omitted_reason?: string;
+    readonly tier_source?: TierSource;
+  }[],
+): WithheldBySource | undefined {
+  let counts: Partial<Record<TierSource, number>> | undefined;
+  for (const entry of entries) {
+    if (entry.omitted_reason !== 'secure_withheld' || !entry.tier_source) continue;
+    counts ??= {};
+    counts[entry.tier_source] = (counts[entry.tier_source] ?? 0) + 1;
+  }
+  return counts;
 }
 
 export type NamingForm =

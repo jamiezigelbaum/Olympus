@@ -411,6 +411,8 @@ interface EvernoteCursorState {
   readonly version: 1;
   readonly notes: Record<string, EvernoteCursorNote>;
   readonly notebooks?: Record<string, string>;
+  /** Owned notebook IDs already completed in an interrupted multi-pass backfill. */
+  readonly pass_done_notebooks?: readonly string[];
 }
 
 function parseCursorState(raw: Readonly<Record<string, unknown>>): EvernoteCursorState {
@@ -434,7 +436,20 @@ function parseCursorState(raw: Readonly<Record<string, unknown>>): EvernoteCurso
       if (typeof label === 'string') notebooks[id] = label;
     }
   }
-  return { version: 1, notes, notebooks };
+  const doneRaw = Array.isArray(raw.pass_done_notebooks)
+    ? raw.pass_done_notebooks.filter((id): id is string => typeof id === 'string' && id.length > 0)
+    : undefined;
+  return {
+    version: 1,
+    notes,
+    notebooks,
+    ...(doneRaw && doneRaw.length > 0 ? { pass_done_notebooks: doneRaw } : {}),
+  };
+}
+
+function cursorNoteNotebookId(versionKey: string): string | null {
+  const parts = versionKey.split('|');
+  return parts.length >= 4 && parts[0] !== 'shared' && parts[1] ? parts[1] : null;
 }
 
 function noteVersionKey(
@@ -487,8 +502,10 @@ async function searchNotebooks(
   return { books, total };
 }
 
-async function listNotebooks(session: EvernoteMcpSession): Promise<EvernoteNotebook[]> {
-  const found = new Map<string, EvernoteNotebook>();
+async function listNotebooks(
+  session: EvernoteMcpSession,
+  found: Map<string, EvernoteNotebook> = new Map(),
+): Promise<EvernoteNotebook[]> {
   const add = (books: readonly EvernoteNotebook[]): void => {
     for (const book of books) found.set(book.id, book);
   };
@@ -729,33 +746,57 @@ export function createEvernoteConnector(options: EvernoteConnectorOptions = {}):
     const now = ctx.nowMs();
     let totalEmitted = 0;
 
-    let notebooks: EvernoteNotebook[];
-    const byDate = new Map<string, EvernoteNoteHit>();
-    const notebookById = new Map<string, EvernoteNotebook>();
-    const notebookOf = new Map<
-      string,
-      { readonly book: EvernoteNotebook; readonly mode: Core.SyncMode }
-    >();
+    const emitOwnedFolders = async (
+      books: readonly EvernoteNotebook[],
+      cursor?: EvernoteCursorState,
+    ): Promise<void> => {
+      const ownedFolders: Core.NormalizedFolder[] = books
+        .filter((nb) => nb.owned)
+        .map((nb) => ({
+          external_id: nb.id,
+          grouping_kind: 'notebook',
+          name: nb.label,
+        }));
+      if (ownedFolders.length === 0) {
+        if (cursor) {
+          await ctx.emit({
+            items: [],
+            cursor: cursor as unknown as Record<string, unknown>,
+            done: false,
+          });
+        }
+        return;
+      }
+      for (let i = 0; i < ownedFolders.length; i += maxBatch) {
+        const isLast = i + maxBatch >= ownedFolders.length;
+        await ctx.emit({
+          items: [],
+          folders: ownedFolders.slice(i, i + maxBatch),
+          ...(isLast && cursor ? { cursor: cursor as unknown as Record<string, unknown> } : {}),
+          done: false,
+        });
+      }
+    };
 
+    // 1. Discover notebooks first and emit them immediately so per-notebook rules & sync modes
+    //    are available even if note listing or >100-notebook enumeration hits a rate limit.
+    const discovered = new Map<string, EvernoteNotebook>();
+    let notebooks: EvernoteNotebook[];
     try {
       await session.open();
-      notebooks = await listNotebooks(session);
-      for (const nb of notebooks) notebookById.set(nb.id, nb);
-
-      // Listing 1: all non-trash notes by creation date.
-      await listNotes(session, '', byDate, now, searchCap);
-
-      // Listing 2: per owned notebook so we know which notebook each note belongs to.
-      for (const nb of notebooks) {
-        if (!nb.owned) continue;
-        const mode: Core.SyncMode = (await ctx.getFolderSyncMode?.(nb.id)) ?? 'full';
-        const nbHits = new Map<string, EvernoteNoteHit>();
-        await listNotes(session, nb.filter, nbHits, now, searchCap);
-        for (const noteId of nbHits.keys()) {
-          notebookOf.set(noteId, { book: nb, mode });
-        }
-      }
+      notebooks = await listNotebooks(session, discovered);
     } catch (err) {
+      if (discovered.size > 0) {
+        const partialBooks = [...discovered.values()];
+        const mergedNotebooks: Record<string, string> = { ...(previous.notebooks ?? {}) };
+        for (const nb of partialBooks) {
+          if (nb.owned) mergedNotebooks[nb.id] = nb.label;
+        }
+        await emitOwnedFolders(partialBooks, {
+          ...previous,
+          notebooks: mergedNotebooks,
+        });
+      }
       if (err instanceof EvernoteMcpStop) {
         return {
           outcome: err.failure.outcome,
@@ -770,34 +811,32 @@ export function createEvernoteConnector(options: EvernoteConnectorOptions = {}):
         return {
           outcome: 'transient',
           items_emitted: totalEmitted,
-          message: 'Evernote call budget exhausted during listing',
+          message: 'Evernote call budget exhausted during notebook listing',
         };
       }
       throw err;
     }
 
-    // Emit owned notebooks as folders first (chunked to PUSH_BATCH_MAX_ITEMS).
-    const ownedFolders: Core.NormalizedFolder[] = notebooks
-      .filter((nb) => nb.owned)
-      .map((nb) => ({
-        external_id: nb.id,
-        grouping_kind: 'notebook',
-        name: nb.label,
-      }));
-    for (let i = 0; i < ownedFolders.length; i += maxBatch) {
-      await ctx.emit({
-        items: [],
-        folders: ownedFolders.slice(i, i + maxBatch),
-        done: false,
-      });
+    const ownedNotebooks = notebooks.filter((nb) => nb.owned);
+    const notebookById = new Map<string, EvernoteNotebook>();
+    const nextNotebooks: Record<string, string> = {};
+    for (const nb of ownedNotebooks) {
+      notebookById.set(nb.id, nb);
+      nextNotebooks[nb.id] = nb.label;
     }
 
-    const nextNotes: Record<string, EvernoteCursorNote> = {};
+    // Persist discovered notebook folders before listing any notes.
+    await emitOwnedFolders(ownedNotebooks, {
+      ...previous,
+      notebooks: nextNotebooks,
+    });
+
+    const nextNotes: Record<string, EvernoteCursorNote> = { ...previous.notes };
     const pendingItems: Core.NormalizedItem[] = [];
-    const nextNotebooks: Record<string, string> = {};
-    for (const nb of notebooks) {
-      if (nb.owned) nextNotebooks[nb.id] = nb.label;
-    }
+    const resumedFromPriorPass = (previous.pass_done_notebooks?.length ?? 0) > 0;
+    const doneNotebookIds = new Set<string>(previous.pass_done_notebooks ?? []);
+    const seenOwnedNoteIds = new Set<string>();
+    const skippedNotebookIds = new Set<string>();
 
     const flushItems = async (cursor?: EvernoteCursorState, done = false): Promise<void> => {
       if (pendingItems.length === 0) {
@@ -823,248 +862,261 @@ export function createEvernoteConnector(options: EvernoteConnectorOptions = {}):
       }
     };
 
-    // 1. Safe deletions for notes no longer listed (capped to evernoteDeletionCap).
-    const heldEntries = Object.entries(previous.notes).filter(
-      ([, entry]) => !entry.v.startsWith('shared|'),
-    );
-    let deletable = evernoteDeletionCap(heldEntries.length);
-    for (const [noteId, prevEntry] of heldEntries) {
-      if (byDate.has(noteId)) continue;
-      if (deletable > 0) {
-        deletable -= 1;
-        pendingItems.push(...deletedNoteItems(noteId, prevEntry, now));
-      } else {
-        nextNotes[noteId] = prevEntry;
-      }
-    }
-
-    // 2. Process listed notes (skip / names_only / full).
+    // 2. Sync owned notebooks incrementally, notebook by notebook, skipping `skip`-mode notebooks.
     let stopFailure: McpCallFailure | null = null;
     let budgetHit = false;
 
-    const remainingIds = [...byDate.keys()];
-    for (let idx = 0; idx < remainingIds.length; idx += 1) {
-      const noteId = remainingIds[idx]!;
-      const hit = byDate.get(noteId)!;
-      const before = previous.notes[noteId];
-      const placement = notebookOf.get(noteId);
-
-      // Shared with the user (in no owned notebook): never imported.
-      if (!placement) {
-        if (before && !before.v.startsWith('shared|')) {
-          pendingItems.push(...deletedNoteItems(noteId, before, now));
+    for (const nb of ownedNotebooks) {
+      const mode: Core.SyncMode = (await ctx.getFolderSyncMode?.(nb.id)) ?? 'full';
+      if (mode === 'skip') {
+        skippedNotebookIds.add(nb.id);
+        // Retire previously synced notes from this skipped notebook with zero API calls.
+        for (const [noteId, prevEntry] of Object.entries(nextNotes)) {
+          if (cursorNoteNotebookId(prevEntry.v) === nb.id) {
+            pendingItems.push(...deletedNoteItems(noteId, prevEntry, now));
+            delete nextNotes[noteId];
+            if (pendingItems.length >= maxBatch) await flushItems();
+          }
         }
-        nextNotes[noteId] = { v: `shared|${hit.updatedAt}` };
+        doneNotebookIds.add(nb.id);
         continue;
       }
+      if (doneNotebookIds.has(nb.id)) continue;
 
-      if (placement.mode === 'skip') {
-        if (before && !before.v.startsWith('shared|')) {
-          pendingItems.push(...deletedNoteItems(noteId, before, now));
-        }
-        continue;
-      }
-
-      const desiredVersion = noteVersionKey(
-        hit.updatedAt,
-        placement.book.id,
-        placement.book.label,
-        placement.mode,
-      );
-      if (before?.v === desiredVersion) {
-        nextNotes[noteId] = before;
-        continue;
-      }
-
-      if (placement.mode === 'names_only') {
-        const ts = parseTimestampMs(hit.updatedAt, now);
-        const title = (hit.title?.trim() || 'Untitled note').slice(0, EVERNOTE_MAX_TITLE_CHARS);
-        pendingItems.push({
-          part: PART,
-          external_id: noteId,
-          media_kind: 'document',
-          title,
-          body_text: null,
-          authored_at: ts,
-          saved_at: ts,
-          folder_external_ids: [placement.book.id],
-          status: 'live',
-          metadata: { names_only: true, notebook_name: placement.book.label },
-        });
-        for (const childKey of before?.children ?? []) {
-          pendingItems.push({
-            part: PART,
-            external_id: `${noteId}::${childKey}`,
-            parent_external_id: noteId,
-            media_kind: 'document',
-            title: 'Deleted attachment',
-            body_text: null,
-            authored_at: now,
-            saved_at: now,
-            status: 'deleted',
-          });
-        }
-        nextNotes[noteId] = { v: desiredVersion };
-        if (pendingItems.length >= maxBatch) await flushItems();
-        continue;
-      }
-
-      // Full read via get_note.
-      let noteRes: McpToolResult;
+      const nbHits = new Map<string, EvernoteNoteHit>();
       try {
-        noteRes = await session.callTool('get_note', { noteId });
+        await listNotes(session, nb.filter, nbHits, now, searchCap);
       } catch (err) {
         if (err instanceof EvernoteBudgetReached) {
           budgetHit = true;
-          // Preserve previous records for unprocessed notes so the next pass resumes cleanly.
-          for (let j = idx; j < remainingIds.length; j += 1) {
-            const remId = remainingIds[j]!;
-            if (previous.notes[remId]) nextNotes[remId] = previous.notes[remId]!;
-          }
           break;
         }
         if (err instanceof EvernoteMcpStop) {
           stopFailure = err.failure;
-          for (let j = idx; j < remainingIds.length; j += 1) {
-            const remId = remainingIds[j]!;
-            if (previous.notes[remId]) nextNotes[remId] = previous.notes[remId]!;
-          }
           break;
         }
         throw err;
       }
 
-      if (noteRes.isError) {
-        if (before) nextNotes[noteId] = before;
-        continue;
-      }
-      const note = asRecord(noteRes.data);
-      if (!note) continue;
+      let notebookInterrupted = false;
+      for (const [noteId, hit] of nbHits) {
+        seenOwnedNoteIds.add(noteId);
+        const before = nextNotes[noteId];
+        const desiredVersion = noteVersionKey(hit.updatedAt, nb.id, nb.label, mode);
+        if (before?.v === desiredVersion) continue;
 
-      const resolvedNbId = typeof note.notebookId === 'string' ? note.notebookId : undefined;
-      if (!resolvedNbId || !notebookById.get(resolvedNbId)?.owned) {
-        if (before && !before.v.startsWith('shared|')) {
-          pendingItems.push(...deletedNoteItems(noteId, before, now));
-        }
-        nextNotes[noteId] = { v: `shared|${hit.updatedAt}` };
-        continue;
-      }
-      const nb = notebookById.get(resolvedNbId)!;
-      const createdMs = parseTimestampMs(note.created, now);
-      const updatedMs = parseTimestampMs(note.updated, createdMs);
-      const title = (
-        (typeof note.title === 'string' ? note.title.trim() : '') ||
-        hit.title?.trim() ||
-        'Untitled note'
-      ).slice(0, EVERNOTE_MAX_TITLE_CHARS);
-
-      const rawTags = Array.isArray(note.tags) ? note.tags : [];
-      const tagNames = rawTags
-        .map((t) => {
-          if (typeof t === 'string') return t.trim();
-          const rec = asRecord(t);
-          return typeof rec?.name === 'string' ? rec.name.trim() : '';
-        })
-        .filter(Boolean);
-
-      const body = stripEnmlToText(typeof note.content === 'string' ? note.content : '');
-      const resources = (Array.isArray(note.resources) ? note.resources : [])
-        .map(asRecord)
-        .filter(
-          (r): r is Record<string, unknown> =>
-            typeof r?.hash === 'string' && EVERNOTE_MD5_HEX_RE.test(r.hash),
-        );
-      const hashes = resources.map((r) => String(r.hash).toLowerCase());
-      const childKeys = evernoteAttachmentKeys(hashes);
-      const attachNames = resources.map((r, i) => {
-        const rawName = typeof r.name === 'string' ? r.name.trim() : '';
-        const mime = typeof r.mime === 'string' ? r.mime : 'application/octet-stream';
-        return (rawName || `Attachment ${i + 1} (${mime})`).slice(0, EVERNOTE_MAX_TITLE_CHARS);
-      });
-
-      const sections = [
-        body,
-        tagNames.length > 0 ? `Tags: ${tagNames.join(', ')}` : '',
-        attachNames.length > 0 ? `Attachments: ${attachNames.join(', ')}` : '',
-      ].filter(Boolean);
-
-      pendingItems.push({
-        part: PART,
-        external_id: noteId,
-        media_kind: 'document',
-        title,
-        body_text: sections.join('\n\n'),
-        authored_at: createdMs,
-        saved_at: updatedMs,
-        folder_external_ids: [nb.id],
-        status: 'live',
-        metadata: {
-          notebook_name: nb.label,
-          ...(tagNames.length > 0 ? { tags: tagNames } : {}),
-        },
-      });
-
-      // Emit child items for each attachment and retire any removed attachments.
-      const nextChildSet = new Set(childKeys);
-      for (const oldKey of before?.children ?? []) {
-        if (!nextChildSet.has(oldKey)) {
+        if (mode === 'names_only') {
+          const ts = parseTimestampMs(hit.updatedAt, now);
+          const title = (hit.title?.trim() || 'Untitled note').slice(0, EVERNOTE_MAX_TITLE_CHARS);
           pendingItems.push({
             part: PART,
-            external_id: `${noteId}::${oldKey}`,
-            parent_external_id: noteId,
+            external_id: noteId,
             media_kind: 'document',
-            title: 'Deleted attachment',
+            title,
             body_text: null,
-            authored_at: now,
-            saved_at: now,
-            status: 'deleted',
+            authored_at: ts,
+            saved_at: ts,
+            folder_external_ids: [nb.id],
+            status: 'live',
+            metadata: { names_only: true, notebook_name: nb.label },
           });
+          for (const childKey of before?.children ?? []) {
+            pendingItems.push({
+              part: PART,
+              external_id: `${noteId}::${childKey}`,
+              parent_external_id: noteId,
+              media_kind: 'document',
+              title: 'Deleted attachment',
+              body_text: null,
+              authored_at: now,
+              saved_at: now,
+              status: 'deleted',
+            });
+          }
+          nextNotes[noteId] = { v: desiredVersion };
+          if (pendingItems.length >= maxBatch) await flushItems();
+          continue;
         }
-      }
-      for (let i = 0; i < resources.length; i += 1) {
-        const res = resources[i]!;
-        const hash = hashes[i]!;
-        const key = childKeys[i]!;
-        const mime =
-          typeof res.mime === 'string' && res.mime.trim()
-            ? res.mime.trim()
-            : 'application/octet-stream';
-        const filename = attachNames[i]!;
-        const sizeBytes =
-          typeof res.sizeBytes === 'number' && Number.isFinite(res.sizeBytes)
-            ? res.sizeBytes
-            : undefined;
+
+        // Full read via get_note.
+        let noteRes: McpToolResult;
+        try {
+          noteRes = await session.callTool('get_note', { noteId });
+        } catch (err) {
+          if (err instanceof EvernoteBudgetReached) {
+            budgetHit = true;
+            notebookInterrupted = true;
+            break;
+          }
+          if (err instanceof EvernoteMcpStop) {
+            stopFailure = err.failure;
+            notebookInterrupted = true;
+            break;
+          }
+          throw err;
+        }
+
+        if (noteRes.isError) continue;
+        const note = asRecord(noteRes.data);
+        if (!note) continue;
+
+        const resolvedNbId = typeof note.notebookId === 'string' ? note.notebookId : undefined;
+        if (!resolvedNbId || !notebookById.get(resolvedNbId)?.owned) {
+          if (before && !before.v.startsWith('shared|')) {
+            pendingItems.push(...deletedNoteItems(noteId, before, now));
+          }
+          nextNotes[noteId] = { v: `shared|${hit.updatedAt}` };
+          continue;
+        }
+        const resolvedNb = notebookById.get(resolvedNbId)!;
+        const createdMs = parseTimestampMs(note.created, now);
+        const updatedMs = parseTimestampMs(note.updated, createdMs);
+        const title = (
+          (typeof note.title === 'string' ? note.title.trim() : '') ||
+          hit.title?.trim() ||
+          'Untitled note'
+        ).slice(0, EVERNOTE_MAX_TITLE_CHARS);
+
+        const rawTags = Array.isArray(note.tags) ? note.tags : [];
+        const tagNames = rawTags
+          .map((t) => {
+            if (typeof t === 'string') return t.trim();
+            const rec = asRecord(t);
+            return typeof rec?.name === 'string' ? rec.name.trim() : '';
+          })
+          .filter(Boolean);
+
+        const body = stripEnmlToText(typeof note.content === 'string' ? note.content : '');
+        const resources = (Array.isArray(note.resources) ? note.resources : [])
+          .map(asRecord)
+          .filter(
+            (r): r is Record<string, unknown> =>
+              typeof r?.hash === 'string' && EVERNOTE_MD5_HEX_RE.test(r.hash),
+          );
+        const hashes = resources.map((r) => String(r.hash).toLowerCase());
+        const childKeys = evernoteAttachmentKeys(hashes);
+        const attachNames = resources.map((r, i) => {
+          const rawName = typeof r.name === 'string' ? r.name.trim() : '';
+          const mime = typeof r.mime === 'string' ? r.mime : 'application/octet-stream';
+          return (rawName || `Attachment ${i + 1} (${mime})`).slice(0, EVERNOTE_MAX_TITLE_CHARS);
+        });
+
+        const sections = [
+          body,
+          tagNames.length > 0 ? `Tags: ${tagNames.join(', ')}` : '',
+          attachNames.length > 0 ? `Attachments: ${attachNames.join(', ')}` : '',
+        ].filter(Boolean);
+
         pendingItems.push({
           part: PART,
-          external_id: `${noteId}::${key}`,
-          parent_external_id: noteId,
-          media_kind: mediaKindForMime(mime),
-          title: filename,
-          body_text: null,
+          external_id: noteId,
+          media_kind: 'document',
+          title,
+          body_text: sections.join('\n\n'),
           authored_at: createdMs,
           saved_at: updatedMs,
-          folder_external_ids: [nb.id],
+          folder_external_ids: [resolvedNb.id],
           status: 'live',
-          attachment_ref: {
-            mime_type: mime,
-            filename,
-            ...(sizeBytes !== undefined ? { size_bytes: sizeBytes } : {}),
-          },
           metadata: {
-            evernote_note_id: noteId,
-            evernote_attachment_hash: hash,
-            evernote_attachment_mime: mime,
-            evernote_attachment_name: filename,
+            notebook_name: resolvedNb.label,
+            ...(tagNames.length > 0 ? { tags: tagNames } : {}),
           },
         });
+
+        // Emit child items for each attachment and retire any removed attachments.
+        const nextChildSet = new Set(childKeys);
+        for (const oldKey of before?.children ?? []) {
+          if (!nextChildSet.has(oldKey)) {
+            pendingItems.push({
+              part: PART,
+              external_id: `${noteId}::${oldKey}`,
+              parent_external_id: noteId,
+              media_kind: 'document',
+              title: 'Deleted attachment',
+              body_text: null,
+              authored_at: now,
+              saved_at: now,
+              status: 'deleted',
+            });
+          }
+        }
+        for (let i = 0; i < resources.length; i += 1) {
+          const res = resources[i]!;
+          const hash = hashes[i]!;
+          const key = childKeys[i]!;
+          const mime =
+            typeof res.mime === 'string' && res.mime.trim()
+              ? res.mime.trim()
+              : 'application/octet-stream';
+          const filename = attachNames[i]!;
+          const sizeBytes =
+            typeof res.sizeBytes === 'number' && Number.isFinite(res.sizeBytes)
+              ? res.sizeBytes
+              : undefined;
+          pendingItems.push({
+            part: PART,
+            external_id: `${noteId}::${key}`,
+            parent_external_id: noteId,
+            media_kind: mediaKindForMime(mime),
+            title: filename,
+            body_text: null,
+            authored_at: createdMs,
+            saved_at: updatedMs,
+            folder_external_ids: [resolvedNb.id],
+            status: 'live',
+            attachment_ref: {
+              mime_type: mime,
+              filename,
+              ...(sizeBytes !== undefined ? { size_bytes: sizeBytes } : {}),
+            },
+            metadata: {
+              evernote_note_id: noteId,
+              evernote_attachment_hash: hash,
+              evernote_attachment_mime: mime,
+              evernote_attachment_name: filename,
+            },
+          });
+        }
+
+        const finalVersion = noteVersionKey(hit.updatedAt, resolvedNb.id, resolvedNb.label, 'full');
+        nextNotes[noteId] =
+          childKeys.length > 0 ? { v: finalVersion, children: childKeys } : { v: finalVersion };
+
+        if (pendingItems.length >= maxBatch) {
+          await flushItems();
+        }
       }
 
-      const finalVersion = noteVersionKey(hit.updatedAt, nb.id, nb.label, 'full');
-      nextNotes[noteId] =
-        childKeys.length > 0 ? { v: finalVersion, children: childKeys } : { v: finalVersion };
+      if (notebookInterrupted) break;
+      doneNotebookIds.add(nb.id);
+      // Checkpoint progress after each completed notebook so a later rate limit resumes cleanly.
+      await flushItems(
+        {
+          version: 1,
+          notes: nextNotes,
+          notebooks: nextNotebooks,
+          pass_done_notebooks: [...doneNotebookIds],
+        },
+        false,
+      );
+    }
 
-      if (pendingItems.length >= maxBatch) {
-        await flushItems();
+    // 3. Safe deletions run only after an uninterrupted full pass over all active owned notebooks.
+    const completed = !stopFailure && !budgetHit;
+    if (completed && !resumedFromPriorPass) {
+      const heldEntries = Object.entries(nextNotes).filter(([, entry]) => {
+        if (entry.v.startsWith('shared|')) return false;
+        const nbId = cursorNoteNotebookId(entry.v);
+        return nbId === null || !skippedNotebookIds.has(nbId);
+      });
+      let deletable = evernoteDeletionCap(heldEntries.length);
+      for (const [noteId, prevEntry] of heldEntries) {
+        if (seenOwnedNoteIds.has(noteId)) continue;
+        if (deletable > 0) {
+          deletable -= 1;
+          pendingItems.push(...deletedNoteItems(noteId, prevEntry, now));
+          delete nextNotes[noteId];
+        }
       }
     }
 
@@ -1072,8 +1124,10 @@ export function createEvernoteConnector(options: EvernoteConnectorOptions = {}):
       version: 1,
       notes: nextNotes,
       notebooks: nextNotebooks,
+      ...(!completed && doneNotebookIds.size > 0
+        ? { pass_done_notebooks: [...doneNotebookIds] }
+        : {}),
     };
-    const completed = !stopFailure && !budgetHit;
     await flushItems(nextCursor, completed);
 
     if (stopFailure) {

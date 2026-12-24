@@ -7,7 +7,7 @@ import type {
   UpsertConversationParticipantsInput,
 } from '../contracts/store.ts';
 import type { Limits } from '../limits.ts';
-import type { Conversation } from '../types.ts';
+import { LEVEL_SECRET, type Conversation } from '../types.ts';
 import type { SqliteDatabase } from './driver.ts';
 import {
   hasActiveTierRuleForConversation,
@@ -37,6 +37,17 @@ function mergeMetadataJson(
   } catch {
     return incomingJson;
   }
+}
+
+const RAW_CONV_JID_RE = /@(?:s\.whatsapp\.net|lid|g\.us|c\.us|broadcast|newsletter)$/i;
+const RAW_PHONE_TITLE_RE = /^\+?\d[\d\s\-()]{5,}$/;
+const UNSAVED_WA_LID_RE = /^Unsaved WhatsApp contact\b/i;
+
+/** True when a conversation title is empty or only a raw JID/phone/LID fallback. */
+export function isFallbackConversationTitle(raw: string | null | undefined): boolean {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) return true;
+  return RAW_CONV_JID_RE.test(s) || UNSAVED_WA_LID_RE.test(s) || RAW_PHONE_TITLE_RE.test(s);
 }
 
 const ROLE_RANK_CASE = `CASE role WHEN 'owner' THEN 3 WHEN 'admin' THEN 2 ELSE 1 END`;
@@ -118,6 +129,38 @@ export function applyUpsertConversationParticipants(
            WHERE conversation_id = ? AND source = 'roster' AND person_id NOT IN (${placeholders})`,
           'conv_part_prune',
         ).run(input.conversation_id, ...keepIds);
+      }
+    }
+    // Backfill empty or raw-ID DM titles once a non-owner participant with a real display name is linked.
+    const convRow = db
+      .prepare('SELECT kind, title FROM conversations WHERE id = ?', 'conv_dm_title_check')
+      .get<{ kind: string; title: string }>(input.conversation_id);
+    if (convRow?.kind === 'dm' && isFallbackConversationTitle(convRow.title)) {
+      const candidates = db
+        .prepare(
+          `SELECT p.display_name
+           FROM conversation_participants cp
+           JOIN people p ON p.id = cp.person_id
+           WHERE cp.conversation_id = ?
+             AND p.is_owner = 0
+             AND NOT EXISTS (
+               SELECT 1 FROM owner_rules r
+               WHERE r.rule_kind = 'tier' AND r.tier = ?
+                 AND r.target_kind = 'person' AND r.target_id = cp.person_id
+             )
+           ORDER BY LOWER(p.display_name) ASC, cp.person_id ASC
+           LIMIT 5`,
+          'conv_dm_title_candidates',
+        )
+        .all<{ display_name: string }>(5, input.conversation_id, LEVEL_SECRET);
+      const realName = candidates
+        .map((c) => c.display_name.trim())
+        .find((name) => !isFallbackConversationTitle(name));
+      if (realName) {
+        db.prepare('UPDATE conversations SET title = ? WHERE id = ?', 'conv_dm_title_backfill').run(
+          realName,
+          input.conversation_id,
+        );
       }
     }
   })();
@@ -326,7 +369,13 @@ export function applyUpsertConversation(
         stay = primary.conversation;
       }
     } else if (primary) {
-      const hasTitle = input.title.trim().length > 0 ? 1 : 0;
+      const incomingTrimmed = input.title.trim();
+      const hasTitle =
+        incomingTrimmed.length > 0 &&
+        (!isFallbackConversationTitle(incomingTrimmed) ||
+          isFallbackConversationTitle(primary.conversation.title))
+          ? 1
+          : 0;
       const mergedMetadata = mergeMetadataJson(
         primary.conversation.metadata_json,
         input.metadata_json,

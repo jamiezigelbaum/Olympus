@@ -92,14 +92,25 @@ const isContentWithheldHit = (hit: SearchHit): boolean =>
   (hit as { readonly content_withheld?: unknown }).content_withheld === true ||
   hit.omitted_reason === 'secure_withheld';
 
+function formatWithheldBreakdown(breakdown: Readonly<Record<string, number>> | undefined): string {
+  if (!breakdown) return '';
+  const parts = Object.entries(breakdown)
+    .filter(([, count]) => typeof count === 'number' && count > 0)
+    .map(([source, count]) => `${source}: ${count}`);
+  return parts.length > 0 ? ` (${parts.join(', ')})` : '';
+}
+
 function formatVerbatimRead(
   res: ReadResult & { readonly status: 'done' },
   verbatimMaxChars: number | null,
 ): McpToolCallResult {
   const blocks: McpTextContent[] = [];
+  const withheldSuffix = formatWithheldBreakdown(res.withheld_by_source);
   const headerLines = [
     res.secure_marker ?? '',
-    res.omitted_secure_count > 0 ? `Omitted Secure items: ${res.omitted_secure_count}.` : '',
+    res.omitted_secure_count > 0
+      ? `Omitted Secure items: ${res.omitted_secure_count}${withheldSuffix}.`
+      : '',
     res.next_cursor ? `next_cursor: ${res.next_cursor}` : '',
     res.denied_reason ? `denied_reason: ${res.denied_reason}` : '',
   ].filter(Boolean);

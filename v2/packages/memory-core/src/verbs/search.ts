@@ -21,6 +21,7 @@ import {
   getItemsBounded,
   prepareFilter,
   resolveOmittedReason,
+  summarizeWithheldBySource,
 } from './shared.ts';
 
 const EMPTY_FACETS: SearchFacets = { by_source: [], by_year: [], by_person: [], by_folder: [] };
@@ -153,6 +154,7 @@ export async function executeSearch(
       conversation_id: it.conversation_id,
       conversation_title: it.conversation_title,
       secure: c.tier > LEVEL_PRIVATE || it.tier > LEVEL_PRIVATE,
+      tier_source: it.tier_source,
       snippet,
       ...(omittedReason ? { omitted_reason: omittedReason } : {}),
       span: {
@@ -220,6 +222,7 @@ export async function executeSearch(
     typeof countRes.total_matching === 'number'
       ? Math.max(countRes.total_matching, ordered.length)
       : countRes.total_matching;
+  const withheldBySource = summarizeWithheldBySource(hits);
   return attachFreshness(
     {
       hits,
@@ -228,6 +231,7 @@ export async function executeSearch(
       ...(nextCursor ? { next_cursor: nextCursor } : {}),
       pool_capped,
       ...(degraded.length > 0 ? { degraded } : {}),
+      ...(withheldBySource ? { withheld_by_source: withheldBySource } : {}),
     },
     prep.freshness,
   );

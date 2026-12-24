@@ -56,6 +56,7 @@ export interface SettingsExecutorDeps {
   readonly dataDir: string;
   readonly dashboardBaseUrl: string;
   readonly homeDir?: string;
+  readonly isHeadlessSession?: boolean;
   readonly engineVersion: string;
   readonly limits: ResolvedLimits;
   readonly policy: PolicyStore;
@@ -214,13 +215,15 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
       if (seenReconnect.has(src.source)) continue;
       seenReconnect.add(src.source);
       const label = src.display_name || src.source;
+      const isMigratedNeverSynced = src.last_success_at === null && src.item_count > 0;
       needs_you.push({
         id: `reconnect:${src.account_id}`,
         kind: 'reconnect_source',
         target_id: src.source,
         title: `${label} needs sign-in`,
-        detail:
-          src.status === 'auth_error'
+        detail: isMigratedNeverSynced
+          ? 'Migrated items are indexed, but this source has not signed in yet; reconnect to resume syncing new items.'
+          : src.status === 'auth_error'
             ? 'Authentication expired; reconnect to resume syncing new items.'
             : 'This source needs your attention before syncing can continue.',
         action_label: 'Reconnect',
@@ -632,6 +635,9 @@ export function createEngineSettingsExecutor(deps: SettingsExecutorDeps): Manage
           journalClearOwedSince: qs.journal_clear_owed_since,
           failedBackgroundParts: deps.getFailedBackgroundParts(),
           homeDir: deps.homeDir,
+          dataDir: deps.dataDir,
+          platform: process.platform,
+          isHeadlessSession: deps.isHeadlessSession,
           ingestion,
         });
         return { status: 'settled', outcome: { status: 'done', action: 'doctor', ...doc } };

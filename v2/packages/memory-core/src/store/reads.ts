@@ -57,6 +57,7 @@ import {
   sqlMaxLevelForScope,
   type VerifiedReadAccess,
 } from './helpers.ts';
+import { isFallbackConversationTitle } from './conversations.ts';
 import { createStoreSearchReaders, createStoreSearchReadersWithAccess } from './reads-search.ts';
 import { explainItemLevelSql } from './rule-resolver.ts';
 
@@ -447,6 +448,48 @@ function createStoreReadersCore<S extends VerifiedReadAccess>(
           }
         }
       }
+      const fallbackDmIds = page.items
+        .filter(
+          (r) =>
+            Number(r.is_secret_conv) === 0 &&
+            r.kind === 'dm' &&
+            isFallbackConversationTitle(r.title),
+        )
+        .map((r) => r.conversation_id);
+      const dmFallbackTitles = new Map<string, string>();
+      if (fallbackDmIds.length > 0) {
+        const ph = fallbackDmIds.map(() => '?').join(',');
+        const maxRows = Math.max(1, fallbackDmIds.length * 4);
+        const dmPartRows = db
+          .prepare(
+            `SELECT cp.conversation_id, p.display_name
+             FROM conversation_participants cp
+             JOIN people p ON p.id = cp.person_id
+             WHERE cp.conversation_id IN (${ph})
+               AND p.is_owner = 0
+               AND NOT EXISTS (
+                 SELECT 1 FROM owner_rules r
+                 WHERE r.rule_kind = 'tier' AND r.tier = ?
+                   AND r.target_kind = 'person' AND r.target_id = cp.person_id
+               )
+             ORDER BY cp.conversation_id ASC, LOWER(p.display_name) ASC, cp.person_id ASC
+             LIMIT ?`,
+            'read_list_conv_dm_fallback_titles',
+          )
+          .all<{ readonly conversation_id: string; readonly display_name: string }>(
+            maxRows,
+            ...fallbackDmIds,
+            LEVEL_SECRET,
+            maxRows,
+          );
+        for (const row of dmPartRows) {
+          if (dmFallbackTitles.has(row.conversation_id)) continue;
+          const clean = row.display_name.trim();
+          if (!isFallbackConversationTitle(clean)) {
+            dmFallbackTitles.set(row.conversation_id, clean);
+          }
+        }
+      }
       const conversations: ConversationCard[] = page.items.map((r) => {
         const isSecret = Number(r.is_secret_conv) === 1;
         let rosterComplete: boolean | undefined;
@@ -476,7 +519,7 @@ function createStoreReadersCore<S extends VerifiedReadAccess>(
           account_id: r.account_id,
           source: r.source,
           kind: r.kind,
-          title: r.title,
+          title: dmFallbackTitles.get(r.conversation_id) ?? r.title,
           parent_conversation_id: r.parent_conversation_id,
           last_item_at: r.last_item_at,
           item_count: r.item_count,

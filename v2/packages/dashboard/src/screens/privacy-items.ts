@@ -1,6 +1,6 @@
 // Privacy > Your items tab (browse/search items and adjust privacy inline).
 
-import { LEVEL_PRIVATE, LEVEL_SECURE } from '@olympus/memory-core';
+import { LEVEL_PRIVATE, LEVEL_SECURE, type TierSource } from '@olympus/memory-core';
 import {
   escapeHtml,
   formatCount,
@@ -22,20 +22,44 @@ export interface PrivacyItemRow {
   readonly media_kind: string;
   readonly timestamp: number;
   readonly secure: boolean;
+  readonly tier_source?: TierSource;
   readonly preview?: string | null;
   readonly snippet?: string | null;
+}
+
+function formatTierSourceLabel(source: TierSource | undefined): string | null {
+  switch (source) {
+    case 'pending':
+      return 'Waiting to sort';
+    case 'owner_rule':
+      return 'By rule';
+    case 'judge':
+      return 'By judge';
+    case 'manual':
+      return 'Set manually';
+    case 'secret_screen':
+      return 'Secret screen';
+    default:
+      return null;
+  }
 }
 
 const MAX_SNIPPET_CHARS = 140; // number-ok: concise preview length
 const MAX_HEADLINE_PREVIEW_CHARS = 96; // number-ok: concise message headline length
 
 function renderItemPrivacySelect(item: PrivacyItemRow, rule?: OwnerRule): string {
+  const defaultLabel =
+    item.tier_source === 'pending' && item.secure
+      ? 'Waiting to sort (Confidential)'
+      : item.secure
+        ? 'Auto (Confidential)'
+        : 'Auto (Internal)';
   return renderPrivacySelect({
     targetKind: 'item',
     targetId: item.item_id,
     currentRule: rule,
     ariaLabel: 'Privacy level for item',
-    defaultLabel: item.secure ? 'Auto (Confidential)' : 'Auto (Internal)',
+    defaultLabel,
   });
 }
 
@@ -204,16 +228,26 @@ export function renderPrivacyItemsTab(input: {
                       : 'Internal';
               const newest = entry.items[0]!;
               const latestPreview = cleanSnippet(newest.preview, MAX_SNIPPET_CHARS);
+              const pendingCount = entry.items.filter((it) => it.tier_source === 'pending').length;
+              const burstMeta = [
+                formatSourceTitle(entry.source),
+                formatDateTime(newest.timestamp),
+                ...(pendingCount > 0 ? [`${formatCount(pendingCount)} waiting to sort`] : []),
+              ].join(' · ');
               const innerRows = entry.items
                 .map((it) => {
                   const rule = input.itemRules.get(it.item_id);
                   const msgPreview =
                     cleanSnippet(it.preview, MAX_SNIPPET_CHARS) || `(${it.media_kind} message)`;
                   const who = it.sender_name ? `${it.sender_name}: ` : '';
+                  const reasonLabel = formatTierSourceLabel(it.tier_source);
+                  const msgMeta = reasonLabel
+                    ? `${formatDateTime(it.timestamp)} · ${reasonLabel}`
+                    : formatDateTime(it.timestamp);
                   return `<div class="chatburst-item">
                     <div class="chatburst-text">
                       <a class="rowlink" href="/items/${encodeURIComponent(it.item_id)}/exact">${escapeHtml(who + msgPreview)}</a>
-                      <div class="chatburst-meta">${formatDateTime(it.timestamp)}</div>
+                      <div class="chatburst-meta">${escapeHtml(msgMeta)}</div>
                     </div>
                     <div class="sact">
                       ${renderItemPrivacySelect(it, rule)}
@@ -229,7 +263,7 @@ export function renderPrivacyItemsTab(input: {
                     <span>${escapeHtml(entry.conversation_title)}</span>
                     <span class="sublabel">${formatCount(entry.items.length)} messages</span>
                   </div>
-                  <div class="sline">${escapeHtml(formatSourceTitle(entry.source))} · ${formatDateTime(newest.timestamp)}</div>
+                  <div class="sline">${escapeHtml(burstMeta)}</div>
                   ${latestPreview ? `<div class="itemsnip">${escapeHtml(latestPreview)}</div>` : ''}
                 </div>
                 <div class="sact">
@@ -253,6 +287,8 @@ export function renderPrivacyItemsTab(input: {
               metaParts.push(it.conversation_title.trim());
             }
             if (it.sender_name?.trim()) metaParts.push(it.sender_name.trim());
+            const reasonLabel = formatTierSourceLabel(it.tier_source);
+            if (reasonLabel) metaParts.push(reasonLabel);
             metaParts.push(formatDateTime(it.timestamp));
             const rawSnip = input.activeQuery ? it.snippet : it.title?.trim() ? it.preview : '';
             const cleanSnip = cleanSnippet(rawSnip, MAX_SNIPPET_CHARS);

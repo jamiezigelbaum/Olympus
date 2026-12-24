@@ -1,5 +1,5 @@
-import { existsSync, statSync } from 'node:fs';
-import { dirname, isAbsolute } from 'node:path';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
 import {
   LEVEL_SECRET,
   type ExtractStatus,
@@ -73,6 +73,7 @@ import {
 import {
   V1_BATCH_MAX_BYTES,
   assertAbsolutePath,
+  assertAllowedV1Path,
   prepareV1WorkDir,
   resolveV1PathInRoots,
   resolveV1RootSet,
@@ -277,6 +278,95 @@ function flushBuf(
   return out;
 }
 
+const RAW_JID_RE = /@(?:s\.whatsapp\.net|lid|g\.us|c\.us|broadcast|newsletter)$/i;
+const RAW_PHONE_RE = /^\+?\d[\d\s\-()]{5,}$/;
+const ATTACHMENT_FILENAME_RE =
+  /^(?:(?:IMG|VID|AUD|PTT|DOC|WA)[-_][A-Za-z0-9_-]+|[^\n/\\]{1,180}\.(?:jpe?g|png|gif|webp|heic|heif|bmp|tiff?|mp4|mov|m4v|avi|mkv|webm|mp3|m4a|ogg|opus|wav|aac|flac|pdf|docx?|xlsx?|pptx?|csv|txt|rtf|zip|tar|gz|7z|vcf|ics))$/i;
+
+function isFallbackConvTitle(title: string | null | undefined, convId: string): boolean {
+  const s = typeof title === 'string' ? title.trim() : '';
+  if (!s || s === convId) return true;
+  return RAW_JID_RE.test(s) || RAW_PHONE_RE.test(s) || ATTACHMENT_FILENAME_RE.test(s);
+}
+
+function loadV1WhatsAppGroupNames(
+  dataDir: string,
+  ctx: V1ReadContext,
+  extraDirs: {
+    readonly whatsappStateDir: string | null;
+    readonly whatsappLegacyDirs: readonly string[];
+  },
+): ReadonlyMap<string, string> {
+  const names = new Map<string, string>();
+  const candidateDirs = [
+    join(dataDir, 'whatsapp-live'),
+    ...(extraDirs.whatsappStateDir ? [extraDirs.whatsappStateDir] : []),
+    ...extraDirs.whatsappLegacyDirs,
+  ];
+  for (const dir of candidateDirs) {
+    const file = join(dir, 'group-names.json');
+    if (!existsSync(file)) continue;
+    try {
+      const checked = assertAllowedV1Path(file, ctx);
+      const raw = JSON.parse(readFileSync(checked, 'utf8')) as {
+        readonly groups?: Record<string, unknown>;
+      };
+      const groups = raw?.groups;
+      if (!groups || typeof groups !== 'object' || Array.isArray(groups)) continue;
+      for (const [jid, val] of Object.entries(groups)) {
+        if (typeof val !== 'string') continue;
+        const clean = val.trim();
+        const key = jid.trim().toLowerCase();
+        if (key && clean && !RAW_JID_RE.test(clean) && !names.has(key)) {
+          names.set(key, clean);
+        }
+      }
+    } catch {
+      // Best-effort: skip unreadable or out-of-root snapshots.
+    }
+  }
+  return names;
+}
+
+function resolveV1ConversationTitle(params: {
+  readonly conv: string;
+  readonly convKind: NormalizedConversation['kind'];
+  readonly provider: string;
+  readonly itemTitle: string | null;
+  readonly mediaKind: MediaKind;
+  readonly senderLabel: string | null;
+  readonly senderIsOwner: number | null;
+  readonly whatsappGroupNames: ReadonlyMap<string, string>;
+}): string {
+  const { conv, convKind, provider, itemTitle, mediaKind, senderLabel, senderIsOwner } = params;
+  const cleanItemTitle = itemTitle?.trim() || '';
+  const itemTitleUsable =
+    Boolean(cleanItemTitle) &&
+    !RAW_JID_RE.test(cleanItemTitle) &&
+    !(mediaKind !== 'text' && ATTACHMENT_FILENAME_RE.test(cleanItemTitle)) &&
+    !ATTACHMENT_FILENAME_RE.test(cleanItemTitle);
+  const cleanSender = senderIsOwner !== 1 ? senderLabel?.trim() || '' : '';
+  const senderUsable = Boolean(cleanSender) && !RAW_JID_RE.test(cleanSender);
+
+  if (provider === 'whatsapp') {
+    if (convKind === 'group') {
+      const mapped = params.whatsappGroupNames.get(conv.trim().toLowerCase());
+      if (mapped) return mapped;
+      return itemTitleUsable ? cleanItemTitle : '';
+    }
+    if (convKind === 'dm') {
+      if (senderUsable) return cleanSender;
+      if (itemTitleUsable) return cleanItemTitle;
+      return '';
+    }
+  }
+  if (convKind === 'dm' && !itemTitleUsable && senderUsable) {
+    return cleanSender;
+  }
+  if (itemTitleUsable) return cleanItemTitle;
+  return itemTitle ?? conv;
+}
+
 function* readTierSetBatches(
   set: V1TierSet,
   appliedSettings: readonly V1AppliedSettingsEntry[],
@@ -286,6 +376,7 @@ function* readTierSetBatches(
     carryVectors: boolean;
     batchSize: number;
     ctx: V1ReadContext;
+    whatsappGroupNames: ReadonlyMap<string, string>;
   },
 ): Generator<MigratedSourceBatch, void, void> {
   const xFolderReader = openV1XFolderReader(set.reconcileDbPath, opts.ctx);
@@ -429,6 +520,8 @@ function* readTierSetBatches(
         const parentExternalId = r.parent_local_item_id
           ? loaded.lookupParentExternalId(r.provider, r.account_scope, r.parent_local_item_id)
           : null;
+        const mediaKind = inferV2MediaKind(r.mime_type, set.spec, set.family);
+        const convKind = conv ? inferConvKind(conv, set.spec.defaultConversationKind) : null;
         return {
           item: {
             part,
@@ -436,7 +529,7 @@ function* readTierSetBatches(
             ...(parentExternalId ? { parent_external_id: parentExternalId } : {}),
             conversation_external_id: conv || null,
             ...(outIds.length ? { folder_external_ids: outIds } : {}),
-            media_kind: inferV2MediaKind(r.mime_type, set.spec, set.family),
+            media_kind: mediaKind,
             title: r.title,
             sender: buildSenderFact(r.sender_id, r.sender_label, r.sender_is_owner),
             canonical_url: locator,
@@ -458,8 +551,17 @@ function* readTierSetBatches(
           conv: conv
             ? ({
                 external_id: conv,
-                kind: inferConvKind(conv, set.spec.defaultConversationKind),
-                title: r.title ?? conv,
+                kind: convKind!,
+                title: resolveV1ConversationTitle({
+                  conv,
+                  convKind: convKind!,
+                  provider,
+                  itemTitle: r.title,
+                  mediaKind,
+                  senderLabel: r.sender_label,
+                  senderIsOwner: r.sender_is_owner,
+                  whatsappGroupNames: opts.whatsappGroupNames,
+                }),
               } as NormalizedConversation)
             : null,
         };
@@ -554,8 +656,16 @@ function* readTierSetBatches(
       buf.bytes += itemBytes + metaBytes();
       for (const f of emitted.folders)
         if (!buf.folders.has(f.external_id)) buf.folders.set(f.external_id, f);
-      if (emitted.conv && !buf.convs.has(emitted.conv.external_id))
-        buf.convs.set(emitted.conv.external_id, emitted.conv);
+      if (emitted.conv) {
+        const prevConv = buf.convs.get(emitted.conv.external_id);
+        if (
+          !prevConv ||
+          (isFallbackConvTitle(prevConv.title, prevConv.external_id) &&
+            !isFallbackConvTitle(emitted.conv.title, emitted.conv.external_id))
+        ) {
+          buf.convs.set(emitted.conv.external_id, emitted.conv);
+        }
+      }
       buf.items.push(emitted.item);
       buf.settlements.push(settlement);
     }
@@ -663,11 +773,16 @@ export function createV1Reader(deps: V1ReaderDeps): V1Reader {
     };
     function* batches(): Generator<MigratedSourceBatch, void, void> {
       const extractionReader = openV1ExtractionReader(activeRoots, ctx);
+      const whatsappGroupNames = loadV1WhatsAppGroupNames(primaryRoot, ctx, {
+        whatsappStateDir,
+        whatsappLegacyDirs,
+      });
       try {
         const bOpts = {
           carryVectors: options.carryVectors === true,
           batchSize,
           ctx,
+          whatsappGroupNames,
         };
         for (const set of tierSets)
           yield* readTierSetBatches(set, settings.appliedEntries, extractionReader, report, bOpts);

@@ -29,6 +29,7 @@ import {
   resolveNameCandidates,
   resolveNamingForm,
   resolveOmittedReason,
+  summarizeWithheldBySource,
   throwIfAborted,
 } from './shared.ts';
 
@@ -183,6 +184,7 @@ async function executeList(
       ...(omittedReason ? { omitted_reason: omittedReason } : {}),
     };
   });
+  const withheldBySource = summarizeWithheldBySource(items);
   return attachFreshness(
     {
       kind,
@@ -190,6 +192,7 @@ async function executeList(
       total_matching: page.total_matching,
       next_cursor: page.next_cursor,
       omitted_secure_count: page.omitted_secure_count,
+      ...(withheldBySource ? { withheld_by_source: withheldBySource } : {}),
     },
     prep.freshness,
   );

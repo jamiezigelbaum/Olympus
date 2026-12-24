@@ -96,6 +96,7 @@ export interface ComposeEngineOptions {
   readonly dashboardBaseUrl?: string;
   readonly keyBackend?: 'auto' | 'keyring' | 'systemd-cred' | 'key-file';
   readonly homeDir?: string;
+  readonly isHeadlessSession?: boolean;
   readonly installBinDir?: string;
   readonly searchPath?: readonly string[];
   readonly connectors?: readonly Connector[];
@@ -994,6 +995,7 @@ export async function startComposedEngine(options: ComposeEngineOptions): Promis
     port: options.port,
     dashboardBaseUrl: options.dashboardBaseUrl ?? `http://${options.host}:${options.port}`,
     homeDir: options.homeDir,
+    isHeadlessSession: options.isHeadlessSession,
     holdDataFolder: options.holdDataFolder ?? holdDataFolder,
     installSignalHandlers: options.installSignalHandlers,
     onSignalStop: options.onSignalStop,
@@ -1057,6 +1059,7 @@ if (import.meta.main) {
     ...(dashboardBaseUrl ? { dashboardBaseUrl } : {}),
     ...(keyBackend ? { keyBackend } : {}),
     homeDir: home,
+    isHeadlessSession: Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY),
     searchPath,
     diagnosticLog,
     installSignalHandlers: true,
