@@ -128,10 +128,6 @@ export function readJudgeReply(
     if (!isJudgeTierWord(tier)) continue;
     const rawLevel = JUDGE_TIER_WORDS[tier];
 
-    if (typeof entry.category !== 'string') continue;
-    const category = resolveJudgeCategory(entry.category, rawLevel);
-    if (!category) continue;
-
     if (!isUnitConfidence(entry.confidence)) continue;
 
     let ownRecord: boolean;
@@ -153,6 +149,10 @@ export function readJudgeReply(
     if (rawLevel === LEVEL_PRIVATE && !ownRecord && secureKind !== 'none') continue;
 
     const level = recordRequiresSecure(ownRecord, secureKind) ? LEVEL_SECURE : rawLevel;
+    if (typeof entry.category !== 'string') continue;
+    const category = resolveJudgeCategory(entry.category, level);
+    if (!category) continue;
+
     verdicts.set(i, { index: i, level, category, confidence: entry.confidence });
   }
 

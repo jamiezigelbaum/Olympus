@@ -68,11 +68,16 @@ const STALE_ACCOUNT_STATUSES: readonly AccountStatus[] = [
 ];
 const STALE_ACCOUNT_STATUS_SQL = `a.status IN (${placeholders(STALE_ACCOUNT_STATUSES.length)})`;
 
+type CoverageIndexMode = 'all' | 'source_judge' | 'none';
+
+const FTS_TOP_PROBE_MIN = 1024; // number-ok: bounded FTS5 BM25 pre-rank probe cap (<= STORE_PAGE_ROWS)
+
 function readCoverageStats(
   db: SqliteDatabase,
   limits: Limits,
   itemSel: BuiltFilter,
   accountSel: BuiltFilter | 'selected_items',
+  covIdxMode: CoverageIndexMode,
 ): StoreCoverageStats {
   const w = ["i.status = 'live'", `i.tier != ${LEVEL_SECRET}`, ...itemSel.clauses].join(' AND ');
   const p: SqlParam[] = [...itemSel.params];
@@ -94,19 +99,39 @@ function readCoverageStats(
       for (const r of rows) searchedSources.push(r.source);
     },
   );
-  const countWhere = (extra: string, tag: string): number =>
-    Number(
+  const countWhere = (extra: string, tag: string, indexName?: string): number => {
+    const idxClause = indexName ? ` INDEXED BY ${indexName}` : '';
+    return Number(
       db
-        .prepare(`SELECT COUNT(*) AS cnt FROM items i WHERE ${w} AND ${extra}`, tag)
+        .prepare(`SELECT COUNT(*) AS cnt FROM items i${idxClause} WHERE ${w} AND ${extra}`, tag)
         .get<{ cnt: number }>(...p)?.cnt ?? 0,
     );
-  const pe = countWhere("i.extract_status = 'pending'", 'read_cov_pe');
+  };
+  const usePartial = covIdxMode !== 'none';
+  const pe = countWhere(
+    "i.extract_status = 'pending'",
+    'read_cov_pe',
+    usePartial ? 'idx_items_pending_extract' : undefined,
+  );
   const pj = countWhere(
     "i.extract_status = 'ready' AND i.tier_source = 'pending' AND i.screened_hash = i.body_hash",
     'read_cov_pj',
+    covIdxMode === 'source_judge'
+      ? 'idx_items_judge_source_lane'
+      : covIdxMode === 'all'
+        ? 'idx_items_pending_judge'
+        : undefined,
   );
-  const un = countWhere("i.extract_status = 'failed'", 'read_cov_un');
-  const pt = countWhere('i.extract_partial = 1', 'read_cov_pt');
+  const un = countWhere(
+    "i.extract_status = 'failed'",
+    'read_cov_un',
+    usePartial ? 'idx_items_failed_extract' : undefined,
+  );
+  const pt = countWhere(
+    'i.extract_partial = 1',
+    'read_cov_pt',
+    usePartial ? 'idx_items_partial_extract' : undefined,
+  );
   const parked = db
     .prepare(
       `SELECT COUNT(*) AS cnt FROM work_failures wf CROSS JOIN items i ON i.id = wf.item_id WHERE wf.parked = 1 AND ${w}`,
@@ -317,36 +342,115 @@ function createStoreSearchReadersCore<S extends VerifiedReadAccess>(
         sort === 'newest'
           ? 'ORDER BY r.sort_ts DESC, r.chunk_id DESC'
           : 'ORDER BY r.bm25_score ASC, r.chunk_id ASC';
-      const rows = db
-        .prepare(
-          `WITH scored AS (
-             SELECT c.item_id, c.id AS chunk_id, bm25(chunks_fts) AS bm25_score,
-               COALESCE(i.authored_at, i.saved_at) AS sort_ts, c.start_char, c.end_char
-             FROM chunks_fts
-             JOIN chunks c ON c.rowid = chunks_fts.rowid
-             JOIN items i ON i.id = c.item_id
-             WHERE ${inC.join(' AND ')}
-           ),
-           ranked AS MATERIALIZED (
-             SELECT * FROM scored ${outW} ${ord} LIMIT ?
-           )
-           SELECT r.item_id, r.chunk_id, r.bm25_score, r.sort_ts, r.start_char, r.end_char,
-             cel.protected_members_json, ${textCols}
-           FROM ranked r
-           JOIN chunks c ON c.id = r.chunk_id
-           JOIN chunk_effective_levels cel ON cel.chunk_id = r.chunk_id
-           WHERE cel.is_live = 1 AND cel.effective_tier != ?
-           ${outerOrd}`,
-          meta ? 'read_fts_meta' : 'read_fts',
-        )
-        .all<Record<string, unknown>>(
-          limit + 1,
-          ...inP,
-          ...outP,
-          limit + 1,
-          ...outerTextP,
-          LEVEL_SECRET,
+      const fastRows = (() => {
+        if (sort !== 'relevance' || query.cursor || b.clauses.length > 0) return null;
+        const probeLimit = Math.min(
+          limits.STORE_PAGE_ROWS,
+          Math.max((limit + 1) * 4, FTS_TOP_PROBE_MIN),
         );
+        const cand = db
+          .prepare(
+            `WITH top_fts AS MATERIALIZED (
+               SELECT rowid, bm25(chunks_fts) AS bm25_score
+               FROM chunks_fts
+               WHERE chunks_fts MATCH ?
+               ORDER BY bm25_score ASC, rowid ASC
+               LIMIT ?
+             ),
+             probe_meta AS MATERIALIZED (
+               SELECT COUNT(*) AS probe_cnt, MAX(bm25_score) AS max_probe_bm25 FROM top_fts
+             ),
+             scored AS (
+               SELECT c.item_id, c.id AS chunk_id, t.bm25_score,
+                 COALESCE(i.authored_at, i.saved_at) AS sort_ts, c.start_char, c.end_char
+               FROM top_fts t
+               CROSS JOIN chunks c ON c.rowid = t.rowid
+               CROSS JOIN items i ON i.id = c.item_id
+               WHERE i.status = 'live' AND i.tier != ?
+                 AND (c.last_item_id IS NULL OR (
+                   EXISTS (SELECT 1 FROM chunk_members cm WHERE cm.chunk_id = c.id)
+                   AND NOT EXISTS (
+                     SELECT 1 FROM chunk_members cm
+                     JOIN items m ON m.id = cm.item_id
+                     WHERE cm.chunk_id = c.id AND (m.status != 'live' OR m.tier = ?)
+                   )
+                 ))
+             ),
+             ranked AS MATERIALIZED (
+               SELECT * FROM scored ORDER BY bm25_score ASC, chunk_id ASC LIMIT ?
+             )
+             SELECT r.item_id, r.chunk_id, r.bm25_score, r.sort_ts, r.start_char, r.end_char,
+               cel.protected_members_json, ${textCols},
+               pm.probe_cnt AS _probe_cnt, pm.max_probe_bm25 AS _max_probe_bm25
+             FROM ranked r
+             CROSS JOIN probe_meta pm
+             JOIN chunks c ON c.id = r.chunk_id
+             JOIN chunk_effective_levels cel ON cel.chunk_id = r.chunk_id
+             WHERE cel.is_live = 1 AND cel.effective_tier != ?
+             ORDER BY r.bm25_score ASC, r.chunk_id ASC`,
+            meta ? 'read_fts_top_meta' : 'read_fts_top',
+          )
+          .all<Record<string, unknown>>(
+            limit + 1,
+            ftsExpr,
+            probeLimit,
+            LEVEL_SECRET,
+            LEVEL_SECRET,
+            limit + 1,
+            ...outerTextP,
+            LEVEL_SECRET,
+          );
+        if (cand.length > 0) {
+          const probeCnt = Number(cand[0]!._probe_cnt);
+          const maxProbeBm25 = Number(cand[0]!._max_probe_bm25);
+          if (
+            probeCnt < probeLimit ||
+            (cand.length > limit && Number(cand[limit]!.bm25_score) < maxProbeBm25)
+          ) {
+            return cand;
+          }
+          return null;
+        }
+        const anyMatch = db
+          .prepare(
+            'SELECT 1 AS hit FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT 1',
+            'read_fts_any',
+          )
+          .get<{ hit: number }>(ftsExpr);
+        return anyMatch ? null : [];
+      })();
+      const rows =
+        fastRows ??
+        db
+          .prepare(
+            `WITH scored AS (
+               SELECT c.item_id, c.id AS chunk_id, bm25(chunks_fts) AS bm25_score,
+                 COALESCE(i.authored_at, i.saved_at) AS sort_ts, c.start_char, c.end_char
+               FROM chunks_fts
+               JOIN chunks c ON c.rowid = chunks_fts.rowid
+               JOIN items i ON i.id = c.item_id
+               WHERE ${inC.join(' AND ')}
+             ),
+             ranked AS MATERIALIZED (
+               SELECT * FROM scored ${outW} ${ord} LIMIT ?
+             )
+             SELECT r.item_id, r.chunk_id, r.bm25_score, r.sort_ts, r.start_char, r.end_char,
+               cel.protected_members_json, ${textCols}
+             FROM ranked r
+             JOIN chunks c ON c.id = r.chunk_id
+             JOIN chunk_effective_levels cel ON cel.chunk_id = r.chunk_id
+             WHERE cel.is_live = 1 AND cel.effective_tier != ?
+             ${outerOrd}`,
+            meta ? 'read_fts_meta' : 'read_fts',
+          )
+          .all<Record<string, unknown>>(
+            limit + 1,
+            ...inP,
+            ...outP,
+            limit + 1,
+            ...outerTextP,
+            LEVEL_SECRET,
+          );
 
       const hasMore = rows.length > limit;
       const slice = hasMore ? rows.slice(0, limit) : rows;
@@ -982,11 +1086,18 @@ function createStoreSearchReadersCore<S extends VerifiedReadAccess>(
 
     async getCoverageStats(scope: S, filter?: ItemFilter): Promise<StoreCoverageStats> {
       verifyScope(scope);
+      const covIdxMode: CoverageIndexMode =
+        filter?.conversation_id !== undefined || filter?.parent_item_id !== undefined
+          ? 'none'
+          : typeof filter?.source === 'string'
+            ? 'source_judge'
+            : 'all';
       return readCoverageStats(
         db,
         limits,
         buildItemFilterSql(filter, 'i'),
         buildAccountReachFilterSql(filter, 'a'),
+        covIdxMode,
       );
     },
 
@@ -1001,7 +1112,7 @@ function createStoreSearchReadersCore<S extends VerifiedReadAccess>(
         uniq.length === 0
           ? { clauses: ['1 = 0'], params: [] }
           : { clauses: [`i.id IN (${placeholders(uniq.length)})`], params: uniq };
-      return readCoverageStats(db, limits, itemSel, 'selected_items');
+      return readCoverageStats(db, limits, itemSel, 'selected_items', 'none');
     },
   };
 }

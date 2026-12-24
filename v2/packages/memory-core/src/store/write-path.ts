@@ -346,7 +346,7 @@ function writeItemContent(
       .prepare(
         `${ITEM_SUBTREE_CTE}
          SELECT i.id FROM item_sub d
-         JOIN items i ON i.id = d.id
+         CROSS JOIN items i ON i.id = d.id
          WHERE i.id != ? AND i.status = 'live'`,
         'write_delete_descendants',
       )

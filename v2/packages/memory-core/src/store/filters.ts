@@ -282,7 +282,7 @@ function buildContainerFilterSql(
   if (filter.top_level_only === true) {
     clauses.push(
       target === 'item'
-        ? `${alias}.parent_item_id IS NULL`
+        ? `+${alias}.parent_item_id IS NULL`
         : `EXISTS (SELECT 1 FROM items pi WHERE pi.account_id = ${alias}.id AND pi.status = 'live' AND pi.tier != ? AND pi.parent_item_id IS NULL)`,
     );
     if (target === 'account') params.push(LEVEL_SECRET);

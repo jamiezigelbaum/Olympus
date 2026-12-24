@@ -6,6 +6,7 @@ import {
   LEVEL_SECURE,
   createElevatedReadScope,
   createPrivateReadScope,
+  readJudgeReply,
   secureUnitKey,
 } from '../../src/index.ts';
 import { createSecretScreen } from '../../src/secrets/index.ts';
@@ -293,5 +294,219 @@ describe('list and FTS performance & privacy invariants (migration 0014)', () =>
         await store.close();
       }
     });
+  });
+
+  test('avoids full-table scans on top_level_only lists, delete descendants, and coverage stats', async () => {
+    await withTempDir('olympus-sql-plans-', async (dir) => {
+      const store = await openStore(dir, {
+        limits: DEFAULT_LIMITS,
+        secretScreen: createSecretScreen(),
+      });
+      try {
+        const acct = await store.upsertAccount({
+          source: 'mail-src',
+          part: 'default',
+          external_account_id: 'ext-1',
+          display_name: 'Mail',
+          status: 'active',
+        });
+        const conv = await store.upsertConversation({
+          id: 'conv-plan',
+          account_id: acct.id,
+          external_id: 'thread-1',
+          kind: 'thread',
+          title: 'Thread 1',
+        });
+        const parent = await store.upsertItem({
+          account_id: acct.id,
+          source: 'mail-src',
+          part: 'default',
+          external_id: 'parent-1',
+          conversation_id: conv.id,
+          media_kind: 'email',
+          body_text: 'parent email body',
+          authored_at: 1_700_000_001_000,
+          saved_at: 1_700_000_001_000,
+          extract_status: 'ready',
+        });
+        const child = await store.upsertItem({
+          account_id: acct.id,
+          source: 'mail-src',
+          part: 'default',
+          external_id: 'child-1',
+          parent_item_id: parent.item_id,
+          conversation_id: conv.id,
+          media_kind: 'document',
+          authored_at: 1_700_000_002_000,
+          saved_at: 1_700_000_002_000,
+          extract_status: 'pending',
+        });
+        const failed = await store.upsertItem({
+          account_id: acct.id,
+          source: 'mail-src',
+          part: 'default',
+          external_id: 'failed-1',
+          media_kind: 'image',
+          authored_at: 1_700_000_003_000,
+          saved_at: 1_700_000_003_000,
+          extract_status: 'failed',
+          extract_error: 'invalid_media',
+        });
+        const partial = await store.upsertItem({
+          account_id: acct.id,
+          source: 'mail-src',
+          part: 'default',
+          external_id: 'partial-1',
+          media_kind: 'document',
+          body_text: 'partial text',
+          authored_at: 1_700_000_004_000,
+          saved_at: 1_700_000_004_000,
+          extract_status: 'ready',
+          extract_partial: true,
+        });
+
+        const priv = createPrivateReadScope('test');
+        const topOnly = await store.listItems(priv, {
+          filter: { top_level_only: true },
+          sort: 'newest_authored',
+          limit: 10,
+        });
+        expect(topOnly.items.map((it) => it.id)).not.toContain(child.item_id);
+        expect(topOnly.items.length).toBe(3);
+
+        // Coverage stats across unfiltered, source-filtered, conversation-filtered, and item-scoped calls.
+        const covAll = await store.getCoverageStats(priv);
+        expect(covAll.pending_extract_count).toBe(1);
+        expect(covAll.pending_judge_count).toBe(2);
+        expect(covAll.unreadable_count).toBe(1);
+        expect(covAll.partial_extract_count).toBe(1);
+
+        const covSrc = await store.getCoverageStats(priv, { source: 'mail-src' });
+        expect(covSrc.pending_extract_count).toBe(1);
+        expect(covSrc.pending_judge_count).toBe(2);
+        expect(covSrc.unreadable_count).toBe(1);
+        expect(covSrc.partial_extract_count).toBe(1);
+
+        const covConv = await store.getCoverageStats(priv, { conversation_id: conv.id });
+        expect(covConv.pending_extract_count).toBe(1);
+        expect(covConv.pending_judge_count).toBe(1);
+        expect(covConv.unreadable_count).toBe(0);
+
+        const covItems = await store.getCoverageStatsForItems(priv, [
+          failed.item_id,
+          partial.item_id,
+        ]);
+        expect(covItems.unreadable_count).toBe(1);
+        expect(covItems.partial_extract_count).toBe(1);
+
+        // Deleting parent cascades to live descendant cleanly.
+        await store.upsertItem({
+          account_id: acct.id,
+          source: 'mail-src',
+          part: 'default',
+          external_id: 'parent-1',
+          media_kind: 'email',
+          status: 'deleted',
+        });
+        expect(await store.getItem(priv, child.item_id)).toBeNull();
+      } finally {
+        await store.close();
+      }
+
+      const raw = await openDatabase(join(dir, 'olympus.db'), {
+        limits: DEFAULT_LIMITS,
+        readonly: true,
+      });
+      try {
+        // top_level_only must suppress idx_items_parent_fk so ORDER BY uses the dated partial index.
+        const topPlan = raw
+          .prepare(
+            `EXPLAIN QUERY PLAN
+             SELECT i.id FROM items i
+             WHERE i.status = 'live' AND i.tier != 30 AND +i.parent_item_id IS NULL
+             ORDER BY (i.authored_at IS NULL) ASC, COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC
+             LIMIT 21`,
+          )
+          .all<{ detail: string }>(20);
+        expect(topPlan.some((r) => r.detail.includes('idx_items_live_authored_dated'))).toBe(true);
+        expect(topPlan.some((r) => r.detail.includes('idx_items_parent_fk'))).toBe(false);
+        expect(topPlan.some((r) => r.detail.includes('TEMP B-TREE'))).toBe(false);
+
+        // write_delete_descendants must drive from item_sub (CROSS JOIN) rather than scanning items.
+        const delPlan = raw
+          .prepare(
+            `EXPLAIN QUERY PLAN
+             WITH RECURSIVE item_sub(id) AS (
+               SELECT id FROM items WHERE id = 'x'
+               UNION
+               SELECT i.id FROM items i JOIN item_sub s ON i.parent_item_id = s.id
+             )
+             SELECT i.id FROM item_sub d
+             CROSS JOIN items i ON i.id = d.id
+             WHERE i.id != 'x' AND i.status = 'live'`,
+          )
+          .all<{ detail: string }>(20);
+        expect(delPlan.some((r) => r.detail.includes('SCAN i'))).toBe(false);
+        expect(
+          delPlan.some((r) => r.detail.includes('SEARCH i USING INDEX sqlite_autoindex_items_1')),
+        ).toBe(true);
+
+        // Coverage counts use dedicated partial indexes rather than full-table scans.
+        const covPePlan = raw
+          .prepare(
+            `EXPLAIN QUERY PLAN
+             SELECT COUNT(*) FROM items i INDEXED BY idx_items_pending_extract
+             WHERE i.status = 'live' AND i.tier != 30 AND i.extract_status = 'pending'`,
+          )
+          .all<{ detail: string }>(20);
+        expect(covPePlan.some((r) => r.detail.includes('idx_items_pending_extract'))).toBe(true);
+      } finally {
+        raw.close();
+      }
+    });
+  });
+
+  test('readJudgeReply evaluates effective Secure level before category normalization and preserves P19a fail-closed', () => {
+    // ownRecord=true + secureKind='legal' forces LEVEL_SECURE even if tier says "private";
+    // unlisted category normalizes to "other" under Secure rather than dropping the verdict.
+    const forcedSecure = readJudgeReply(
+      JSON.stringify({
+        verdicts: [
+          {
+            i: 1,
+            category: 'property',
+            ownRecord: true,
+            secureKind: 'legal',
+            confidence: 0.85,
+            tier: 'private',
+          },
+        ],
+      }),
+      new Set([1]),
+    );
+    expect(forcedSecure.get(1)).toEqual({
+      index: 1,
+      level: LEVEL_SECURE,
+      category: 'other',
+      confidence: 0.85,
+    });
+
+    // Unlisted category on an effective LEVEL_PRIVATE verdict still fails closed (no verdict).
+    const rejectedPrivate = readJudgeReply(
+      JSON.stringify({
+        verdicts: [
+          {
+            i: 1,
+            category: 'property',
+            ownRecord: false,
+            secureKind: 'none',
+            confidence: 0.72,
+            tier: 'private',
+          },
+        ],
+      }),
+      new Set([1]),
+    );
+    expect(rejectedPrivate.size).toBe(0);
   });
 });

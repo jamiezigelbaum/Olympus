@@ -334,3 +334,53 @@ test('reconcileIngestion promotes names_only skips when a subfolder is overridde
       await store.close();
     }
   }));
+
+test('getIngestionAudit treats encrypted_pdf and migrated_unextracted with original as explained skips', () =>
+  withTempDir('olympus-ing-skip-reasons-', async (dataDir) => {
+    const scope = createElevatedReadScope({
+      maxLevel: LEVEL_SECURE,
+      callerId: 'test-skip-reasons',
+      reason: 'verify-terminal-skip-reasons',
+    });
+    const store = await openStore(dataDir, {
+      limits: DEFAULT_LIMITS,
+      secretScreen: createSecretScreen(),
+    });
+    try {
+      const acct = await store.upsertAccount({
+        source: 'cloud-files',
+        part: 'files',
+        external_account_id: 'acct-1',
+        display_name: 'Cloud Files',
+      });
+      const encPdf = await store.upsertItem({
+        account_id: acct.id,
+        source: acct.source,
+        part: acct.part,
+        external_id: 'enc-pdf-1',
+        media_kind: 'document',
+        title: 'locked.pdf',
+        extract_status: 'skipped',
+        extract_error: 'encrypted_pdf',
+        original: { kind: 'local', mime_type: 'application/pdf', size_bytes: 2048 },
+      });
+      const migSkip = await store.upsertItem({
+        account_id: acct.id,
+        source: acct.source,
+        part: acct.part,
+        external_id: 'mig-1',
+        media_kind: 'text',
+        extract_status: 'skipped',
+        extract_error: 'migrated_unextracted',
+        original: { kind: 'local', mime_type: 'image/jpeg', size_bytes: 1024 },
+      });
+      assert.ok(encPdf.item_id);
+      assert.ok(migSkip.item_id);
+
+      const audit = await store.getIngestionAudit!(scope);
+      assert.equal(audit.skipped_with_original_unexplained_count, 0);
+      assert.equal(audit.silent_skip_count, 0);
+    } finally {
+      await store.close();
+    }
+  }));
