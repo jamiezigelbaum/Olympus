@@ -73,7 +73,7 @@ if [[ "${SKIP_SIGNING:-0}" == "1" ]]; then
 fi
 
 echo "==> Signing with corporate identity: ${SIGN_IDENTITY}"
-codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${APP_DIR}"
+codesign --force --options runtime --timestamp --entitlements "${SCRIPT_DIR}/entitlements.plist" --sign "${SIGN_IDENTITY}" "${APP_DIR}"
 
 echo "==> Verifying signature..."
 codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
