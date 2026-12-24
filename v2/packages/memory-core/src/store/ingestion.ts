@@ -22,13 +22,12 @@ import {
   type WorkFailureCode,
   type WorkStage,
 } from '../types.ts';
-import { backfillFallbackDmTitles } from './conversations.ts';
 import { walkKeysetPages, type SqliteDatabase } from './driver.ts';
 import { placeholders } from './filters.ts';
 import { parseItemOriginal, parseJsonObject } from './helpers.ts';
 import { runWriteTx } from './write-path.ts';
 
-export const INGESTION_RECONCILER_VERSION = 7;
+export const INGESTION_RECONCILER_VERSION = 6;
 const MAX_AUTO_REQUEUE_PER_VERSION = 3; // number-ok: bounded automatic unpark retries per extractor_version
 const AUDIT_BUCKET_MAX_ROWS = 2_000; // number-ok: bounded aggregate bucket cap for doctor --ingestion
 
@@ -1010,10 +1009,6 @@ export function reconcileIngestionTx(
     }
     return ins + del + delEmptyEmbedWf + delEmptyEmbedOwed;
   })();
-
-  if (versionChanged || input.force) {
-    backfillFallbackDmTitles(db, pageSize);
-  }
 
   const totalRequeued =
     silentSkipsRequeued +
