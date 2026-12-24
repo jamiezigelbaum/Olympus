@@ -114,9 +114,19 @@ function makeLhReplayHandler(
       }
       const expectedQ = ex.request.query ?? {};
       for (const [k, v] of Object.entries(expectedQ)) {
-        if (url.searchParams.get(k) !== v) {
-          return false;
+        const got = url.searchParams.get(k);
+        if (got === v) continue;
+        if (
+          got &&
+          (k === 'expansions' ||
+            k === 'tweet.fields' ||
+            k === 'user.fields' ||
+            k === 'media.fields')
+        ) {
+          const gotSet = new Set(got.split(','));
+          if (v.split(',').every((token) => gotSet.has(token))) continue;
         }
+        return false;
       }
       if (!('pagination_token' in expectedQ) && url.searchParams.has('pagination_token')) {
         return false;
@@ -250,7 +260,12 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
       mode: 'on_ask',
       scheduledIntervalLimit: 'SYNC_INTERVAL_DAILY_MS',
     });
-    expect(X_SOURCE_DESCRIPTOR.http).toEqual({ signed: ['https://api.x.com'] });
+    expect(X_SOURCE_DESCRIPTOR.http).toEqual({
+      signed: ['https://api.x.com'],
+      open: ['https://pbs.twimg.com'],
+    });
+    expect(X_SOURCE_DESCRIPTOR.capabilities.children).toBe(true);
+    expect(X_SOURCE_DESCRIPTOR.parts[1]!.recordKind).toBe('text');
     expect(X_SOURCE_DESCRIPTOR.parts[0]!.costModel).toEqual({
       kind: 'metered',
       bucket: 'x.bookmarks',
@@ -1135,5 +1150,138 @@ describe('L6 X bookmarks connector against LH fixtures', () => {
     }
     const allFolders = foldersRun.emittedBatches.flatMap((b) => b.folders ?? []);
     expect(allFolders.map((f) => f.external_id)).toEqual(['f1', 'f2', 'f3']);
+  });
+
+  test('identify includes @username, posts classify repost/reply/quote, and pbs.twimg.com emits child image attachments', async () => {
+    const connector = createXConnector({ pageSize: 10 });
+    const run = createScriptedConnectorContext('x', {
+      partId: 'posts',
+      http: X_SOURCE_DESCRIPTOR.http,
+      httpHandler: (req) => {
+        const url = new URL(req.url);
+        if (url.pathname === '/2/users/me') {
+          return okJson({ data: { id: 'u1', name: 'Jamie Test', username: 'jamietest' } });
+        }
+        if (url.pathname === '/2/users/u1/tweets') {
+          expect(url.searchParams.get('media.fields')).toContain('preview_image_url');
+          expect(url.searchParams.get('expansions')).toContain(
+            'referenced_tweets.id.attachments.media_keys',
+          );
+          return okJson({
+            data: [
+              {
+                id: 'p-orig',
+                text: 'Original photo post',
+                author_id: 'u1',
+                created_at: '2026-12-20T12:00:00Z',
+                attachments: { media_keys: ['3_img1', '13_vid1'] },
+              },
+              {
+                id: 'p-repost',
+                text: 'RT @alice: truncated...',
+                author_id: 'u1',
+                created_at: '2026-12-21T12:00:00Z',
+                referenced_tweets: [{ type: 'retweeted', id: 'orig-99' }],
+              },
+              {
+                id: 'p-reply',
+                text: 'Totally agree with this point.',
+                author_id: 'u1',
+                created_at: '2026-12-22T12:00:00Z',
+                referenced_tweets: [{ type: 'replied_to', id: 'parent-77' }],
+              },
+            ],
+            includes: {
+              users: [
+                { id: 'u1', name: 'Jamie Test', username: 'jamietest' },
+                { id: 'u2', name: 'Alice', username: 'alice' },
+                { id: 'u3', name: 'Bob', username: 'bob' },
+              ],
+              tweets: [
+                {
+                  id: 'orig-99',
+                  text: 'Full un-truncated reposted essay text.',
+                  author_id: 'u2',
+                  attachments: { media_keys: ['3_rt_img'] },
+                },
+                {
+                  id: 'parent-77',
+                  text: 'Parent claim being replied to.',
+                  author_id: 'u3',
+                },
+              ],
+              media: [
+                {
+                  media_key: '3_img1',
+                  type: 'photo',
+                  url: 'https://pbs.twimg.com/media/abc123.png',
+                  alt_text: 'Diagram of suspension buoy',
+                },
+                {
+                  media_key: '13_vid1',
+                  type: 'video',
+                  preview_image_url: 'https://pbs.twimg.com/amplify_video_thumb/vid1/img/thumb.jpg',
+                },
+                {
+                  media_key: '3_rt_img',
+                  type: 'photo',
+                  url: 'https://pbs.twimg.com/media/rt456.jpg',
+                },
+              ],
+            },
+            meta: { result_count: 3 },
+          });
+        }
+        return { outcome: 'item_bad', status: 404, message: `Unexpected ${url.pathname}` };
+      },
+    });
+
+    const identified = await connector.identify!(run.ctx);
+    expect(identified).toEqual({
+      external_account_id: 'u1',
+      display_name: 'Jamie Test (@jamietest)',
+    });
+
+    const res = await connector.sync(run.ctx);
+    expect(res.outcome).toBe('ok');
+    const items = run.emittedBatches.flatMap((b) => b.items);
+
+    const orig = items.find((i) => i.external_id === 'p-orig')!;
+    expect(orig.part).toBe('posts');
+    expect(orig.media_kind).toBe('text');
+    expect(orig.saved_at).toBe(Date.parse('2026-12-20T12:00:00Z'));
+    expect(orig.saved_at_estimated).toBe(false);
+    expect(orig.body_text).toContain('[Image alt text: Diagram of suspension buoy]');
+    expect(orig.metadata?.post_kind).toBe('post');
+
+    const imgChild = items.find((i) => i.external_id === 'p-orig:media:3_img1')!;
+    expect(imgChild.parent_external_id).toBe('p-orig');
+    expect(imgChild.media_kind).toBe('image');
+    expect(imgChild.attachment_ref).toEqual({
+      url: 'https://pbs.twimg.com/media/abc123.png',
+      mime_type: 'image/png',
+      filename: '3_img1.png',
+    });
+    expect(imgChild.body_text).toBe('Diagram of suspension buoy');
+
+    const vidChild = items.find((i) => i.external_id === 'p-orig:media:13_vid1')!;
+    expect(vidChild.parent_external_id).toBe('p-orig');
+    expect(vidChild.media_kind).toBe('image');
+    expect(vidChild.attachment_ref?.url).toBe(
+      'https://pbs.twimg.com/amplify_video_thumb/vid1/img/thumb.jpg',
+    );
+
+    const repost = items.find((i) => i.external_id === 'p-repost')!;
+    expect(repost.metadata?.post_kind).toBe('repost');
+    expect(repost.sender?.forwarded_from).toBe('@alice');
+    expect(repost.body_text).toContain(
+      'Reposted from @alice: Full un-truncated reposted essay text.',
+    );
+    const rtImgChild = items.find((i) => i.external_id === 'p-repost:media:3_rt_img')!;
+    expect(rtImgChild.parent_external_id).toBe('p-repost');
+
+    const reply = items.find((i) => i.external_id === 'p-reply')!;
+    expect(reply.metadata?.post_kind).toBe('reply');
+    expect(reply.body_text).toContain('In reply to @bob: Parent claim being replied to.');
   });
 });

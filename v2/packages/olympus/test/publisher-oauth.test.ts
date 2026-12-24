@@ -1,19 +1,23 @@
 import {
   DEFAULT_LIMITS,
   createConnectorRegistry,
+  type Account,
   type CredentialMetadata,
   type CredentialRecord,
   type CredentialStore,
   type Store,
 } from '@olympus/memory-core';
+import { oauthAccessKey, resolveCredentialAccountId } from '@olympus/memory-core/connectors/oauth';
 import { DROPBOX_SOURCE_DESCRIPTOR } from '../../../connectors/dropbox/src/index.ts';
 import { GDRIVE_SOURCE_DESCRIPTOR } from '../../../connectors/gdrive/src/index.ts';
 import { GMAIL_SOURCE_DESCRIPTOR } from '../../../connectors/gmail/src/index.ts';
+import { X_SOURCE_DESCRIPTOR } from '../../../connectors/x/src/index.ts';
 import { describe, expect, test } from '../../../testkit.ts';
 import type { SignInCallbackInput } from '../src/contracts.ts';
 import { SIGN_IN_COOKIE_NAME } from '../src/engine/http-server.ts';
 import { createEngineRouter, type RouteRuntime } from '../src/engine/routes.ts';
-import { createOAuthCoordinator } from '../src/sources/oauth.ts';
+import { createSourceOperations } from '../src/sources/executor.ts';
+import { createOAuthCoordinator, ensureSecondaryOAuthParts } from '../src/sources/oauth.ts';
 import { createSignInLifecycle } from '../src/sources/sign-in.ts';
 
 function makeMemoryCredentials(): CredentialStore {
@@ -265,5 +269,115 @@ describe('Publisher OAuth defaults (relay + Google Desktop)', () => {
         'http://127.0.0.1:18760/v1/sign-in/callback',
       );
     }
+  });
+
+  test('ensureSecondaryOAuthParts provisions shared-credential parts and disconnect handles primary vs secondary safely', async () => {
+    const accounts = new Map<string, Account>();
+    const store = {
+      async listAccounts(f?: { readonly source?: string }) {
+        return [...accounts.values()].filter((a) => !f?.source || a.source === f.source);
+      },
+      async getAccount(id: string) {
+        return accounts.get(id) ?? null;
+      },
+      async upsertAccount(i: Parameters<Store['upsertAccount']>[0]): Promise<Account> {
+        const id = i.id ?? `acct_${accounts.size + 1}`;
+        const prev = accounts.get(id);
+        const next: Account = {
+          id,
+          source: i.source,
+          part: i.part ?? 'default',
+          external_account_id: i.external_account_id,
+          display_name: i.display_name,
+          status: i.status ?? prev?.status ?? 'active',
+          cursor_json: i.cursor_json ?? prev?.cursor_json ?? '{}',
+          config_json: i.config_json ?? prev?.config_json ?? '{}',
+          last_success_at: prev?.last_success_at ?? null,
+          last_attempt_at: prev?.last_attempt_at ?? null,
+          next_attempt_at: prev?.next_attempt_at ?? null,
+          consecutive_failures: prev?.consecutive_failures ?? 0,
+          last_error: prev?.last_error ?? null,
+          created_at: prev?.created_at ?? 1,
+          updated_at: 2,
+        };
+        accounts.set(id, next);
+        return next;
+      },
+      async updateAccountHealth(
+        id: string,
+        patch: Parameters<Store['updateAccountHealth']>[1],
+      ): Promise<Account> {
+        const prev = accounts.get(id)!;
+        const next: Account = {
+          ...prev,
+          status: patch.status ?? prev.status,
+          config_json: patch.config_json ?? prev.config_json,
+          next_attempt_at:
+            patch.next_attempt_at !== undefined ? patch.next_attempt_at : prev.next_attempt_at,
+          updated_at: 3,
+        };
+        accounts.set(id, next);
+        return next;
+      },
+    } as unknown as Store;
+
+    const primary = await store.upsertAccount({
+      id: 'acct_x_1',
+      source: X_SOURCE_DESCRIPTOR.sourceId,
+      part: 'bookmarks',
+      external_account_id: 'u-1',
+      display_name: 'Jamie (@tracheopteryx)',
+      status: 'active',
+    });
+    const creds = makeMemoryCredentials();
+    await creds.set(oauthAccessKey(primary.id), 'tok-live');
+
+    await ensureSecondaryOAuthParts(store, [X_SOURCE_DESCRIPTOR]);
+    const list1 = await store.listAccounts({ source: X_SOURCE_DESCRIPTOR.sourceId });
+    expect(list1.map((a) => a.part)).toEqual(['bookmarks', 'posts']);
+    const postsAcct = list1.find((a) => a.part === 'posts')!;
+    expect(resolveCredentialAccountId(postsAcct)).toBe(primary.id);
+    expect(postsAcct.display_name).toBe('Jamie (@tracheopteryx)');
+
+    const ops = createSourceOperations({
+      store,
+      credentialStore: creds,
+      queue: {
+        requestFreshness: async () => ({ all_fresh: true, sources: [] }),
+        withConnector: async () => null as never,
+        withPendingConnector: async () => null as never,
+      },
+      limits: DEFAULT_LIMITS,
+      connectorRegistry: createConnectorRegistry([X_SOURCE_DESCRIPTOR]),
+      dashboardBaseUrl: 'http://127.0.0.1:18760',
+      signInCallbackPath: '/v1/sign-in/callback',
+      signInOpenPath: '/v1/sign-in/open',
+      nowMs: () => 1_700_000_000_000,
+    });
+
+    // Disconnecting secondary part by account_id pauses only posts, preserving primary OAuth token.
+    await ops.executor.execute(
+      { action: 'setup', op: 'disconnect_source', account_id: postsAcct.id },
+      { sender_is_owner: true } as never,
+      'given',
+    );
+    expect((await store.getAccount(postsAcct.id))!.status).toBe('paused');
+    expect((await store.getAccount(primary.id))!.status).toBe('active');
+    expect((await creds.get(oauthAccessKey(primary.id)))?.secret).toBe('tok-live');
+
+    // Startup reconciliation respects an explicitly paused secondary part.
+    await ensureSecondaryOAuthParts(store, [X_SOURCE_DESCRIPTOR]);
+    expect((await store.getAccount(postsAcct.id))!.status).toBe('paused');
+
+    // Re-activating posts and disconnecting by source disconnects primary + pauses both parts.
+    await store.updateAccountHealth(postsAcct.id, { status: 'active' });
+    await ops.executor.execute(
+      { action: 'setup', op: 'disconnect_source', source: X_SOURCE_DESCRIPTOR.sourceId },
+      { sender_is_owner: true } as never,
+      'given',
+    );
+    expect((await store.getAccount(primary.id))!.status).toBe('paused');
+    expect((await store.getAccount(postsAcct.id))!.status).toBe('paused');
+    expect(await creds.get(oauthAccessKey(primary.id))).toBeNull();
   });
 });

@@ -17,6 +17,27 @@ export const oauthRefreshKey = (id: string): string => `${id}.oauth.refresh_toke
 export const oauthClientSecretKey = (id: string): string => `${id}.oauth.client_secret`;
 export const apiKeyCredentialKey = (id: string): string => `${id}.api_key`;
 
+/**
+ * Resolves the credential-owning account ID for a connector account.
+ * Secondary parts of a multi-part OAuth source point `config_json.credential_account_id`
+ * at their primary account so all parts share one token pair and one refresh lock.
+ */
+export function resolveCredentialAccountId(account: {
+  readonly id: string;
+  readonly config_json: string;
+}): string {
+  try {
+    const parsed = JSON.parse(account.config_json) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const ref = (parsed as Record<string, unknown>).credential_account_id;
+      if (typeof ref === 'string' && ref.trim().length > 0) return ref.trim();
+    }
+  } catch {
+    // Ignore malformed config_json; default to own account id.
+  }
+  return account.id;
+}
+
 const PKCE_BYTES = 32; // number-ok: RFC 7636 PKCE verifier entropy (32 octets)
 const STATE_BYTES = 16; // number-ok: RFC 6749 OAuth2 CSRF state nonce (16 octets)
 

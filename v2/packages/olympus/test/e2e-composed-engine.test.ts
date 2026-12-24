@@ -216,6 +216,27 @@ async function startFakeXServer(): Promise<{
       return;
     }
 
+    if (url.pathname === '/2/users/u_owner_1/tweets') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: 'tw_own_1',
+              text: 'Published my own studio note about acoustics and glass.',
+              author_id: 'u_owner_1',
+              created_at: '2026-12-04T12:00:00.000Z',
+            },
+          ],
+          includes: {
+            users: [{ id: 'u_owner_1', name: 'Jamie Test', username: 'jamietest' }],
+          },
+          meta: { result_count: 1 },
+        }),
+      );
+      return;
+    }
+
     if (url.pathname === '/2/users/u_owner_1/bookmarks/folders') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ data: [] }));
@@ -564,11 +585,18 @@ describe('Olympus 2.0 real end-to-end composed engine (L15)', () => {
     const postStatus = await runCli(['status', '--json'], { client: cliClient });
     expect(postStatus.exitCode).toBe(0);
     const postJson = JSON.parse(postStatus.stdout) as {
-      sources: Array<{ source: string; item_count: number }>;
+      sources: Array<{ source: string; part: string; display_name: string; item_count: number }>;
     };
-    const xSource = postJson.sources.find((s) => s.source === xSourceId);
-    assert.ok(xSource, 'X account should appear in status');
-    expect(xSource.item_count).toBeGreaterThanOrEqual(2);
+    const xBookmarks = postJson.sources.find(
+      (s) => s.source === xSourceId && s.part === 'bookmarks',
+    );
+    const xPosts = postJson.sources.find((s) => s.source === xSourceId && s.part === 'posts');
+    assert.ok(xBookmarks, 'X bookmarks account should appear in status');
+    assert.ok(xPosts, 'X posts secondary part account should appear in status');
+    expect(xBookmarks.display_name).toBe('Jamie Test (@jamietest)');
+    expect(xPosts.display_name).toBe('Jamie Test (@jamietest)');
+    expect(xBookmarks.item_count).toBeGreaterThanOrEqual(2);
+    expect(xPosts.item_count).toBeGreaterThanOrEqual(1);
   }, 20_000);
 
   test('2. CLI list, search, read, and answer return real cited answers and enforce Private/Secure/Secret walls', async () => {
@@ -1034,10 +1062,14 @@ describe('Olympus 2.0 real end-to-end composed engine (L15)', () => {
     const rebootCli = createCliSurfaceClient({ baseUrl: engine.url, token: cliToken });
     const statusAfter = JSON.parse(
       (await runCli(['status', '--json'], { client: rebootCli })).stdout,
-    ) as { sources: Array<{ source: string }> };
-    const sourceIds = statusAfter.sources.map((s) => s.source).sort();
-    expect(sourceIds).toEqual(
-      [whatsappConnector.descriptor.sourceId, xConnectorInstance.descriptor.sourceId].sort(),
+    ) as { sources: Array<{ source: string; part: string }> };
+    const sourceParts = statusAfter.sources.map((s) => `${s.source}:${s.part}`).sort();
+    expect(sourceParts).toEqual(
+      [
+        `${whatsappConnector.descriptor.sourceId}:messages`,
+        `${xConnectorInstance.descriptor.sourceId}:bookmarks`,
+        `${xConnectorInstance.descriptor.sourceId}:posts`,
+      ].sort(),
     );
 
     // Private WhatsApp item survives restart; Secret Apollo + GitHub token stay permanently gone; Secure MRI stays withheld.

@@ -3,16 +3,19 @@
 
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
+  type Account,
   checkConnectorUrl,
   type CredentialStore,
   type SourceAuthSpec,
   type SourceDescriptor,
+  type Store,
 } from '@olympus/memory-core';
 import {
   beginOAuth2,
   completeOAuth2,
-  revokeOAuth2,
   type OAuth2RevocationResult,
+  resolveCredentialAccountId,
+  revokeOAuth2,
 } from '@olympus/memory-core/connectors/oauth';
 import {
   EngineApiError,
@@ -60,6 +63,112 @@ function createStagingStore(): { store: CredentialStore; writes: StagedWrite[] }
       withRefreshLock: (_id, fn) => fn(),
     },
   };
+}
+
+function isGenericAccountDisplayName(
+  displayName: string | undefined,
+  descriptor: SourceDescriptor,
+): boolean {
+  const trimmed = displayName?.trim() ?? '';
+  if (!trimmed) return true;
+  if (trimmed === descriptor.displayName) return true;
+  return trimmed.startsWith(`${descriptor.sourceId}:`);
+}
+
+function withCredentialAccountConfig(configJson: string, credentialAccountId: string): string {
+  try {
+    const parsed = JSON.parse(configJson) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return JSON.stringify({
+        ...(parsed as Record<string, unknown>),
+        credential_account_id: credentialAccountId,
+      });
+    }
+  } catch {
+    // Fall back to fresh config object.
+  }
+  return JSON.stringify({ credential_account_id: credentialAccountId });
+}
+
+/**
+ * Ensures secondary parts (descriptor.parts.slice(1)) exist for an active OAuth2 primary account,
+ * pointing their config_json.credential_account_id at the primary account so all parts share one
+ * OAuth token pair and one refresh lock without duplicating rotating refresh tokens.
+ */
+export async function ensureSecondaryPartsForAccount(
+  store: Store,
+  descriptor: SourceDescriptor,
+  primary: Account,
+  opts?: { readonly reactivate?: boolean },
+): Promise<void> {
+  if (descriptor.auth.kind !== 'oauth2' || descriptor.parts.length <= 1) return;
+  const primaryPart = descriptor.parts[0]?.partId ?? 'default';
+  if (primary.part !== primaryPart) return;
+  if (resolveCredentialAccountId(primary) !== primary.id) return;
+  if (primary.status !== 'active' && !opts?.reactivate) return;
+
+  const existingAll = await store.listAccounts({ source: descriptor.sourceId });
+  for (const secPart of descriptor.parts.slice(1)) {
+    const sibling = existingAll.find(
+      (a) =>
+        a.part === secPart.partId &&
+        (resolveCredentialAccountId(a) === primary.id ||
+          a.external_account_id === primary.external_account_id),
+    );
+    if (!sibling) {
+      await store.upsertAccount({
+        id: `${primary.id}_${secPart.partId}`,
+        source: descriptor.sourceId,
+        part: secPart.partId,
+        external_account_id: primary.external_account_id,
+        display_name: primary.display_name,
+        status: 'active',
+        config_json: JSON.stringify({ credential_account_id: primary.id }),
+      });
+      continue;
+    }
+    const nextConfig = withCredentialAccountConfig(sibling.config_json, primary.id);
+    const shouldRename =
+      isGenericAccountDisplayName(sibling.display_name, descriptor) &&
+      !isGenericAccountDisplayName(primary.display_name, descriptor);
+    if (shouldRename && store.renameAccount) {
+      await store.renameAccount(sibling.id, primary.display_name);
+    }
+    const needsConfig = resolveCredentialAccountId(sibling) !== primary.id;
+    if (opts?.reactivate) {
+      await store.updateAccountHealth(sibling.id, {
+        status: 'active',
+        ...(needsConfig ? { config_json: nextConfig } : {}),
+        consecutive_failures: 0,
+        last_error: null,
+        next_attempt_at: null,
+      });
+    } else if (needsConfig) {
+      await store.updateAccountHealth(sibling.id, { config_json: nextConfig });
+    }
+  }
+}
+
+/**
+ * Startup reconciliation: provisions missing secondary parts for already-connected OAuth2
+ * primary accounts (e.g., after upgrading to a release that adds a second part to a source).
+ * Never re-activates an existing secondary part that the owner paused.
+ */
+export async function ensureSecondaryOAuthParts(
+  store: Store,
+  descriptors: readonly SourceDescriptor[],
+): Promise<void> {
+  for (const descriptor of descriptors) {
+    if (descriptor.auth.kind !== 'oauth2' || descriptor.parts.length <= 1) continue;
+    const primaryPart = descriptor.parts[0]?.partId ?? 'default';
+    const accounts = await store.listAccounts({ source: descriptor.sourceId });
+    for (const acct of accounts) {
+      if (acct.part !== primaryPart) continue;
+      if (acct.status !== 'active') continue;
+      if (resolveCredentialAccountId(acct) !== acct.id) continue;
+      await ensureSecondaryPartsForAccount(store, descriptor, acct, { reactivate: false });
+    }
+  }
 }
 
 export function createOAuthCoordinator(
@@ -282,7 +391,39 @@ export function createOAuthCoordinator(
               });
             });
           });
-          return committed ? 'done' : 'refused';
+          if (!committed) return 'refused';
+
+          // Best-effort account identification (outside the refresh lock so OAuth HTTP cannot
+          // deadlock) and secondary-part activation for multi-part OAuth connectors.
+          try {
+            const identified = await deps.queue.withConnector(accountId, async (connector, ctx) =>
+              connector.identify ? await connector.identify(ctx) : null,
+            );
+            const livePrimary = await deps.store.getAccount(accountId);
+            if (
+              identified?.display_name &&
+              livePrimary &&
+              isGenericAccountDisplayName(livePrimary.display_name, descriptor) &&
+              deps.store.renameAccount
+            ) {
+              await deps.store.renameAccount(accountId, identified.display_name);
+            }
+          } catch {
+            // Transient identify failure never fails completed OAuth sign-in.
+          }
+
+          try {
+            const freshPrimary = await deps.store.getAccount(accountId);
+            if (freshPrimary) {
+              await ensureSecondaryPartsForAccount(deps.store, descriptor, freshPrimary, {
+                reactivate: true,
+              });
+            }
+          } catch {
+            // Do not fail completed primary OAuth sign-in if secondary part provisioning errs.
+          }
+          void deps.queue.refreshSchedule?.().catch(() => undefined);
+          return 'done';
         } catch {
           return refuse();
         }

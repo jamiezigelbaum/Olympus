@@ -19,7 +19,7 @@ import type { HelperTable } from './helpers.ts';
 import { createConnectorHttpDetailed } from './http.ts';
 import { commitNormalizedBatch, hashExternalItemId, InvalidBatchError } from './ingest.ts';
 import { createConnectorLocal } from './local-files.ts';
-import { createCustomSessionStore } from './oauth.ts';
+import { createCustomSessionStore, resolveCredentialAccountId } from './oauth.ts';
 import {
   createSpendGuard,
   resolveBilledSpend,
@@ -116,8 +116,11 @@ export function createConnectorContext(opts: CreateConnectorContextOptions): Con
     opts.descriptor.parts[0];
   const costModel: SourceCostModel = part?.costModel ?? { kind: 'free' };
 
+  const credentialAccountId = opts.pending
+    ? opts.account.id
+    : resolveCredentialAccountId(opts.account);
   const rawHttp = createConnectorHttpDetailed({
-    accountId: opts.account.id,
+    accountId: credentialAccountId,
     auth:
       opts.pending && opts.descriptor.auth.kind !== 'api_key'
         ? { kind: 'none' }

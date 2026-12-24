@@ -17,6 +17,7 @@ import {
   type Verbs,
 } from '@olympus/memory-core';
 import { EngineApiError, type Gate, type StatusParts } from '../contracts.ts';
+import { ensureSecondaryOAuthParts } from '../sources/oauth.ts';
 import type { HealthResponse } from './api-types.ts';
 import type {
   BackgroundStartPart,
@@ -495,7 +496,10 @@ export async function startEngineDaemon(config: EngineDaemonConfig): Promise<Eng
       });
       return task;
     };
-    const bgStarted = startBackground('queue', () => queue.start());
+    const bgStarted = startBackground('queue', async () => {
+      await ensureSecondaryOAuthParts(openedStore, config.deps.connectorRegistry.descriptors);
+      await queue.start();
+    });
 
     let stopPromise: Promise<void> | null = null;
     let onSignal: (() => void) | null = null;

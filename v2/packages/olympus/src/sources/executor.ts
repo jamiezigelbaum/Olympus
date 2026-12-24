@@ -15,6 +15,7 @@ import type {
   SourceDescriptor,
   Store,
 } from '@olympus/memory-core';
+import { resolveCredentialAccountId } from '@olympus/memory-core/connectors/oauth';
 import {
   EngineApiError,
   type ManageExecution,
@@ -182,6 +183,12 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
     const accounts = await deps.store.listAccounts({ source: op.source });
     if (accounts.length === 0) throw new EngineApiError('not_found', 'No connected account found.');
     if (accounts.length > 1) {
+      const roots = new Set(accounts.map((a) => resolveCredentialAccountId(a)));
+      if (roots.size === 1) {
+        const [rootId] = roots;
+        const primary = accounts.find((a) => a.id === rootId);
+        if (primary) return primary;
+      }
       throw new EngineApiError(
         'bad_request',
         'Multiple accounts exist for this source; specify account_id.',
@@ -316,7 +323,10 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
       const descriptor = getDescriptor(account.source);
       let summary = `Disconnected ${account.display_name}. Held items remain searchable.`;
 
-      if (descriptor?.auth.kind === 'oauth2') {
+      const credAccountId = resolveCredentialAccountId(account);
+      const isPrimaryCredentialOwner = credAccountId === account.id;
+
+      if (descriptor?.auth.kind === 'oauth2' && isPrimaryCredentialOwner) {
         const rev = await oauth.revoke(descriptor, descriptor.auth, account.id);
         summary =
           rev === 'confirmed'
@@ -332,10 +342,23 @@ export function createSourceOperations(deps: SourceOperationsDeps): SourceOperat
         summary = `Disconnected ${descriptor.displayName} here, held items stay searchable, and if the app still lists this device, remove it there.`;
       }
 
-      const keys = await deps.credentialStore.listKeys(account.id);
-      const owned = keys.filter((k) => k === account.id || k.startsWith(`${account.id}.`));
-      await Promise.all(owned.map((k) => deps.credentialStore.delete(k)));
+      if (isPrimaryCredentialOwner) {
+        const keys = await deps.credentialStore.listKeys(account.id);
+        const owned = keys.filter((k) => k === account.id || k.startsWith(`${account.id}.`));
+        await Promise.all(owned.map((k) => deps.credentialStore.delete(k)));
+      }
       await deps.store.updateAccountHealth(account.id, { status: 'paused', next_attempt_at: null });
+      if (isPrimaryCredentialOwner) {
+        const siblings = await deps.store.listAccounts({ source: account.source });
+        for (const sib of siblings) {
+          if (sib.id !== account.id && resolveCredentialAccountId(sib) === account.id) {
+            await deps.store.updateAccountHealth(sib.id, {
+              status: 'paused',
+              next_attempt_at: null,
+            });
+          }
+        }
+      }
       void deps.queue.refreshSchedule?.().catch(() => undefined);
       return settledSetup(summary);
     });

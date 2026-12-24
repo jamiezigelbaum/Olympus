@@ -12,11 +12,12 @@ same OAuth 2.0 sign-in). Lessons carried from v1 (`olympus-v1/src/workers/x-book
   - Client auth: HTTP Basic header (`clientAuth: 'header'`) for confidential X apps, PKCE
     required (`pkce: true`).
   - Scopes (matching v1): `tweet.read`, `users.read`, `bookmark.read`, `offline.access`.
-  - **Signed HTTP host (Amendment 21):** Derived from the connector's `apiBaseUrl` origin
-    (`http: { signed: ['https://api.x.com'] }` by default; when constructed in code with an
-    `apiBaseUrl` stand-in, only that stand-in's origin is declared and signed, and
-    `https://api.x.com` is not). `apiBaseUrl` comes only from code (composition root or test),
-    never from a settings file or the environment.
+  - **Signed & open HTTP hosts (Amendment 21):** Signed API calls target `https://api.x.com`
+    (or the stand-in `apiBaseUrl` origin in tests), while public X media CDN downloads target
+    `http.open: ['https://pbs.twimg.com']` (unsigned, so OAuth Bearer tokens are never sent to
+    media CDN hosts; stand-in `apiBaseUrl` tests leave `open` empty unless `mediaBaseUrl` is
+    passed). `apiBaseUrl` comes only from code (composition root or test), never from a settings
+    file or the environment.
   - **Refresh-token rotation quirk:** X rotates refresh tokens on every refresh; a concurrent
     refresh revokes the live session. The spine's per-account refresh lock prevents races,
     and the connector never handles credentials.
@@ -105,11 +106,15 @@ same OAuth 2.0 sign-in). Lessons carried from v1 (`olympus-v1/src/workers/x-book
   / `not-authorized-for-resource`, excluding expansion errors on `referenced_tweets.id`,
   `author_id`, or `attachments.media_keys`). Both emit `status: 'deleted'` with
   `body_text: null` so zero dead stubs remain live.
-- **Rich fields for asks:** Requests `tweet.fields`, `expansions`, `user.fields`, and
-  `media.fields` for full text (`note_tweet.text`), expanded links (`unwound_url ??
-  expanded_url` on post and quoted post), quoted posts (`includes.tweets` + `includes.users`,
-  setting `sender.quoted_author`), and author identities (`sender.identities` with `handle` and
-  `provider_id`, `display_name`, and `is_from_me`).
+- **Rich fields, own posts, and child media attachments:** Requests `tweet.fields`,
+  `expansions` (including `referenced_tweets.id.attachments.media_keys`), `user.fields`, and
+  `media.fields` (including `preview_image_url` and `alt_text`). Full text (`note_tweet.text`),
+  expanded links, reposted/replied/quoted context (`post_kind` in metadata, `forwarded_from` on
+  reposts, `quoted_author` on quotes), and image `alt_text` are folded into `body_text`. Each
+  declared-origin media image or video preview emits a child `media_kind: 'image'` attachment
+  item (`external_id: "<post_id>:media:<media_key>"`) so Olympus downloads and indexes X imagery
+  through the standard vision/embedding pipeline. Own posts (`part: 'posts'`) sync from
+  `GET /2/users/{id}/tweets` with `media_kind: 'text'` and exact `saved_at = authored_at`.
 
 ## Size Note
 Connector `src/` is split into `index.ts` (descriptor, price table, HTTP/Amendment 34 spend,

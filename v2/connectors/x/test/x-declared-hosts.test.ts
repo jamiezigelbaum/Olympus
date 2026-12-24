@@ -67,10 +67,10 @@ for (const [label, apiBaseUrl] of [
   });
 }
 
-test('L6: omitted base address declares only the signed X API origin', () => {
+test('L6: omitted base address declares signed X API and open pbs.twimg.com media origin', () => {
   const { http } = createXConnector().descriptor;
   expect(http?.signed).toEqual(['https://api.x.com']);
-  expect(http?.open ?? []).toEqual([]);
+  expect(http?.open).toEqual(['https://pbs.twimg.com']);
 });
 
 test('L6: X source files do not read the API base address from environment or settings', async () => {

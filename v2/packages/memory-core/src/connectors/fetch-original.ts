@@ -14,6 +14,7 @@ import type { Limits } from '../limits.ts';
 import { createConnectorContext } from './context.ts';
 import type { HelperTable } from './helpers.ts';
 import { createConnectorHttpDetailed } from './http.ts';
+import { resolveCredentialAccountId } from './oauth.ts';
 import type { ConnectorRegistryView } from './registry.ts';
 import type { SpendGuard } from './spend.ts';
 
@@ -151,7 +152,7 @@ export async function fetchOriginalForItemDetailed(
       return { kind: 'too_large' };
     }
     const http = createConnectorHttpDetailed({
-      accountId: item.account_id,
+      accountId: account ? resolveCredentialAccountId(account) : item.account_id,
       auth: descriptor.auth,
       httpSpec: descriptor.http,
       credentialStore: deps.credentials,

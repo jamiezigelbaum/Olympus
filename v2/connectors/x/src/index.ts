@@ -17,9 +17,9 @@ const RICH_QUERY = {
   'tweet.fields':
     'id,text,author_id,created_at,lang,attachments,entities,note_tweet,referenced_tweets,conversation_id',
   expansions:
-    'author_id,attachments.media_keys,referenced_tweets.id,referenced_tweets.id.author_id',
+    'author_id,attachments.media_keys,referenced_tweets.id,referenced_tweets.id.author_id,referenced_tweets.id.attachments.media_keys',
   'user.fields': 'id,name,username',
-  'media.fields': 'media_key,type,url,alt_text',
+  'media.fields': 'media_key,type,url,preview_image_url,alt_text',
 };
 export const X_SOURCE_DESCRIPTOR: Core.SourceDescriptor = Object.freeze<Core.SourceDescriptor>({
   sourceId: 'x',
@@ -38,14 +38,14 @@ export const X_SOURCE_DESCRIPTOR: Core.SourceDescriptor = Object.freeze<Core.Sou
     revocationUrl: 'https://api.x.com/2/oauth2/revoke',
     scopes: ['tweet.read', 'users.read', 'bookmark.read', 'offline.access'],
   },
-  http: { signed: ['https://api.x.com'] },
+  http: { signed: ['https://api.x.com'], open: ['https://pbs.twimg.com'] },
   capabilities: {
     folders: true,
     conversations: false,
     labels: false,
     senders: true,
     media: true,
-    children: false,
+    children: true,
   },
   ruleGroupings: ['source', 'account', 'folder', 'person', 'item'],
   parts: [
@@ -63,7 +63,7 @@ export const X_SOURCE_DESCRIPTOR: Core.SourceDescriptor = Object.freeze<Core.Sou
     {
       partId: POSTS_PART,
       displayName: 'Posts',
-      recordKind: 'bookmark',
+      recordKind: 'text',
       freshness: { mode: 'on_ask', scheduledIntervalLimit: 'SYNC_INTERVAL_DAILY_MS' },
       costModel: {
         kind: 'metered',
@@ -73,7 +73,11 @@ export const X_SOURCE_DESCRIPTOR: Core.SourceDescriptor = Object.freeze<Core.Sou
     },
   ],
 });
-export type XConnectorOptions = { readonly apiBaseUrl?: string; readonly pageSize?: number };
+export type XConnectorOptions = {
+  readonly apiBaseUrl?: string;
+  readonly mediaBaseUrl?: string;
+  readonly pageSize?: number;
+};
 type Ctx = Core.ConnectorContext;
 type Spend = Core.ConnectorRequestSpend;
 type Batch = Omit<Core.NormalizedBatch, 'cursor' | 'done'>;
@@ -109,9 +113,13 @@ function chunkMembers(fid: string, ids: string[], listing: string, last: boolean
 export function createXConnector(options: XConnectorOptions = {}): Core.Connector {
   const base = (options.apiBaseUrl ?? 'https://api.x.com/2').replace(/\/?$/, '/');
   const origin = new URL(base).origin;
-  const http = Object.freeze({ signed: Object.freeze([origin]) });
+  const mediaOrigin = options.mediaBaseUrl ? new URL(options.mediaBaseUrl).origin : undefined;
+  const http: Core.SourceHttpSpec = Object.freeze({
+    signed: Object.freeze([origin]),
+    ...(mediaOrigin ? { open: Object.freeze([mediaOrigin]) } : {}),
+  });
   const descriptor =
-    origin === X_SOURCE_DESCRIPTOR.http?.signed[0]
+    origin === X_SOURCE_DESCRIPTOR.http?.signed[0] && !mediaOrigin
       ? X_SOURCE_DESCRIPTOR
       : Object.freeze({ ...X_SOURCE_DESCRIPTOR, http });
   const rawSz = Math.floor(options.pageSize ?? X_API_MAX_RESULTS);
@@ -194,6 +202,22 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
         await ctx.emit({ ...batch, cursor: N.compact(c), done: next === null });
         total += batch.items.length;
       };
+      const maxB = Math.max(1, ctx.limits.PUSH_BATCH_MAX_ITEMS);
+      const saveItems = async (items: Core.NormalizedItem[], next: Phase, extra: N.Rec = {}) => {
+        if (items.length <= maxB) {
+          await save({ items }, next, extra);
+          return;
+        }
+        for (let i = 0; i < items.length; i += maxB) {
+          const slice = items.slice(i, i + maxB);
+          if (i + maxB >= items.length) {
+            await save({ items: slice }, next, extra);
+          } else {
+            await ctx.emit({ items: slice, done: false });
+            total += slice.length;
+          }
+        }
+      };
       if (!resF && !resL) {
         const listPath = isPosts ? `users/${uid}/tweets` : `users/${uid}/bookmarks`;
         for (;;) {
@@ -209,8 +233,19 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
           for (const raw of page.posts) {
             const known = await ctx.isKnownExternalId(N.idStr(raw.id)!);
             consec = known ? consec + 1 : 0;
-            const it = N.normalizePost(raw, page, userId, anchor - offset, itemPart);
-            if (!known || it.status === 'deleted') items.push((nextTs(), it));
+            const emittedItems = N.normalizePostItems(
+              raw,
+              page,
+              userId,
+              anchor - offset,
+              itemPart,
+              descriptor.http,
+            );
+            const primary = emittedItems[0]!;
+            if (!known || primary.status === 'deleted') {
+              nextTs();
+              items.push(...emittedItems);
+            }
             if (consec >= overlapStop) {
               nextToken = undefined;
               break;
@@ -225,7 +260,7 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
                 ...(cur.force_full_crawl === true ? { force_full_crawl: true } : {}),
               }
             : {};
-          await save({ items }, nextToken ? 'bookmarks' : due ? 'folders' : afterF(), ex);
+          await saveItems(items, nextToken ? 'bookmarks' : due ? 'folders' : afterF(), ex);
           if (!nextToken) break;
         }
       }
@@ -247,7 +282,6 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
           }
           [nextIds, listing] = [emitF.map((f) => f.external_id), crypto.randomUUID()];
         }
-        const maxB = Math.max(1, ctx.limits.PUSH_BATCH_MAX_ITEMS);
         if (emitF && emitF.length > maxB) {
           for (let i = 0; i < emitF.length; i += maxB) {
             await ctx.emit({ folders: emitF.slice(i, i + maxB), items: [], done: false });
@@ -312,11 +346,13 @@ export function createXConnector(options: XConnectorOptions = {}): Core.Connecto
         const itemPart: 'bookmarks' | 'posts' = isPosts ? POSTS_PART : PART;
         const tomb = (r: string) => (id: string) => N.makeTombstone(id, nextTs(), r, itemPart);
         const items = [
-          ...lp.posts.map((raw) => N.normalizePost(raw, lp, userId, nextTs(), itemPart)),
+          ...lp.posts.flatMap((raw) =>
+            N.normalizePostItems(raw, lp, userId, nextTs(), itemPart, descriptor.http),
+          ),
           ...lp.deletedIds.map(tomb('not_found')),
           ...chunk.filter((c) => !got.has(c)).map(tomb('unavailable')),
         ];
-        await save({ items }, afterF());
+        await saveItems(items, afterF());
       }
       return { outcome: 'ok', items_emitted: total };
     } catch (e) {
