@@ -639,6 +639,44 @@ func cmdSync(flags: [String: String], bools: Set<String>) -> Int32 {
     }
 }
 
+func cmdRequestPermission() -> Int32 {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    app.activate(ignoringOtherApps: true)
+    let current = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    if current == .authorized || current == .limited {
+        jsonPrint(["photos_authorization": authStatusString(current)])
+        return 0
+    }
+    var resolved = current
+    let done = DispatchGroup()
+    done.enter()
+    DispatchQueue.main.async {
+        PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
+            resolved = status
+            done.leave()
+            DispatchQueue.main.async {
+                app.stop(nil)
+                let ev = NSEvent.otherEvent(
+                    with: .applicationDefined,
+                    location: .zero,
+                    modifierFlags: [],
+                    timestamp: 0,
+                    windowNumber: 0,
+                    context: nil,
+                    subtype: 0,
+                    data1: 0,
+                    data2: 0
+                )
+                if let ev = ev { app.postEvent(ev, atStart: true) }
+            }
+        }
+    }
+    app.run()
+    jsonPrint(["photos_authorization": authStatusString(resolved)])
+    return (resolved == .authorized || resolved == .limited) ? 0 : 1
+}
+
 let parsed = parseArgs(CommandLine.arguments)
 let code: Int32
 switch parsed.cmd {
@@ -650,8 +688,15 @@ case "status":
     code = cmdStatus()
 case "uninstall":
     code = cmdUninstall()
+case "request-permission", "help":
+    if CommandLine.arguments.count == 1 || parsed.cmd == "request-permission" {
+        code = cmdRequestPermission()
+    } else {
+        stderrPrint("Usage: OlympusPhotosSync <install|sync|status|uninstall|request-permission> [options]")
+        code = 2
+    }
 default:
-    stderrPrint("Usage: OlympusPhotosSync <install|sync|status|uninstall> [options]")
+    stderrPrint("Usage: OlympusPhotosSync <install|sync|status|uninstall|request-permission> [options]")
     code = 2
 }
 exit(code)
