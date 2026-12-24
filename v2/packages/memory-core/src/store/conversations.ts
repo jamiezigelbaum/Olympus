@@ -42,12 +42,129 @@ function mergeMetadataJson(
 const RAW_CONV_JID_RE = /@(?:s\.whatsapp\.net|lid|g\.us|c\.us|broadcast|newsletter)$/i;
 const RAW_PHONE_TITLE_RE = /^\+?\d[\d\s\-()]{5,}$/;
 const UNSAVED_WA_LID_RE = /^Unsaved WhatsApp contact\b/i;
+const ATTACHMENT_FILENAME_TITLE_RE =
+  /^(?:(?:IMG|VID|AUD|PTT|DOC|WA)[-_][A-Za-z0-9_-]+|[^\n/\\]{1,180}\.(?:jpe?g|png|gif|webp|heic|heif|bmp|tiff?|mp4|mov|m4v|avi|mkv|webm|mp3|m4a|ogg|opus|wav|aac|flac|pdf|docx?|xlsx?|pptx?|csv|txt|rtf|zip|tar|gz|7z|vcf|ics))$/i;
 
-/** True when a conversation title is empty or only a raw JID/phone/LID fallback. */
+/** True when a conversation title is empty, an attachment filename, or a raw JID/phone/LID fallback. */
 export function isFallbackConversationTitle(raw: string | null | undefined): boolean {
   const s = typeof raw === 'string' ? raw.trim() : '';
   if (!s) return true;
-  return RAW_CONV_JID_RE.test(s) || UNSAVED_WA_LID_RE.test(s) || RAW_PHONE_TITLE_RE.test(s);
+  return (
+    RAW_CONV_JID_RE.test(s) ||
+    UNSAVED_WA_LID_RE.test(s) ||
+    RAW_PHONE_TITLE_RE.test(s) ||
+    ATTACHMENT_FILENAME_TITLE_RE.test(s)
+  );
+}
+
+function resolveRealDmNameForConversation(
+  db: SqliteDatabase,
+  conversationId: string,
+): string | null {
+  const partCandidates = db
+    .prepare(
+      `SELECT p.display_name
+       FROM conversation_participants cp
+       JOIN people p ON p.id = cp.person_id
+       WHERE cp.conversation_id = ?
+         AND p.is_owner = 0
+         AND NOT EXISTS (
+           SELECT 1 FROM owner_rules r
+           WHERE r.rule_kind = 'tier' AND r.tier = ?
+             AND r.target_kind = 'person' AND r.target_id = cp.person_id
+         )
+       ORDER BY LOWER(p.display_name) ASC, cp.person_id ASC
+       LIMIT 5`,
+      'conv_dm_title_candidates',
+    )
+    .all<{ display_name: string }>(5, conversationId, LEVEL_SECRET);
+  const fromPart = partCandidates
+    .map((c) => c.display_name.trim())
+    .find((name) => !isFallbackConversationTitle(name));
+  if (fromPart) return fromPart;
+
+  // Fallback for migrated 1.x DMs whose items have sender_identity_id before any roster sync.
+  const senderCandidates = db
+    .prepare(
+      `SELECT COALESCE(p.display_name, sid.display_name) AS display_name
+       FROM items i
+       JOIN identities sid ON sid.id = i.sender_identity_id
+       LEFT JOIN people p ON p.id = sid.person_id
+       WHERE i.conversation_id = ?
+         AND i.status = 'live'
+         AND i.tier != ?
+         AND i.is_from_me = 0
+         AND (p.is_owner IS NULL OR p.is_owner = 0)
+         AND (
+           sid.person_id IS NULL OR NOT EXISTS (
+             SELECT 1 FROM owner_rules r
+             WHERE r.rule_kind = 'tier' AND r.tier = ?
+               AND r.target_kind = 'person' AND r.target_id = sid.person_id
+           )
+         )
+       ORDER BY COALESCE(i.authored_at, i.saved_at) DESC, i.id DESC
+       LIMIT 10`,
+      'conv_dm_title_item_senders',
+    )
+    .all<{ display_name: string | null }>(10, conversationId, LEVEL_SECRET, LEVEL_SECRET);
+  for (const row of senderCandidates) {
+    const clean = row.display_name?.trim() ?? '';
+    if (!isFallbackConversationTitle(clean)) return clean;
+  }
+  return null;
+}
+
+/**
+ * Heals existing DM conversations whose stored title is empty, a raw JID/phone, or an
+ * attachment filename by resolving a real non-owner, non-Secret participant/sender name.
+ */
+export function backfillFallbackDmTitles(db: SqliteDatabase, pageSize: number): number {
+  const selectDmStmt = db.prepare(
+    `SELECT c.id, c.title
+     FROM conversations c
+     JOIN accounts a ON a.id = c.account_id
+     WHERE c.kind = 'dm' AND c.id > ?
+       AND NOT EXISTS (
+         SELECT 1 FROM owner_rules r
+         WHERE r.rule_kind = 'tier' AND r.tier = ?
+           AND ((r.target_kind = 'conversation' AND r.target_id = c.id)
+             OR (r.target_kind = 'account' AND r.target_id = c.account_id)
+             OR (r.target_kind = 'source' AND r.target_id = a.source))
+       )
+     ORDER BY c.id ASC
+     LIMIT ?`,
+    'conv_dm_backfill_page',
+  );
+  const updateTitleStmt = db.prepare(
+    'UPDATE conversations SET title = ? WHERE id = ?',
+    'conv_dm_title_backfill',
+  );
+  let lastId = '';
+  let updated = 0;
+  for (;;) {
+    const rows = selectDmStmt.all<{ readonly id: string; readonly title: string }>(
+      pageSize,
+      lastId,
+      LEVEL_SECRET,
+      pageSize,
+    );
+    if (rows.length === 0) break;
+    lastId = rows[rows.length - 1]!.id;
+    const toFix = rows.filter((r) => isFallbackConversationTitle(r.title));
+    if (toFix.length > 0) {
+      db.transaction(() => {
+        for (const row of toFix) {
+          const realName = resolveRealDmNameForConversation(db, row.id);
+          if (realName) {
+            updateTitleStmt.run(realName, row.id);
+            updated += 1;
+          }
+        }
+      })();
+    }
+    if (rows.length < pageSize) break;
+  }
+  return updated;
 }
 
 const ROLE_RANK_CASE = `CASE role WHEN 'owner' THEN 3 WHEN 'admin' THEN 2 ELSE 1 END`;
@@ -136,26 +253,7 @@ export function applyUpsertConversationParticipants(
       .prepare('SELECT kind, title FROM conversations WHERE id = ?', 'conv_dm_title_check')
       .get<{ kind: string; title: string }>(input.conversation_id);
     if (convRow?.kind === 'dm' && isFallbackConversationTitle(convRow.title)) {
-      const candidates = db
-        .prepare(
-          `SELECT p.display_name
-           FROM conversation_participants cp
-           JOIN people p ON p.id = cp.person_id
-           WHERE cp.conversation_id = ?
-             AND p.is_owner = 0
-             AND NOT EXISTS (
-               SELECT 1 FROM owner_rules r
-               WHERE r.rule_kind = 'tier' AND r.tier = ?
-                 AND r.target_kind = 'person' AND r.target_id = cp.person_id
-             )
-           ORDER BY LOWER(p.display_name) ASC, cp.person_id ASC
-           LIMIT 5`,
-          'conv_dm_title_candidates',
-        )
-        .all<{ display_name: string }>(5, input.conversation_id, LEVEL_SECRET);
-      const realName = candidates
-        .map((c) => c.display_name.trim())
-        .find((name) => !isFallbackConversationTitle(name));
+      const realName = resolveRealDmNameForConversation(db, input.conversation_id);
       if (realName) {
         db.prepare('UPDATE conversations SET title = ? WHERE id = ?', 'conv_dm_title_backfill').run(
           realName,

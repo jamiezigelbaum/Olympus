@@ -267,6 +267,49 @@ describe('Withheld attribution and DM conversation title resolution', () => {
       const byId = new Map(list.conversations.map((c) => [c.conversation_id, c]));
       expect(byId.get(rawDm.id)?.title).toBe('Bob Builder');
       expect(byId.get(secretDm.id)?.title).toBe('15559990000@s.whatsapp.net');
+
+      // 4. Existing DM stuck with an attachment filename heals during reconcileIngestion
+      //    using item sender identity (even without conversation_participants rows).
+      const filenameDm = await store.upsertConversation({
+        account_id: acct.id,
+        external_id: '15557778888@s.whatsapp.net',
+        kind: 'dm',
+        title: 'PTT-20261223-WA0001.opus',
+      });
+      const carol = await store.upsertPerson({ display_name: 'Carol Vance' });
+      const carolId = await store.upsertIdentity({
+        person_id: carol.id,
+        source: 'sample-chat',
+        kind: 'phone',
+        value_norm: '+15557778888',
+        display_name: 'Carol Vance',
+        name_source: 'contact',
+        link_reason: 'self',
+      });
+      await store.upsertItem({
+        account_id: acct.id,
+        source: 'sample-chat',
+        part: 'messages',
+        external_id: 'm-carol-1',
+        conversation_id: filenameDm.id,
+        sender_identity_id: carolId.id,
+        media_kind: 'text',
+        message_kind: 'message',
+        body_text: 'Hey there',
+        body_hash: 'h-carol-1',
+        authored_at: 1_700_000_000_000,
+        saved_at: 1_700_000_000_000,
+      });
+      await store.reconcileIngestion!({
+        extractor_version: 'test-1',
+        now_ms: 1_700_000_001_000,
+        sandbox_available: false,
+        transcribe_available: false,
+        see_available: false,
+        force: true,
+      });
+      const healed = await store.findConversation(acct.id, '15557778888@s.whatsapp.net');
+      expect(healed?.title).toBe('Carol Vance');
     },
   );
 });
