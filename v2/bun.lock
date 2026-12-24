@@ -18,6 +18,13 @@
         "@olympus/memory-core": "workspace:*",
       },
     },
+    "connectors/apple-photos": {
+      "name": "@olympus/connector-apple-photos",
+      "version": "2.0.4",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
     "connectors/archive-imports": {
       "name": "@olympus/connector-archive-imports",
       "version": "2.0.4",
@@ -48,6 +55,13 @@
     },
     "connectors/gmail": {
       "name": "@olympus/connector-gmail",
+      "version": "2.0.4",
+      "dependencies": {
+        "@olympus/memory-core": "workspace:*",
+      },
+    },
+    "connectors/immich": {
+      "name": "@olympus/connector-immich",
       "version": "2.0.4",
       "dependencies": {
         "@olympus/memory-core": "workspace:*",
@@ -137,11 +151,13 @@
         "@cfworker/json-schema": "4.1.8",
         "@modelcontextprotocol/sdk": "^1.32.2",
         "@olympus/connector-apple-messages": "workspace:*",
+        "@olympus/connector-apple-photos": "workspace:*",
         "@olympus/connector-archive-imports": "workspace:*",
         "@olympus/connector-dropbox": "workspace:*",
         "@olympus/connector-evernote": "workspace:*",
         "@olympus/connector-gdrive": "workspace:*",
         "@olympus/connector-gmail": "workspace:*",
+        "@olympus/connector-immich": "workspace:*",
         "@olympus/connector-local-files": "workspace:*",
         "@olympus/connector-readwise": "workspace:*",
         "@olympus/connector-telegram": "workspace:*",
@@ -365,6 +381,8 @@
 
     "@olympus/connector-apple-messages": ["@olympus/connector-apple-messages@workspace:connectors/apple-messages"],
 
+    "@olympus/connector-apple-photos": ["@olympus/connector-apple-photos@workspace:connectors/apple-photos"],
+
     "@olympus/connector-archive-imports": ["@olympus/connector-archive-imports@workspace:connectors/archive-imports"],
 
     "@olympus/connector-dropbox": ["@olympus/connector-dropbox@workspace:connectors/dropbox"],
@@ -374,6 +392,8 @@
     "@olympus/connector-gdrive": ["@olympus/connector-gdrive@workspace:connectors/gdrive"],
 
     "@olympus/connector-gmail": ["@olympus/connector-gmail@workspace:connectors/gmail"],
+
+    "@olympus/connector-immich": ["@olympus/connector-immich@workspace:connectors/immich"],
 
     "@olympus/connector-local-files": ["@olympus/connector-local-files@workspace:connectors/local-files"],
 

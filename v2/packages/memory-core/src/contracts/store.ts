@@ -139,6 +139,10 @@ export interface Store {
     readonly item_id: string;
     readonly helper_rel: string;
   }): Promise<'placed' | 'not_wanted' | 'failed'>;
+  placeOriginalBytes?(input: {
+    readonly item_id: string;
+    readonly bytes: Uint8Array;
+  }): Promise<'placed' | 'not_wanted' | 'failed'>;
 
   upsertItem(input: UpsertItemInput): Promise<UpsertItemResult>;
   recordJudgeVerdict(input: RecordJudgeVerdictInput): Promise<RecordJudgeVerdictResult>;

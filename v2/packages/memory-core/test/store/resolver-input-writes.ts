@@ -5,6 +5,7 @@ import type { Store } from '../../src/contracts/store.ts';
 export const resolverInputWrites = {
   settleJournal: false,
   placeOriginal: false,
+  placeOriginalBytes: false,
   applyFolderMembers: true,
   upsertItem: true,
   recordJudgeVerdict: true, // A verdict for the current body hash is a resolver input.

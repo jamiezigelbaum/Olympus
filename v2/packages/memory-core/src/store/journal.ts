@@ -3,7 +3,7 @@
 // Database triggers record debt atomically in `journal_state`, `originals_owed`, and `media_owed`.
 // `clearJournal` holds the sole checkpoint call site and the sole unlink call site.
 
-import { renameSync, unlinkSync } from 'node:fs';
+import { renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { accountHelperFolder, accountOriginalPath, mediaCachePath } from '../account-files.ts';
 import type { StoreJournalState } from '../contracts/store.ts';
@@ -249,6 +249,73 @@ export function placeOriginalLocked(
         if (!dstDir.ok) return 'failed';
         try {
           renameSync(src.fullPath, join(dstDir.fullPath, basename(destPath)));
+          return 'placed';
+        } catch {
+          return 'failed';
+        }
+      })(),
+    );
+  } catch {
+    return 'failed';
+  }
+}
+
+const ORIGINAL_FILE_MODE = 0o600; // number-ok: POSIX owner-only file permissions
+
+/**
+ * Places a committed item's inline local original bytes under the store's write lock
+ * (used for pushed thumbnail payloads over `/v1/ingest`).
+ */
+export function placeOriginalBytesLocked(
+  db: SqliteDatabase,
+  dataDir: string,
+  limits: Limits,
+  readonly: boolean,
+  input: { readonly item_id: string; readonly bytes: Uint8Array },
+): 'placed' | 'not_wanted' | 'failed' {
+  if (
+    readonly ||
+    input.bytes.byteLength === 0 ||
+    input.bytes.byteLength > limits.EXTRACT_MAX_FILE_BYTES
+  ) {
+    return 'failed';
+  }
+  try {
+    return withNoWait(db, limits, false, () =>
+      db.transaction<'placed' | 'not_wanted' | 'failed'>(() => {
+        const row = db
+          .prepare(
+            'SELECT account_id, status, tier, original FROM items WHERE id = ?',
+            'place_item_bytes',
+          )
+          .get<{ account_id: string; status: string; tier: number; original: string | null }>(
+            input.item_id,
+          );
+        if (
+          !row ||
+          row.status !== 'live' ||
+          Number(row.tier) === LEVEL_SECRET ||
+          originalKindFromRaw(row.original) !== 'local'
+        ) {
+          return 'not_wanted';
+        }
+        let destPath: string;
+        try {
+          destPath = accountOriginalPath(dataDir, row.account_id, input.item_id);
+        } catch {
+          return 'failed';
+        }
+        const dst = walkPathUnderDataDir(dataDir, destPath, { createDirs: false, leaf: 'file' });
+        if (!dst.ok && !dst.notFound) return 'failed';
+        const dstDir = walkPathUnderDataDir(dataDir, dirname(destPath), {
+          createDirs: true,
+          leaf: 'dir',
+        });
+        if (!dstDir.ok) return 'failed';
+        try {
+          writeFileSync(join(dstDir.fullPath, basename(destPath)), input.bytes, {
+            mode: ORIGINAL_FILE_MODE,
+          });
           return 'placed';
         } catch {
           return 'failed';

@@ -241,7 +241,14 @@ export async function retrieveCandidates(
   }
 
   const rerankCap = deps.limits.RERANK_MAX_CANDIDATES;
-  if (rerankCap > 0 && ranked.length > 1 && deps.models.getActiveModel('rerank')) {
+  const allVisualChunks =
+    ranked.length > 0 && ranked.slice(0, rerankCap).every((c) => c.heading === 'Visual embedding');
+  if (
+    rerankCap > 0 &&
+    ranked.length > 1 &&
+    !allVisualChunks &&
+    deps.models.getActiveModel('rerank')
+  ) {
     const head = ranked.slice(0, rerankCap);
     const docs = head.map((c) => {
       const it = itemsById.get(c.item_id)!;

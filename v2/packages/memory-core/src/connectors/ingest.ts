@@ -32,6 +32,7 @@ import {
 import { buildItemOriginal, validateBatchLocalAttachments } from './local-files.ts';
 import { validateNormalizedBatch } from './validate.ts';
 
+export { validateNormalizedBatch };
 export type { IngestEnvelope, IngestHandler, IngestItemError, IngestResponse };
 
 export class InvalidBatchError extends Error {
@@ -147,6 +148,7 @@ const orderExternal = <
 
 function inferExtractStatus(item: NormalizedItem): ExtractStatus {
   const hasBody = item.body_text != null;
+  if (item.defer_media_extract === true && hasBody && item.status !== 'deleted') return 'ready';
   if (item.attachment_ref && item.status !== 'deleted') return 'pending';
   return hasBody || !EXTRACT_MEDIA.has(item.media_kind) ? 'ready' : 'pending';
 }
@@ -277,6 +279,7 @@ export async function commitNormalizedBatch(
     let filtered = 0;
     const errors: IngestItemError[] = [];
     const keptLocalPlacements: { readonly itemId: string; readonly helperRel: string }[] = [];
+    const keptInlinePlacements: { readonly itemId: string; readonly bytes: Uint8Array }[] = [];
     const droppedExternalIds = new Set<string>();
 
     await store.withWriteBatch(async (tx) => {
@@ -491,6 +494,14 @@ export async function commitNormalizedBatch(
           const helperRel = localCheck.helperRels.get(item);
           if (res.original === 'local' && helperRel !== undefined) {
             keptLocalPlacements.push({ itemId: res.item_id, helperRel });
+          } else if (
+            res.original === 'local' &&
+            item.attachment_ref?.inline_bytes_base64 !== undefined
+          ) {
+            keptInlinePlacements.push({
+              itemId: res.item_id,
+              bytes: Buffer.from(item.attachment_ref.inline_bytes_base64.trim(), 'base64'),
+            });
           }
           if (res.created) {
             accepted += 1;
@@ -525,6 +536,14 @@ export async function commitNormalizedBatch(
       const outcome = await store.placeOriginal({ item_id: itemId, helper_rel: helperRel });
       if (outcome !== 'placed' && outcome !== 'not_wanted') {
         throw new Error(`Failed to place local original for item ${itemId}`);
+      }
+    }
+    if (keptInlinePlacements.length > 0 && store.placeOriginalBytes) {
+      for (const { itemId, bytes } of keptInlinePlacements) {
+        const outcome = await store.placeOriginalBytes({ item_id: itemId, bytes });
+        if (outcome !== 'placed' && outcome !== 'not_wanted') {
+          throw new Error(`Failed to place inline original for item ${itemId}`);
+        }
       }
     }
 

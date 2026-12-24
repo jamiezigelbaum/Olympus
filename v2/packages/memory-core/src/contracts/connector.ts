@@ -160,6 +160,8 @@ export interface NormalizedFolder {
 export interface NormalizedAttachmentRef {
   readonly url?: string;
   readonly local_path?: string;
+  /** Base64-encoded inline binary payload (e.g. a pushed thumbnail over `/v1/ingest`). */
+  readonly inline_bytes_base64?: string;
   readonly mime_type: string;
   readonly filename?: string;
   readonly size_bytes?: number;
@@ -185,6 +187,12 @@ export interface NormalizedItem {
   readonly status?: ItemStatus;
   readonly superseded_by_external_id?: string | null;
   readonly attachment_ref?: NormalizedAttachmentRef;
+  /**
+   * When true and `body_text` is present, marks `extract_status = 'ready'` on ingest
+   * even when `attachment_ref` is attached (e.g. photo libraries indexed via metadata +
+   * visual embeddings without flooding background VLM `see` queues).
+   */
+  readonly defer_media_extract?: boolean;
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 

@@ -1,6 +1,9 @@
 // Derived queue stage runners: screen, judge, and embed
 // (Plan 3.2, 7, R9, P12, Amendments 2, 4, 5, 9).
 
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { accountOriginalPath } from '../account-files.ts';
 import type { HelperTable } from '../connectors/helpers.ts';
 import { orderByParent } from '../connectors/ingest.ts';
 import type { ConnectorRegistryView } from '../connectors/registry.ts';
@@ -12,6 +15,7 @@ import { isModelCallError, type ModelRouter } from '../contracts/model-provider.
 import type { SortStage, SortStageItem } from '../contracts/sort-stage.ts';
 import type { ExtractWorkLane, ScopedItem, Store, UpsertChunkInput } from '../contracts/store.ts';
 import { JUDGE_SHORT_ITEM_MAX_CHARS } from '../contracts/store-types.ts';
+import { walkPathUnderDataDir } from '../layout-walk.ts';
 import type { Limits } from '../limits.ts';
 import type { OwnedDir } from '../owned-dir.ts';
 import { LEVEL_SECRET, type ReadScope, type WorkStage } from '../types.ts';
@@ -291,6 +295,9 @@ export async function runEmbedStage(ctx: StageContext): Promise<boolean> {
   if (items.length === 0) return false;
   const version = await ctx.store.getActiveIndexVersion();
   if (!version) return false;
+  const itemsById = new Map(items.map((it) => [it.item_id, it]));
+  const embedSpec = ctx.models.getActiveModel('embed');
+  const canEmbedImages = Boolean(ctx.dataDir && embedSpec?.capabilities.image_embed === true);
   return withStageFlight(ctx, 'embed', items.length, async () => {
     try {
       await ctx.supervisor.prepareEmbed(
@@ -371,6 +378,73 @@ export async function runEmbedStage(ctx: StageContext): Promise<boolean> {
                 members: d.members,
               });
               for (const m of d.members) members.add(m.item_id);
+            }
+            const anchorItem = itemsById.get(anchorId);
+            if (
+              canEmbedImages &&
+              ctx.dataDir &&
+              anchorItem?.media_kind === 'image' &&
+              anchorDrafts.length > 0 &&
+              !ctx.signal.aborted
+            ) {
+              const origPath = accountOriginalPath(ctx.dataDir, anchorItem.account_id, anchorId);
+              const check = walkPathUnderDataDir(ctx.dataDir, origPath, {
+                createDirs: false,
+                leaf: 'file',
+              });
+              if (
+                check.ok &&
+                check.stat &&
+                check.stat.size >= ctx.limits.PHOTO_MIN_BYTES &&
+                check.stat.size <= ctx.limits.EXTRACT_MAX_FILE_BYTES
+              ) {
+                try {
+                  const imgEmbedId = `${anchorId}#img`;
+                  const imgRes = await ctx.models.run(
+                    'embed',
+                    {
+                      items: [
+                        { id: imgEmbedId, image_path: check.fullPath, task: 'document' as const },
+                      ],
+                    },
+                    { signal: ctx.signal, priority: 'background' },
+                  );
+                  const imgVec = imgRes.output.vectors.find((v) => v.id === imgEmbedId);
+                  if (imgVec) {
+                    const imgBytes = await readFile(check.fullPath);
+                    const imgSha = createHash('sha256').update(imgBytes).digest('hex');
+                    const firstDraft = anchorDrafts[0]!;
+                    const buf = imgVec.vector.buffer;
+                    chunks.push({
+                      last_item_id: firstDraft.lastItemId,
+                      chunk_index: anchorDrafts.length,
+                      heading: 'Visual embedding',
+                      start_char: 0,
+                      end_char: firstDraft.endChar,
+                      text: firstDraft.text,
+                      text_hash: createHash('sha256').update(`image:${imgSha}`).digest('hex'),
+                      embedding: new Uint8Array(
+                        buf.slice(
+                          imgVec.vector.byteOffset,
+                          imgVec.vector.byteOffset + imgVec.vector.byteLength,
+                        ),
+                      ),
+                      embedding_model: imgRes.model_short_name,
+                      embedding_dim: imgVec.dim,
+                      index_version: version,
+                      members: firstDraft.members,
+                    });
+                  }
+                } catch (err) {
+                  if (
+                    err instanceof WorkerDiedError ||
+                    (isModelCallError(err) && err.kind === 'cancelled')
+                  ) {
+                    throw err;
+                  }
+                  // Non-fatal: keep text metadata chunks if visual embed fails on a single image.
+                }
+              }
             }
             if (chunks.length > 0) {
               const res = await ctx.store.replaceChunks({

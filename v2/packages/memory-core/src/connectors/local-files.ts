@@ -206,6 +206,11 @@ export function buildItemOriginal(item: NormalizedItem): ItemOriginal | null | u
     ...(ref.size_bytes !== undefined ? { size_bytes: ref.size_bytes } : {}),
   };
   if (ref.local_path !== undefined) return { kind: 'local', ...common };
+  if (ref.inline_bytes_base64 !== undefined) {
+    const sizeBytes =
+      ref.size_bytes ?? Buffer.from(ref.inline_bytes_base64.trim(), 'base64').byteLength;
+    return { kind: 'local', ...common, size_bytes: sizeBytes };
+  }
   if (ref.url !== undefined) return { kind: 'remote', url: ref.url, ...common };
   return undefined;
 }

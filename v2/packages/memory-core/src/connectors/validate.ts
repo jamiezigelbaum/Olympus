@@ -95,12 +95,15 @@ function checkIdentityArray(
   }
 }
 
+const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+
 function checkItem(
   raw: unknown,
   idx: number,
   mode: 'connector' | 'push',
   localSpec: SourceLocalSpec | undefined,
   maxItems: number,
+  maxInlineBytes: number,
   err: BatchValidationError[],
 ): void {
   const fb = `items[${idx}]`;
@@ -127,6 +130,9 @@ function checkItem(
   }
   if (raw.saved_at_estimated !== undefined && typeof raw.saved_at_estimated !== 'boolean') {
     add('saved_at_estimated must be a boolean');
+  }
+  if (raw.defer_media_extract !== undefined && typeof raw.defer_media_extract !== 'boolean') {
+    add('defer_media_extract must be a boolean');
   }
   for (const f of ['folder_external_ids', 'reply_to_external_ids'] as const) {
     if (raw[f] !== undefined) checkStrArray(raw[f], id, f, maxItems, err);
@@ -165,6 +171,24 @@ function checkItem(
           if (pathErr !== null) add(`attachment_ref.local_path invalid: ${pathErr}`);
           else if (!localRelInside(a.local_path, localSpec.handover)) {
             add('attachment_ref.local_path must lie inside handover');
+          }
+        }
+      }
+      if (a.inline_bytes_base64 !== undefined) {
+        if (a.local_path !== undefined) {
+          add('attachment_ref.inline_bytes_base64 cannot be combined with local_path');
+        } else if (!isStr(a.inline_bytes_base64)) {
+          add('attachment_ref.inline_bytes_base64 invalid');
+        } else {
+          const compact = a.inline_bytes_base64.replace(/\s+/g, '');
+          if (compact.length === 0 || compact.length % 4 !== 0 || !BASE64_RE.test(compact)) {
+            add('attachment_ref.inline_bytes_base64 must be valid base64');
+          } else {
+            const pad = compact.endsWith('==') ? 2 : compact.endsWith('=') ? 1 : 0;
+            const decodedLen = (compact.length * 3) / 4 - pad;
+            if (decodedLen <= 0 || decodedLen > maxInlineBytes) {
+              add('attachment_ref.inline_bytes_base64 exceeds API_REQUEST_MAX_BYTES');
+            }
           }
         }
       }
@@ -312,8 +336,17 @@ export function validateNormalizedBatch(
     checkStrArray(entry.item_external_ids, fid, 'folder_members.item_external_ids', maxItems, err);
   });
   if (!itemsOversized) {
+    const maxInlineBytes = options.limits.API_REQUEST_MAX_BYTES;
     for (let idx = 0; idx < raw.items.length; idx += 1) {
-      checkItem(raw.items[idx], idx, options.mode, options.localSpec, maxItems, err);
+      checkItem(
+        raw.items[idx],
+        idx,
+        options.mode,
+        options.localSpec,
+        maxItems,
+        maxInlineBytes,
+        err,
+      );
     }
   }
   if (raw.cursor !== undefined && !isObj(raw.cursor)) {

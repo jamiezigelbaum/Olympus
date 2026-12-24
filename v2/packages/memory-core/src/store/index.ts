@@ -9,7 +9,7 @@ import { openDatabase } from './driver.ts';
 import { createStoreEntities } from './entities.ts';
 import { invalidateFolderTreeCache, readFolderTreeLevel } from './folder-tree.ts';
 import { readIngestionAudit, reconcileIngestionTx } from './ingestion.ts';
-import { createJournalSettler, placeOriginalLocked } from './journal.ts';
+import { createJournalSettler, placeOriginalBytesLocked, placeOriginalLocked } from './journal.ts';
 import { deleteSourceDataTx, snapshotStoreTo } from './lifecycle.ts';
 import { readSchemaVersion, runMigrations } from './migrate.ts';
 import { pruneFilteredItemsTx } from './prune.ts';
@@ -75,6 +75,8 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
       return db.runAsyncTransaction(() => fn(txStore));
     },
     placeOriginal: async (input) => placeOriginalLocked(db, dataDir, limits, readonly, input),
+    placeOriginalBytes: async (input) =>
+      placeOriginalBytesLocked(db, dataDir, limits, readonly, input),
     applyFolderMembers: async (input) => applyFolderMembersTx(db, limits, input),
     applyOwnerRuleChange: async (change, opts) => applyOwnerRuleChangeTx(db, limits, change, opts),
     checkOwnerRuleChange: async (change) => evaluateOwnerRuleChange(db, limits, change),
@@ -232,6 +234,9 @@ export async function openStore(dataDir: string, deps: StoreDeps): Promise<Store
     },
     placeOriginal: guardWrite(async (input) =>
       placeOriginalLocked(db, dataDir, limits, readonly, input),
+    ),
+    placeOriginalBytes: guardWrite(async (input) =>
+      placeOriginalBytesLocked(db, dataDir, limits, readonly, input),
     ),
     applyFolderMembers: guardWrite(async (input) => {
       const result = applyFolderMembersTx(db, limits, input);

@@ -1,0 +1,699 @@
+#!/usr/bin/env python3
+"""Read-only Immich -> Olympus 2.0 push syncer (`ai.olympusplugin.immich-sync`).
+
+Reads metadata, albums, and thumbnails from a local Immich server (default
+http://127.0.0.1:2283/api), converts WebP thumbnails to JPEG when needed, and
+pushes NormalizedBatch payloads with `defer_media_extract: true` to Olympus
+2.0 `POST /v1/ingest`.
+
+Security:
+  - Strictly read-only against Immich (never modifies Immich assets/albums/tags).
+  - Stores the scoped Olympus `immich` ingest token in macOS Keychain
+    (service `ai.olympusplugin.immich-sync`), never in a LaunchAgent plist.
+  - Refuses plaintext HTTP for non-loopback Olympus URLs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+LAUNCH_LABEL = "ai.olympusplugin.immich-sync"
+KEYCHAIN_SERVICE = "ai.olympusplugin.immich-sync"
+KEYCHAIN_ACCOUNT = "olympus-ingest-token"
+DEFAULT_IMMICH_KEYCHAIN_SERVICE = "immich-api"
+DEFAULT_IMMICH_KEYCHAIN_ACCOUNT = "jamie"
+DEFAULT_IMMICH_URL = "http://127.0.0.1:2283/api"
+STATE_DIR = Path.home() / ".local" / "state" / "olympus-immich-sync"
+CONFIG_PATH = STATE_DIR / "config.json"
+CURSOR_PATH = STATE_DIR / "cursor.json"
+LOCK_PATH = STATE_DIR / "sync.lock"
+PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCH_LABEL}.plist"
+LOG_PATH = Path.home() / "Library" / "Logs" / "OlympusImmichSync.log"
+
+BATCH_ITEMS = 12
+MAX_BATCH_BYTES = 750_000
+MAX_THUMB_BYTES = 180_000
+SCREENSHOT_RE = re.compile(
+    r"(?:^|[\s/_-])(?:screen\s*shot|screenshot|captura|bildschirmfoto|capture\s+d['’]ecran|rp_replay)",
+    re.IGNORECASE,
+)
+
+
+def is_loopback_host(host: str | None) -> bool:
+    return (host or "").lower() in ("127.0.0.1", "localhost", "::1")
+
+
+def validate_olympus_url(raw_url: str) -> str:
+    parsed = urllib.parse.urlparse(raw_url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid Olympus URL: {raw_url}")
+    if parsed.scheme == "http" and not is_loopback_host(parsed.hostname):
+        raise ValueError("Refusing plaintext HTTP for non-loopback Olympus URL (use https://)")
+    return raw_url.strip().rstrip("/")
+
+
+def keychain_get(service: str, account: str) -> str | None:
+    if sys.platform != "darwin":
+        return None
+    proc = subprocess.run(
+        ["/usr/bin/security", "find-generic-password", "-s", service, "-a", account, "-w"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    val = proc.stdout.strip()
+    return val or None
+
+
+def keychain_set(service: str, account: str, secret: str) -> None:
+    subprocess.run(
+        [
+            "/usr/bin/security",
+            "add-generic-password",
+            "-U",
+            "-s",
+            service,
+            "-a",
+            account,
+            "-w",
+            secret,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def keychain_delete(service: str, account: str) -> None:
+    subprocess.run(
+        ["/usr/bin/security", "delete-generic-password", "-s", service, "-a", account],
+        capture_output=True,
+        text=True,
+    )
+
+
+def load_json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def parse_iso_ms(raw: str | None) -> int | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return int(dt.timestamp() * 1000)
+
+
+def clean_str(val: Any) -> str | None:
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    return s if s else None
+
+
+def classify_origin(asset: dict[str, Any]) -> str:
+    filename = clean_str(asset.get("originalFileName")) or ""
+    path = clean_str(asset.get("originalPath")) or ""
+    mime = (clean_str(asset.get("originalMimeType")) or "").lower()
+    exif = asset.get("exifInfo") or {}
+    make = clean_str(exif.get("make"))
+    model = clean_str(exif.get("model"))
+    if SCREENSHOT_RE.search(filename) or SCREENSHOT_RE.search(path):
+        return "screenshot"
+    if make or model:
+        return "camera_original"
+    if mime == "image/png" and re.match(r"^img_\d+", filename, re.IGNORECASE):
+        return "screenshot"
+    return "saved_or_scan"
+
+
+def convert_to_jpeg(raw_bytes: bytes, content_type: str, work_dir: Path) -> tuple[bytes, str]:
+    if raw_bytes[:3] == b"\xff\xd8\xff":
+        return raw_bytes, "image/jpeg"
+    sips = "/usr/bin/sips" if Path("/usr/bin/sips").exists() else shutil.which("sips")
+    if sips:
+        src = work_dir / "thumb.in"
+        dst = work_dir / "thumb.jpg"
+        src.write_bytes(raw_bytes)
+        proc = subprocess.run(
+            [sips, "-s", "format", "jpeg", "-s", "formatOptions", "78", str(src), "--out", str(dst)],
+            capture_output=True,
+        )
+        if proc.returncode == 0 and dst.exists():
+            jpg = dst.read_bytes()
+            if jpg[:3] == b"\xff\xd8\xff":
+                return jpg, "image/jpeg"
+    ffmpeg = "/opt/homebrew/bin/ffmpeg" if Path("/opt/homebrew/bin/ffmpeg").exists() else shutil.which("ffmpeg")
+    if ffmpeg:
+        src = work_dir / "thumb.in"
+        dst = work_dir / "thumb.jpg"
+        src.write_bytes(raw_bytes)
+        proc = subprocess.run(
+            [ffmpeg, "-y", "-loglevel", "error", "-i", str(src), "-q:v", "5", str(dst)],
+            capture_output=True,
+        )
+        if proc.returncode == 0 and dst.exists():
+            jpg = dst.read_bytes()
+            if jpg[:3] == b"\xff\xd8\xff":
+                return jpg, "image/jpeg"
+    return raw_bytes, (content_type.split(";")[0].strip() or "image/webp")
+
+
+def immich_json(api_base: str, api_key: str, path: str, body: dict[str, Any] | None = None) -> Any:
+    url = api_base.rstrip("/") + path
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST" if body is not None else "GET",
+        headers={"x-api-key": api_key, "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read()
+        return json.loads(raw.decode("utf-8")) if raw else None
+
+
+def immich_thumbnail(api_base: str, api_key: str, asset_id: str, work_dir: Path) -> tuple[bytes, str] | None:
+    url = f"{api_base.rstrip('/')}/assets/{urllib.parse.quote(asset_id)}/thumbnail?size=thumbnail"
+    req = urllib.request.Request(url, headers={"x-api-key": api_key})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read()
+            ctype = resp.headers.get("Content-Type", "image/webp")
+    except urllib.error.HTTPError:
+        return None
+    if not raw:
+        return None
+    jpg, mime = convert_to_jpeg(raw, ctype, work_dir)
+    if len(jpg) > MAX_THUMB_BYTES:
+        return None
+    return jpg, mime
+
+
+def build_item(
+    asset: dict[str, Any],
+    album_ids: list[str],
+    album_names: list[str],
+    synced_at_ms: int,
+    thumb: tuple[bytes, str] | None,
+) -> dict[str, Any]:
+    asset_id = str(asset["id"])
+    is_trashed = asset.get("isTrashed") is True
+    exif = asset.get("exifInfo") or {}
+    authored_ms = (
+        parse_iso_ms(exif.get("dateTimeOriginal"))
+        or parse_iso_ms(asset.get("localDateTime"))
+        or parse_iso_ms(asset.get("fileCreatedAt"))
+    )
+    saved_ms = parse_iso_ms(asset.get("updatedAt")) or authored_ms or synced_at_ms
+    origin_kind = classify_origin(asset)
+    filename = clean_str(asset.get("originalFileName")) or f"{asset_id}.jpg"
+    origin_label = (
+        "Camera original"
+        if origin_kind == "camera_original"
+        else ("Screenshot" if origin_kind == "screenshot" else "Saved image or scan")
+    )
+
+    lines = [f"Photo: {filename}", f"Origin: {origin_label}"]
+    if authored_ms is not None:
+        iso = datetime.datetime.fromtimestamp(authored_ms / 1000, tz=datetime.timezone.utc).strftime(
+            "%Y-%m-%d %H:%M:%S UTC"
+        )
+        lines.append(f"Captured: {iso}")
+    cam = [x for x in (clean_str(exif.get("make")), clean_str(exif.get("model")), clean_str(exif.get("lensModel"))) if x]
+    if cam:
+        lines.append("Camera: " + " ".join(cam))
+    w = asset.get("width") or exif.get("exifImageWidth")
+    h = asset.get("height") or exif.get("exifImageHeight")
+    if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+        lines.append(f"Dimensions: {w}x{h}")
+    orig_path = clean_str(asset.get("originalPath"))
+    if orig_path:
+        lines.append(f"Path: {orig_path}")
+    if album_names:
+        lines.append("Albums: " + ", ".join(album_names))
+    raw_tags = list(asset.get("tags") or []) + list(exif.get("tags") or [])
+    tags = sorted({t for t in (clean_str(x if isinstance(x, str) else (x.get("name") if isinstance(x, dict) else None)) for x in raw_tags) if t})
+    if tags:
+        lines.append("Tags: " + ", ".join(tags))
+    place = [x for x in (clean_str(exif.get("city")), clean_str(exif.get("state")), clean_str(exif.get("country"))) if x]
+    if place:
+        lines.append("Place: " + ", ".join(place))
+    flags = []
+    if asset.get("isFavorite"):
+        flags.append("favorite")
+    if asset.get("isEdited"):
+        flags.append("edited")
+    if asset.get("isArchived"):
+        flags.append("archived")
+    if asset.get("livePhotoVideoId"):
+        flags.append("live_photo")
+    if flags:
+        lines.append("Flags: " + ", ".join(flags))
+    desc = clean_str(exif.get("description"))
+    if desc:
+        lines.append(f"Description: {desc}")
+
+    meta: dict[str, Any] = {
+        "immich_asset_id": asset_id,
+        "origin_kind": origin_kind,
+    }
+    if orig_path:
+        meta["original_path"] = orig_path
+    if clean_str(asset.get("originalMimeType")):
+        meta["original_mime_type"] = clean_str(asset.get("originalMimeType"))
+    if clean_str(asset.get("checksum")):
+        meta["checksum"] = clean_str(asset.get("checksum"))
+    if clean_str(asset.get("duplicateId")):
+        meta["duplicate_id"] = clean_str(asset.get("duplicateId"))
+    if clean_str(exif.get("make")):
+        meta["camera_make"] = clean_str(exif.get("make"))
+    if clean_str(exif.get("model")):
+        meta["camera_model"] = clean_str(exif.get("model"))
+    if isinstance(w, int) and w > 0:
+        meta["width"] = w
+    if isinstance(h, int) and h > 0:
+        meta["height"] = h
+    if asset.get("isEdited"):
+        meta["is_edited"] = True
+    if asset.get("isFavorite"):
+        meta["is_favorite"] = True
+    if asset.get("isArchived"):
+        meta["is_archived"] = True
+    if asset.get("livePhotoVideoId"):
+        meta["is_live_photo"] = True
+    if tags:
+        meta["tags"] = tags
+
+    item: dict[str, Any] = {
+        "part": "photos",
+        "external_id": f"immich:{asset_id}",
+        "media_kind": "image",
+        "title": filename,
+        "body_text": None if is_trashed else "\n".join(lines),
+        "authored_at": authored_ms,
+        "saved_at": saved_ms,
+        "status": "deleted" if is_trashed else "live",
+        "defer_media_extract": True,
+        "metadata": meta,
+    }
+    if album_ids:
+        item["folder_external_ids"] = [f"album:{aid}" for aid in album_ids]
+    if not is_trashed and thumb is not None:
+        jpg_bytes, mime = thumb
+        item["attachment_ref"] = {
+            "inline_bytes_base64": base64.b64encode(jpg_bytes).decode("ascii"),
+            "mime_type": mime,
+            "filename": f"{asset_id}.jpg",
+            "size_bytes": len(jpg_bytes),
+        }
+    return item
+
+
+def push_batch(
+    olympus_url: str,
+    account_id: str,
+    ingest_token: str,
+    batch: dict[str, Any],
+) -> dict[str, Any]:
+    payload = {
+        "account_id": account_id,
+        "source": "immich",
+        "part": "photos",
+        "batch": batch,
+    }
+    raw = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{olympus_url}/v1/ingest",
+        data=raw,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {ingest_token}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Olympus /v1/ingest failed ({exc.code}): {body[:500]}") from exc
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    url = validate_olympus_url(args.url)
+    token = sys.stdin.read().strip() if args.token_stdin else (args.token or "").strip()
+    if not token:
+        print("ERROR: ingest token required (--token-stdin)", file=sys.stderr)
+        return 2
+    keychain_set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, token)
+    cfg = {
+        "olympus_url": url,
+        "account_id": args.account_id,
+        "immich_url": args.immich_url.rstrip("/"),
+        "immich_keychain_service": args.immich_keychain_service,
+        "immich_keychain_account": args.immich_keychain_account,
+    }
+    save_json(CONFIG_PATH, cfg)
+    if not args.no_launchagent:
+        PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+        script_path = str(Path(__file__).resolve())
+        plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{LAUNCH_LABEL}</string>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>{script_path}</string>
+    <string>sync</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>3600</integer>
+  <key>StandardOutPath</key>
+  <string>{LOG_PATH}</string>
+  <key>StandardErrorPath</key>
+  <string>{LOG_PATH}</string>
+</dict>
+</plist>
+"""
+        PLIST_PATH.write_text(plist, encoding="utf-8")
+        subprocess.run(["/bin/launchctl", "bootout", f"gui/{os.getuid()}", str(PLIST_PATH)], capture_output=True)
+        subprocess.run(["/bin/launchctl", "bootstrap", f"gui/{os.getuid()}", str(PLIST_PATH)], check=True)
+    print(json.dumps({"ok": True, "config": str(CONFIG_PATH), "launchagent": None if args.no_launchagent else str(PLIST_PATH)}))
+    return 0
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    cfg = load_json(CONFIG_PATH)
+    cur = load_json(CURSOR_PATH)
+    has_ingest = keychain_get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) is not None
+    immich_svc = cfg.get("immich_keychain_service", DEFAULT_IMMICH_KEYCHAIN_SERVICE)
+    immich_acct = cfg.get("immich_keychain_account", DEFAULT_IMMICH_KEYCHAIN_ACCOUNT)
+    has_immich = keychain_get(immich_svc, immich_acct) is not None
+    print(
+        json.dumps(
+            {
+                "configured": bool(cfg.get("olympus_url") and cfg.get("account_id")),
+                "olympus_url": cfg.get("olympus_url"),
+                "account_id": cfg.get("account_id"),
+                "immich_url": cfg.get("immich_url", DEFAULT_IMMICH_URL),
+                "has_ingest_token": has_ingest,
+                "has_immich_api_key": has_immich,
+                "launchagent_installed": PLIST_PATH.exists(),
+                "cursor": cur,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_uninstall(_args: argparse.Namespace) -> int:
+    if PLIST_PATH.exists():
+        subprocess.run(["/bin/launchctl", "bootout", f"gui/{os.getuid()}", str(PLIST_PATH)], capture_output=True)
+        PLIST_PATH.unlink(missing_ok=True)
+    keychain_delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+    print(json.dumps({"ok": True}))
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_fh = open(LOCK_PATH, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(json.dumps({"status": "locked", "message": "Another sync is already running"}))
+        return 0
+
+    cfg = load_json(CONFIG_PATH)
+    olympus_url = validate_olympus_url(args.url or cfg.get("olympus_url", ""))
+    account_id = (args.account_id or cfg.get("account_id", "")).strip()
+    immich_url = (args.immich_url or cfg.get("immich_url", DEFAULT_IMMICH_URL)).rstrip("/")
+    if not account_id:
+        print("ERROR: account_id missing (run install first or pass --account-id)", file=sys.stderr)
+        return 2
+
+    ingest_token = (
+        os.environ.get("OLYMPUS_INGEST_TOKEN", "").strip()
+        or keychain_get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+        or ""
+    )
+    if not ingest_token:
+        print("ERROR: Olympus ingest token not found in Keychain or OLYMPUS_INGEST_TOKEN", file=sys.stderr)
+        return 2
+
+    immich_key = (
+        os.environ.get("IMMICH_API_KEY", "").strip()
+        or keychain_get(
+            cfg.get("immich_keychain_service", DEFAULT_IMMICH_KEYCHAIN_SERVICE),
+            cfg.get("immich_keychain_account", DEFAULT_IMMICH_KEYCHAIN_ACCOUNT),
+        )
+        or ""
+    )
+    if not immich_key:
+        print("ERROR: Immich API key not found in Keychain or IMMICH_API_KEY", file=sys.stderr)
+        return 2
+
+    # Check Immich reachability gracefully (e.g. if Colima/Storage volume isn't mounted yet).
+    try:
+        immich_json(immich_url, immich_key, "/server/ping")
+    except Exception as exc:
+        print(json.dumps({"status": "unavailable", "message": f"Immich unreachable: {exc}"}))
+        return 0
+
+    cur = {} if args.full else load_json(CURSOR_PATH)
+    updated_after = cur.get("updated_after")
+    page = int(cur.get("resume_page") or 1)
+    max_items = args.limit if args.limit and args.limit > 0 else None
+    max_batches = args.max_batches if args.max_batches and args.max_batches > 0 else None
+
+    albums_raw = immich_json(immich_url, immich_key, "/albums") or []
+    folders: list[dict[str, Any]] = []
+    asset_albums: dict[str, tuple[list[str], list[str]]] = {}
+    for alb in albums_raw:
+        aid = clean_str(alb.get("id"))
+        aname = clean_str(alb.get("albumName")) or aid
+        if not aid or not aname:
+            continue
+        folders.append(
+            {
+                "external_id": f"album:{aid}",
+                "grouping_kind": "folder",
+                "name": aname,
+                "metadata": {
+                    "immich_album_id": aid,
+                    **({"asset_count": alb["assetCount"]} if isinstance(alb.get("assetCount"), int) else {}),
+                },
+            }
+        )
+        if not args.skip_album_members:
+            try:
+                detail = immich_json(immich_url, immich_key, f"/albums/{urllib.parse.quote(aid)}") or {}
+                for member in detail.get("assets") or []:
+                    mid = clean_str(member.get("id"))
+                    if not mid:
+                        continue
+                    ids, names = asset_albums.setdefault(mid, ([], []))
+                    ids.append(aid)
+                    names.append(aname)
+            except Exception:
+                pass
+
+    synced_at_ms = int(time.time() * 1000)
+    total_pushed = 0
+    total_created = 0
+    total_updated = 0
+    batches_sent = 0
+    max_updated = updated_after or ""
+    folders_sent = False
+
+    with tempfile.TemporaryDirectory(prefix="olympus-immich-") as tmpdir:
+        work_dir = Path(tmpdir)
+        while True:
+            page_size = 100
+            if max_items is not None:
+                remaining = max_items - total_pushed
+                if remaining <= 0:
+                    break
+                page_size = min(page_size, remaining)
+
+            body: dict[str, Any] = {
+                "page": page,
+                "size": page_size,
+                "type": "IMAGE",
+                "withExif": True,
+                "order": "asc",
+            }
+            if updated_after:
+                body["updatedAfter"] = updated_after
+            res = immich_json(immich_url, immich_key, "/search/metadata", body) or {}
+            assets_block = res.get("assets") or {}
+            raw_items = assets_block.get("items") or []
+            if not raw_items:
+                if max_updated:
+                    save_json(CURSOR_PATH, {"updated_after": max_updated, "last_sync_ms": synced_at_ms})
+                break
+
+            buf_items: list[dict[str, Any]] = []
+            buf_bytes = 0
+            for asset in raw_items:
+                aid = clean_str(asset.get("id"))
+                if not aid:
+                    continue
+                upd = clean_str(asset.get("updatedAt"))
+                if upd and upd > max_updated:
+                    max_updated = upd
+                aids, anames = asset_albums.get(aid, ([], []))
+                thumb = None if (asset.get("isTrashed") is True or args.no_thumbnails) else immich_thumbnail(
+                    immich_url, immich_key, aid, work_dir
+                )
+                item = build_item(asset, aids, anames, synced_at_ms, thumb)
+                item_size = len(json.dumps(item).encode("utf-8"))
+                if buf_items and (len(buf_items) >= BATCH_ITEMS or buf_bytes + item_size > MAX_BATCH_BYTES):
+                    batch_payload: dict[str, Any] = {"items": buf_items}
+                    if not folders_sent and folders:
+                        batch_payload["folders"] = folders
+                        folders_sent = True
+                    resp = push_batch(olympus_url, account_id, ingest_token, batch_payload)
+                    total_pushed += len(buf_items)
+                    total_created += int(resp.get("created", 0))
+                    total_updated += int(resp.get("updated", 0))
+                    batches_sent += 1
+                    buf_items = []
+                    buf_bytes = 0
+                    if max_batches is not None and batches_sent >= max_batches:
+                        break
+                buf_items.append(item)
+                buf_bytes += item_size
+                if max_items is not None and total_pushed + len(buf_items) >= max_items:
+                    break
+
+            if buf_items and (max_batches is None or batches_sent < max_batches):
+                batch_payload = {"items": buf_items}
+                if not folders_sent and folders:
+                    batch_payload["folders"] = folders
+                    folders_sent = True
+                next_page = assets_block.get("nextPage")
+                is_done = next_page is None and max_items is None and max_batches is None
+                if is_done:
+                    batch_payload["done"] = True
+                if max_updated:
+                    batch_payload["cursor"] = {"updated_after": max_updated}
+                resp = push_batch(olympus_url, account_id, ingest_token, batch_payload)
+                total_pushed += len(buf_items)
+                total_created += int(resp.get("created", 0))
+                total_updated += int(resp.get("updated", 0))
+                batches_sent += 1
+
+            next_page = assets_block.get("nextPage")
+            if max_items is not None and total_pushed >= max_items:
+                if not args.dry_cursor and max_updated:
+                    save_json(CURSOR_PATH, {"updated_after": updated_after, "resume_page": page + 1, "last_sync_ms": synced_at_ms})
+                break
+            if max_batches is not None and batches_sent >= max_batches:
+                if not args.dry_cursor:
+                    save_json(CURSOR_PATH, {"updated_after": updated_after, "resume_page": page + 1, "last_sync_ms": synced_at_ms})
+                break
+            if next_page is None:
+                save_json(CURSOR_PATH, {"updated_after": max_updated, "last_sync_ms": synced_at_ms})
+                break
+            page = int(next_page) if str(next_page).isdigit() else page + 1
+            save_json(CURSOR_PATH, {"updated_after": updated_after, "resume_page": page, "last_sync_ms": synced_at_ms})
+
+    print(
+        json.dumps(
+            {
+                "status": "ok",
+                "pushed": total_pushed,
+                "created": total_created,
+                "updated": total_updated,
+                "batches": batches_sent,
+                "albums": len(folders),
+                "cursor": load_json(CURSOR_PATH),
+            }
+        )
+    )
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Olympus 2.0 Immich push syncer")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_inst = sub.add_parser("install")
+    p_inst.add_argument("--url", required=True)
+    p_inst.add_argument("--account-id", required=True)
+    p_inst.add_argument("--immich-url", default=DEFAULT_IMMICH_URL)
+    p_inst.add_argument("--immich-keychain-service", default=DEFAULT_IMMICH_KEYCHAIN_SERVICE)
+    p_inst.add_argument("--immich-keychain-account", default=DEFAULT_IMMICH_KEYCHAIN_ACCOUNT)
+    p_inst.add_argument("--token")
+    p_inst.add_argument("--token-stdin", action="store_true")
+    p_inst.add_argument("--no-launchagent", action="store_true")
+    p_inst.set_defaults(func=cmd_install)
+
+    p_sync = sub.add_parser("sync")
+    p_sync.add_argument("--url")
+    p_sync.add_argument("--account-id")
+    p_sync.add_argument("--immich-url")
+    p_sync.add_argument("--limit", type=int)
+    p_sync.add_argument("--max-batches", type=int)
+    p_sync.add_argument("--full", action="store_true")
+    p_sync.add_argument("--dry-cursor", action="store_true")
+    p_sync.add_argument("--no-thumbnails", action="store_true")
+    p_sync.add_argument("--skip-album-members", action="store_true")
+    p_sync.set_defaults(func=cmd_sync)
+
+    p_st = sub.add_parser("status")
+    p_st.set_defaults(func=cmd_status)
+
+    p_un = sub.add_parser("uninstall")
+    p_un.set_defaults(func=cmd_uninstall)
+
+    args = ap.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

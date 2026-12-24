@@ -9,11 +9,13 @@ import {
   appleMessagesConnector,
   createAppleMessagesHelperTable,
 } from '@olympus/connector-apple-messages';
+import { applePhotosConnector } from '@olympus/connector-apple-photos';
 import { archiveImportsConnector } from '@olympus/connector-archive-imports';
 import { dropboxConnector } from '@olympus/connector-dropbox';
 import { evernoteConnector } from '@olympus/connector-evernote';
 import { gdriveConnector } from '@olympus/connector-gdrive';
 import { gmailConnector } from '@olympus/connector-gmail';
+import { immichConnector } from '@olympus/connector-immich';
 import { createLocalFilesHelperTable, localFilesConnector } from '@olympus/connector-local-files';
 import { readwiseConnector } from '@olympus/connector-readwise';
 import { createTelegramHelperTable, telegramConnector } from '@olympus/connector-telegram';
@@ -372,6 +374,8 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
     readwiseConnector,
     evernoteConnector,
     appleMessagesConnector,
+    applePhotosConnector,
+    immichConnector,
     archiveImportsConnector,
   ];
   const connectorRegistry = createConnectorRegistry(connectors.map((c) => c.descriptor));
