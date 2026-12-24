@@ -383,4 +383,43 @@ test('getIngestionAudit treats encrypted_pdf and migrated_unextracted with origi
     } finally {
       await store.close();
     }
+
+    // Verify ingestion audit queries bind to partial indexes / work_failures rather than scanning items.
+    const raw = await openDatabase(join(dataDir, 'olympus.db'), {
+      limits: DEFAULT_LIMITS,
+      readonly: true,
+    });
+    try {
+      const silentPlan = raw
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT COUNT(*) FROM items INDEXED BY idx_items_skipped_silent
+           WHERE status = 'live' AND tier != 30 AND extract_status = 'skipped' AND extract_error IS NULL`,
+        )
+        .all<{ detail: string }>(20);
+      assert.ok(silentPlan.some((r) => r.detail.includes('idx_items_skipped_silent')));
+
+      const failOrigPlan = raw
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT COUNT(*) FROM items INDEXED BY idx_items_failed_with_orig
+           WHERE status = 'live' AND tier != 30 AND extract_status = 'failed' AND original IS NOT NULL`,
+        )
+        .all<{ detail: string }>(20);
+      assert.ok(failOrigPlan.some((r) => r.detail.includes('idx_items_failed_with_orig')));
+
+      const parkedPlan = raw
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT i.source, COUNT(*) FROM work_failures wf
+           CROSS JOIN items i ON i.id = wf.item_id
+           WHERE wf.parked = 1 AND i.status = 'live' AND i.tier != 30
+           GROUP BY i.source`,
+        )
+        .all<{ detail: string }>(20);
+      assert.ok(parkedPlan.some((r) => r.detail.includes('SCAN wf')));
+      assert.ok(!parkedPlan.some((r) => r.detail.includes('SCAN i')));
+    } finally {
+      raw.close();
+    }
   }));

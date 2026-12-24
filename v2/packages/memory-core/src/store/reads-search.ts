@@ -727,6 +727,22 @@ function createStoreSearchReadersCore<S extends VerifiedReadAccess>(
            UNION
            SELECT m.id AS item_id, idn.person_id
            FROM matched m CROSS JOIN identities idn ON idn.id = m.sender_identity_id
+           WHERE m.sender_identity_id IS NOT NULL
+         )`,
+        `top_person AS (
+           SELECT person_id, COUNT(*) AS cnt
+           FROM mp
+           GROUP BY person_id
+           ORDER BY cnt DESC, person_id ASC
+           LIMIT ?
+         )`,
+        `top_folder AS (
+           SELECT ifd.folder_id, COUNT(*) AS cnt
+           FROM matched m
+           CROSS JOIN item_folders ifd ON ifd.item_id = m.id
+           GROUP BY ifd.folder_id
+           ORDER BY cnt DESC, ifd.folder_id ASC
+           LIMIT ?
          )`,
       );
 
@@ -758,17 +774,15 @@ function createStoreSearchReadersCore<S extends VerifiedReadAccess>(
            )
            UNION ALL
            SELECT * FROM (
-             SELECT 'person' AS kind, p.id AS key, p.display_name AS label, COUNT(*) AS cnt
-             FROM mp CROSS JOIN people p ON p.id = mp.person_id
-             GROUP BY p.id, p.display_name ORDER BY cnt DESC, key ASC LIMIT ?
+             SELECT 'person' AS kind, p.id AS key, p.display_name AS label, tp.cnt AS cnt
+             FROM top_person tp CROSS JOIN people p ON p.id = tp.person_id
+             ORDER BY tp.cnt DESC, p.id ASC
            )
            UNION ALL
            SELECT * FROM (
-             SELECT 'folder' AS kind, f.id AS key, f.name AS label, COUNT(DISTINCT m.id) AS cnt
-             FROM matched m
-             CROSS JOIN item_folders ifd ON ifd.item_id = m.id
-             CROSS JOIN folders f ON f.id = ifd.folder_id
-             GROUP BY f.id, f.name ORDER BY cnt DESC, key ASC LIMIT ?
+             SELECT 'folder' AS kind, f.id AS key, f.name AS label, tf.cnt AS cnt
+             FROM top_folder tf CROSS JOIN folders f ON f.id = tf.folder_id
+             ORDER BY tf.cnt DESC, f.id ASC
            )`,
           'cnt_srch_all',
         )
@@ -778,12 +792,12 @@ function createStoreSearchReadersCore<S extends VerifiedReadAccess>(
           LEVEL_SECRET,
           ...matchParams,
           ...parts.filterSql.params,
+          facetLimit,
+          facetLimit,
           cap + 1,
           facetLimit,
           MS_PER_SECOND,
           MS_PER_SECOND,
-          facetLimit,
-          facetLimit,
           facetLimit,
         );
 

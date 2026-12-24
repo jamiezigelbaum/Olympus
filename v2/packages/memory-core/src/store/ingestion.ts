@@ -182,17 +182,13 @@ export function readIngestionAuditInternal(
     .prepare(
       `SELECT i.source, COUNT(*) AS cnt
        FROM work_failures wf
-       JOIN items i ON i.id = wf.item_id
-       WHERE wf.parked = 1 AND i.status = 'live' AND i.tier != ?
+       CROSS JOIN items i ON i.id = wf.item_id
+       WHERE wf.parked = 1 AND i.status = 'live' AND i.tier != ${LEVEL_SECRET}
        GROUP BY i.source
        LIMIT ?`,
       'ing_audit_parked_src',
     )
-    .all<{ source: string; cnt: number }>(
-      AUDIT_BUCKET_MAX_ROWS,
-      LEVEL_SECRET,
-      AUDIT_BUCKET_MAX_ROWS,
-    );
+    .all<{ source: string; cnt: number }>(AUDIT_BUCKET_MAX_ROWS, AUDIT_BUCKET_MAX_ROWS);
   const parkedBySource = new Map(parkedBySourceRows.map((r) => [r.source, Number(r.cnt)]));
 
   let totalLive = 0;
@@ -224,18 +220,18 @@ export function readIngestionAuditInternal(
 
   const silentRow = db
     .prepare(
-      `SELECT COUNT(*) AS cnt FROM items
-       WHERE status = 'live' AND tier != ? AND extract_status = 'skipped' AND extract_error IS NULL`,
+      `SELECT COUNT(*) AS cnt FROM items INDEXED BY idx_items_skipped_silent
+       WHERE status = 'live' AND tier != ${LEVEL_SECRET} AND extract_status = 'skipped' AND extract_error IS NULL`,
       'ing_audit_silent',
     )
-    .get<{ cnt: number }>(LEVEL_SECRET);
+    .get<{ cnt: number }>();
   const silentSkipCount = Number(silentRow?.cnt ?? 0);
 
   const unexplainedSkipOrigRow = db
     .prepare(
       `${RESTRICTED_FOLDERS_CTE}
-       SELECT COUNT(*) AS cnt FROM items i
-       WHERE i.status = 'live' AND i.tier != ?
+       SELECT COUNT(*) AS cnt FROM items i INDEXED BY idx_items_skipped_with_orig
+       WHERE i.status = 'live' AND i.tier != ${LEVEL_SECRET}
          AND i.extract_status = 'skipped'
          AND i.original IS NOT NULL
          AND (i.extract_error IS NULL OR i.extract_error NOT IN ('names_only', 'unsupported', 'too_large', 'empty', 'encrypted_pdf', 'migrated_unextracted'))
@@ -246,18 +242,18 @@ export function readIngestionAuditInternal(
          )`,
       'ing_audit_skip_orig',
     )
-    .get<{ cnt: number }>(LEVEL_SECRET);
+    .get<{ cnt: number }>();
   const skippedWithOriginalUnexplained = Number(unexplainedSkipOrigRow?.cnt ?? 0);
 
   const recoverableFailedRow = db
     .prepare(
-      `SELECT COUNT(*) AS cnt FROM items
-       WHERE status = 'live' AND tier != ?
+      `SELECT COUNT(*) AS cnt FROM items INDEXED BY idx_items_failed_with_orig
+       WHERE status = 'live' AND tier != ${LEVEL_SECRET}
          AND extract_status = 'failed'
          AND original IS NOT NULL`,
       'ing_audit_rec_fail',
     )
-    .get<{ cnt: number }>(LEVEL_SECRET);
+    .get<{ cnt: number }>();
   const recoverableFailedCount = Number(recoverableFailedRow?.cnt ?? 0);
 
   const skipReasonRows = db
@@ -291,8 +287,8 @@ export function readIngestionAuditInternal(
          i.media_kind,
          CASE WHEN i.original IS NOT NULL THEN 1 ELSE 0 END AS has_orig,
          COUNT(*) AS cnt
-       FROM items i
-       WHERE i.status = 'live' AND i.tier != ? AND i.extract_status = 'failed'
+       FROM items i INDEXED BY idx_items_failed_extract
+       WHERE i.status = 'live' AND i.tier != ${LEVEL_SECRET} AND i.extract_status = 'failed'
        GROUP BY i.extract_error, i.source, i.media_kind, has_orig
        ORDER BY cnt DESC, i.source ASC
        LIMIT ?`,
@@ -304,7 +300,7 @@ export function readIngestionAuditInternal(
       media_kind: MediaKind;
       has_orig: number;
       cnt: number;
-    }>(AUDIT_BUCKET_MAX_ROWS, LEVEL_SECRET, AUDIT_BUCKET_MAX_ROWS);
+    }>(AUDIT_BUCKET_MAX_ROWS, AUDIT_BUCKET_MAX_ROWS);
 
   const parkedRows = db
     .prepare(
@@ -316,8 +312,8 @@ export function readIngestionAuditInternal(
          COUNT(*) AS cnt,
          MAX(wf.requeue_count) AS max_rq
        FROM work_failures wf
-       JOIN items i ON i.id = wf.item_id
-       WHERE wf.parked = 1 AND i.status = 'live' AND i.tier != ?
+       CROSS JOIN items i ON i.id = wf.item_id
+       WHERE wf.parked = 1 AND i.status = 'live' AND i.tier != ${LEVEL_SECRET}
        GROUP BY wf.stage, wf.last_error, i.source, i.media_kind
        ORDER BY cnt DESC, wf.stage ASC
        LIMIT ?`,
@@ -330,18 +326,18 @@ export function readIngestionAuditInternal(
       media_kind: MediaKind;
       cnt: number;
       max_rq: number;
-    }>(AUDIT_BUCKET_MAX_ROWS, LEVEL_SECRET, AUDIT_BUCKET_MAX_ROWS);
+    }>(AUDIT_BUCKET_MAX_ROWS, AUDIT_BUCKET_MAX_ROWS);
 
   const pendingNotOwedRow = db
     .prepare(
-      `SELECT COUNT(*) AS cnt FROM items i
-       WHERE i.status = 'live' AND i.tier != ? AND i.extract_status = 'pending'
+      `SELECT COUNT(*) AS cnt FROM items i INDEXED BY idx_items_pending_extract
+       WHERE i.status = 'live' AND i.tier != ${LEVEL_SECRET} AND i.extract_status = 'pending'
          AND NOT EXISTS (
            SELECT 1 FROM work_owed w WHERE w.stage = 'extract' AND w.item_id = i.id
          )`,
       'ing_audit_pend_missing',
     )
-    .get<{ cnt: number }>(LEVEL_SECRET);
+    .get<{ cnt: number }>();
 
   const owedNotPendingRow = db
     .prepare(
@@ -435,8 +431,8 @@ export function reconcileIngestionTx(
       `${RESTRICTED_FOLDERS_CTE}
        UPDATE items SET extract_error = 'names_only'
        WHERE id IN (
-         SELECT i.id FROM items i
-         WHERE i.status = 'live' AND i.tier != ?
+         SELECT i.id FROM items i INDEXED BY idx_items_skipped_silent
+         WHERE i.status = 'live' AND i.tier != ${LEVEL_SECRET}
            AND i.extract_status = 'skipped' AND i.extract_error IS NULL
            AND EXISTS (
              SELECT 1 FROM item_folders ifd
@@ -448,9 +444,7 @@ export function reconcileIngestionTx(
       'ing_rec_names_only_batch',
     );
     for (;;) {
-      const changed = db.transaction(
-        () => labelRestrictedStmt.run(LEVEL_SECRET, pageSize).changes,
-      )();
+      const changed = db.transaction(() => labelRestrictedStmt.run(pageSize).changes)();
       silentSkipsLabeledNamesOnly += changed;
       if (changed < pageSize) break;
     }
@@ -459,8 +453,8 @@ export function reconcileIngestionTx(
   // Remaining silent skips (not in restricted folders): classify or re-queue if eligible original exists.
   const selectSilentStmt = db.prepare(
     `SELECT id, media_kind, body_text, original, metadata_json
-     FROM items
-     WHERE status = 'live' AND tier != ?
+     FROM items INDEXED BY idx_items_skipped_silent
+     WHERE status = 'live' AND tier != ${LEVEL_SECRET}
        AND extract_status = 'skipped' AND extract_error IS NULL
      LIMIT ?`,
     'ing_rec_silent_page',
@@ -486,7 +480,7 @@ export function reconcileIngestionTx(
       body_text: string | null;
       original: string | null;
       metadata_json: string;
-    }>(pageSize, LEVEL_SECRET, pageSize);
+    }>(pageSize, pageSize);
     if (batch.length === 0) break;
     db.transaction(() => {
       for (const row of batch) {
@@ -583,8 +577,8 @@ export function reconcileIngestionTx(
   // 2. Heal mis-mapped `extract_status = 'skipped' AND extract_error = 'failed'` (old toExtractErrorCode bug).
   const selectMismappedStmt = db.prepare(
     `SELECT id, original
-     FROM items
-     WHERE status = 'live' AND tier != ?
+     FROM items INDEXED BY idx_items_skipped_with_orig
+     WHERE status = 'live' AND tier != ${LEVEL_SECRET}
        AND extract_status = 'skipped' AND extract_error = 'failed'
        AND original IS NOT NULL
      LIMIT ?`,
@@ -593,7 +587,6 @@ export function reconcileIngestionTx(
   for (;;) {
     const batch = selectMismappedStmt.all<{ id: string; original: string | null }>(
       pageSize,
-      LEVEL_SECRET,
       pageSize,
     );
     if (batch.length === 0) break;
@@ -616,8 +609,8 @@ export function reconcileIngestionTx(
   // 3. Heal recovered `sandbox_unavailable` failures whenever sandbox is healthy.
   if (input.sandbox_available) {
     const selectSandboxStmt = db.prepare(
-      `SELECT id, original FROM items
-       WHERE status = 'live' AND tier != ?
+      `SELECT id, original FROM items INDEXED BY idx_items_failed_with_orig
+       WHERE status = 'live' AND tier != ${LEVEL_SECRET}
          AND extract_status = 'failed' AND extract_error = 'sandbox_unavailable'
          AND original IS NOT NULL
        LIMIT ?`,
@@ -626,7 +619,6 @@ export function reconcileIngestionTx(
     for (;;) {
       const batch = selectSandboxStmt.all<{ id: string; original: string | null }>(
         pageSize,
-        LEVEL_SECRET,
         pageSize,
       );
       if (batch.length === 0) break;
@@ -656,9 +648,9 @@ export function reconcileIngestionTx(
     `SELECT wf.item_id, wf.last_error, wf.requeue_count, wf.last_reconciled_version,
             i.media_kind, i.original
      FROM work_failures wf
-     JOIN items i ON i.id = wf.item_id
+     CROSS JOIN items i ON i.id = wf.item_id
      WHERE wf.stage = 'extract' AND wf.parked = 1
-       AND i.status = 'live' AND i.tier != ? AND i.extract_status = 'pending'
+       AND i.status = 'live' AND i.tier != ${LEVEL_SECRET} AND i.extract_status = 'pending'
        AND wf.item_id > ?
      ORDER BY wf.item_id ASC
      LIMIT ?`,
@@ -690,7 +682,7 @@ export function reconcileIngestionTx(
       last_reconciled_version: string | null;
       media_kind: MediaKind;
       original: string | null;
-    }>(pageSize, LEVEL_SECRET, parkedExtAfterId, pageSize);
+    }>(pageSize, parkedExtAfterId, pageSize);
     if (parkedRows.length === 0) break;
     parkedExtAfterId = parkedRows[parkedRows.length - 1]!.item_id;
     db.transaction(() => {
@@ -723,9 +715,9 @@ export function reconcileIngestionTx(
   const selectParkedDownstreamStmt = db.prepare(
     `SELECT wf.item_id, wf.stage, wf.last_error, wf.requeue_count, wf.last_reconciled_version
      FROM work_failures wf
-     JOIN items i ON i.id = wf.item_id
+     CROSS JOIN items i ON i.id = wf.item_id
      WHERE wf.stage IN ('judge', 'embed') AND wf.parked = 1
-       AND i.status = 'live' AND i.tier != ?
+       AND i.status = 'live' AND i.tier != ${LEVEL_SECRET}
        AND (wf.item_id > ? OR (wf.item_id = ? AND wf.stage > ?))
      ORDER BY wf.item_id ASC, wf.stage ASC
      LIMIT ?`,
@@ -747,14 +739,7 @@ export function reconcileIngestionTx(
       last_error: WorkFailureCode;
       requeue_count: number;
       last_reconciled_version: string | null;
-    }>(
-      pageSize,
-      LEVEL_SECRET,
-      parkedDownAfterId,
-      parkedDownAfterId,
-      parkedDownAfterStage,
-      pageSize,
-    );
+    }>(pageSize, parkedDownAfterId, parkedDownAfterId, parkedDownAfterStage, pageSize);
     if (parkedDownstream.length === 0) break;
     const last = parkedDownstream[parkedDownstream.length - 1]!;
     parkedDownAfterId = last.item_id;
@@ -779,8 +764,8 @@ export function reconcileIngestionTx(
   if (versionChanged || input.force) {
     const selectFailedStmt = db.prepare(
       `SELECT id, source, media_kind, extract_error, original, metadata_json
-       FROM items
-       WHERE status = 'live' AND tier != ?
+       FROM items INDEXED BY idx_items_failed_extract
+       WHERE status = 'live' AND tier != ${LEVEL_SECRET}
          AND extract_status = 'failed'
          AND id > ?
        ORDER BY id ASC
@@ -796,7 +781,7 @@ export function reconcileIngestionTx(
         extract_error: ExtractErrorCode | null;
         original: string | null;
         metadata_json: string;
-      }>(pageSize, LEVEL_SECRET, failedAfterId, pageSize);
+      }>(pageSize, failedAfterId, pageSize);
       if (failedCands.length === 0) break;
       failedAfterId = failedCands[failedCands.length - 1]!.id;
       db.transaction(() => {
@@ -840,8 +825,8 @@ export function reconcileIngestionTx(
     if (input.supports) {
       const selectUnsupStmt = db.prepare(
         `SELECT id, media_kind, original
-         FROM items
-         WHERE status = 'live' AND tier != ?
+         FROM items INDEXED BY idx_items_skipped_with_orig
+         WHERE status = 'live' AND tier != ${LEVEL_SECRET}
            AND extract_status = 'skipped' AND extract_error = 'unsupported'
            AND original IS NOT NULL
            AND id > ?
@@ -855,7 +840,7 @@ export function reconcileIngestionTx(
           id: string;
           media_kind: MediaKind;
           original: string | null;
-        }>(pageSize, LEVEL_SECRET, unsupAfterId, pageSize);
+        }>(pageSize, unsupAfterId, pageSize);
         if (unsupCands.length === 0) break;
         unsupAfterId = unsupCands[unsupCands.length - 1]!.id;
         db.transaction(() => {
@@ -875,8 +860,8 @@ export function reconcileIngestionTx(
     if (input.see_available) {
       const selectEmptyPdfStmt = db.prepare(
         `SELECT id, original
-         FROM items
-         WHERE status = 'live' AND tier != ?
+         FROM items INDEXED BY idx_items_skipped_with_orig
+         WHERE status = 'live' AND tier != ${LEVEL_SECRET}
            AND extract_status = 'skipped' AND extract_error = 'empty'
            AND media_kind = 'document'
            AND original IS NOT NULL
@@ -889,7 +874,6 @@ export function reconcileIngestionTx(
       for (;;) {
         const emptyCands = selectEmptyPdfStmt.all<{ id: string; original: string | null }>(
           pageSize,
-          LEVEL_SECRET,
           emptyPdfAfterId,
           pageSize,
         );
@@ -921,16 +905,16 @@ export function reconcileIngestionTx(
         `INSERT INTO work_owed(stage, item_id, sort_ts, ready_at, parked)
          SELECT 'extract', i.id, COALESCE(i.authored_at, i.saved_at),
                 COALESCE(wf.next_attempt_at, 0), COALESCE(wf.parked, 0)
-         FROM items i
+         FROM items i INDEXED BY idx_items_pending_extract
          LEFT JOIN work_failures wf ON wf.item_id = i.id AND wf.stage = 'extract'
-         WHERE i.status = 'live' AND i.tier != ? AND i.extract_status = 'pending'
+         WHERE i.status = 'live' AND i.tier != ${LEVEL_SECRET} AND i.extract_status = 'pending'
            AND NOT EXISTS (
              SELECT 1 FROM work_owed w WHERE w.stage = 'extract' AND w.item_id = i.id
            )
          ON CONFLICT(stage, item_id) DO NOTHING`,
         'ing_rec_repair_ins',
       )
-      .run(LEVEL_SECRET).changes;
+      .run().changes;
     const del = db
       .prepare(
         `DELETE FROM work_owed
@@ -977,7 +961,7 @@ export function reconcileIngestionTx(
         .prepare(
           `SELECT wf.item_id, wf.requeue_count
            FROM work_failures wf
-           JOIN items i ON i.id = wf.item_id
+           CROSS JOIN items i ON i.id = wf.item_id
            WHERE wf.stage = 'embed' AND wf.parked = 1
              AND i.status = 'live' AND i.body_chars > 0
              AND wf.last_error IN ('stalled', 'provider_error', 'model_unavailable', 'cancelled')
