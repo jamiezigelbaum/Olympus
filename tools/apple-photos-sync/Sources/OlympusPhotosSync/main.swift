@@ -238,31 +238,50 @@ func pushBatch(olympusURL: String, accountId: String, token: String, batch: [Str
         "batch": batch,
     ]
     let body = try JSONSerialization.data(withJSONObject: payload, options: [])
-    var req = URLRequest(url: URL(string: "\(olympusURL)/v1/ingest")!)
-    req.httpMethod = "POST"
-    req.httpBody = body
-    req.timeoutInterval = 60
-    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    let maxAttempts = 5
+    var lastError: Error?
+    for attempt in 1...maxAttempts {
+        var req = URLRequest(url: URL(string: "\(olympusURL)/v1/ingest")!)
+        req.httpMethod = "POST"
+        req.httpBody = body
+        req.timeoutInterval = 90
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-    let sem = DispatchSemaphore(value: 0)
-    var respData: Data?
-    var respCode = 0
-    var respErr: Error?
-    URLSession.shared.dataTask(with: req) { data, response, err in
-        respData = data
-        respCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-        respErr = err
-        sem.signal()
-    }.resume()
-    sem.wait()
+        let sem = DispatchSemaphore(value: 0)
+        var respData: Data?
+        var respCode = 0
+        var respErr: Error?
+        URLSession.shared.dataTask(with: req) { data, response, err in
+            respData = data
+            respCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            respErr = err
+            sem.signal()
+        }.resume()
+        sem.wait()
 
-    if let err = respErr { throw err }
-    guard (200..<300).contains(respCode), let data = respData else {
+        if let err = respErr {
+            lastError = err
+            if attempt < maxAttempts {
+                Thread.sleep(forTimeInterval: Double(1 << attempt))
+                continue
+            }
+            throw err
+        }
+        if (200..<300).contains(respCode), let data = respData {
+            return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        }
         let msg = respData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        throw NSError(domain: "OlympusPhotosSync", code: respCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(respCode): \(msg.prefix(400))"])
+        let err = NSError(domain: "OlympusPhotosSync", code: respCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(respCode): \(msg.prefix(400))"])
+        lastError = err
+        let retryable = respCode == 429 || respCode == 502 || respCode == 503 || respCode == 504 || respCode == 0
+        if retryable && attempt < maxAttempts {
+            Thread.sleep(forTimeInterval: Double(1 << attempt))
+            continue
+        }
+        throw err
     }
-    return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    throw lastError ?? NSError(domain: "OlympusPhotosSync", code: 1, userInfo: [NSLocalizedDescriptionKey: "pushBatch failed"])
 }
 
 func parseArgs(_ args: [String]) -> (cmd: String, flags: [String: String], bools: Set<String>) {
@@ -444,7 +463,7 @@ func cmdSync(flags: [String: String], bools: Set<String>) -> Int32 {
         let noThumbs = bools.contains("no-thumbnails")
         let limit = flags["limit"].flatMap { Int($0) }
         var cur = full ? SyncCursor() : loadCursor()
-        let lastModMs = cur.last_mod_ms ?? 0
+        let lastModMs = cur.last_mod_ms
 
         // Collect user albums + membership map
         var folders: [[String: Any]] = []
@@ -474,8 +493,8 @@ func cmdSync(flags: [String: String], bools: Set<String>) -> Int32 {
         let fetchOpts = PHFetchOptions()
         fetchOpts.sortDescriptors = [NSSortDescriptor(key: "modificationDate", ascending: true)]
         fetchOpts.includeHiddenAssets = false
-        if lastModMs > 0 {
-            let cutoff = Date(timeIntervalSince1970: Double(lastModMs) / 1000.0)
+        if let lm = lastModMs, lm > 0 {
+            let cutoff = Date(timeIntervalSince1970: Double(lm) / 1000.0)
             fetchOpts.predicate = NSPredicate(format: "mediaType == %d AND modificationDate >= %@", PHAssetMediaType.image.rawValue, cutoff as NSDate)
         } else {
             fetchOpts.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
@@ -494,7 +513,7 @@ func cmdSync(flags: [String: String], bools: Set<String>) -> Int32 {
         var totalCreated = 0
         var totalUpdated = 0
         var batchesSent = 0
-        var maxModMs: Int64 = lastModMs
+        var maxModMs: Int64? = lastModMs
         var maxId = cur.last_id
 
         func flushBatch(done: Bool) throws {
@@ -504,8 +523,8 @@ func cmdSync(flags: [String: String], bools: Set<String>) -> Int32 {
                 batch["folders"] = folders
                 foldersSent = true
             }
-            if maxModMs > 0 {
-                batch["cursor"] = ["last_mod_ms": maxModMs]
+            if let mm = maxModMs {
+                batch["cursor"] = ["last_mod_ms": mm]
             }
             if done {
                 batch["done"] = true
@@ -517,6 +536,7 @@ func cmdSync(flags: [String: String], bools: Set<String>) -> Int32 {
             batchesSent += 1
             bufItems = []
             bufBytes = 0
+            Thread.sleep(forTimeInterval: 0.15)
         }
 
         for idx in 0..<assets.count {
@@ -526,7 +546,7 @@ func cmdSync(flags: [String: String], bools: Set<String>) -> Int32 {
             let asset = assets.object(at: idx)
             let aid = asset.localIdentifier
             let modMs = Int64(((asset.modificationDate ?? asset.creationDate) ?? Date()).timeIntervalSince1970 * 1000.0)
-            if lastModMs > 0 && modMs == lastModMs && cur.last_id == aid {
+            if let lm = lastModMs, modMs == lm && cur.last_id == aid {
                 continue
             }
             let createdMs: Int64? = asset.creationDate.map { Int64($0.timeIntervalSince1970 * 1000.0) }
@@ -612,7 +632,7 @@ func cmdSync(flags: [String: String], bools: Set<String>) -> Int32 {
             }
             bufItems.append(item)
             bufBytes += itemSize
-            if modMs >= maxModMs {
+            if maxModMs == nil || modMs >= maxModMs! {
                 maxModMs = modMs
                 maxId = aid
             }

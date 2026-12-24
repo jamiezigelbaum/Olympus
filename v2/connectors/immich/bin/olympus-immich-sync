@@ -357,21 +357,33 @@ def push_batch(
         "batch": batch,
     }
     raw = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        f"{olympus_url}/v1/ingest",
-        data=raw,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {ingest_token}",
-            "Content-Type": "application/json",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Olympus /v1/ingest failed ({exc.code}): {body[:500]}") from exc
+    max_attempts = 5
+    for attempt in range(1, max_attempts + 1):
+        req = urllib.request.Request(
+            f"{olympus_url}/v1/ingest",
+            data=raw,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {ingest_token}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                time.sleep(0.1)
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            if exc.code in (429, 502, 503, 504) and attempt < max_attempts:
+                time.sleep(2 ** attempt)
+                continue
+            raise RuntimeError(f"Olympus /v1/ingest failed ({exc.code}): {body[:500]}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt < max_attempts:
+                time.sleep(2 ** attempt)
+                continue
+            raise
+    raise RuntimeError("Olympus /v1/ingest failed after retries")
 
 
 def cmd_install(args: argparse.Namespace) -> int:
