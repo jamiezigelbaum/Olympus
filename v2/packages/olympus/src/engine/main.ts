@@ -669,7 +669,7 @@ export function composeEngineDependencies(options: ComposeEngineOptions): {
           wrapSourceInvalidation(
             createLifecycleExecutor(
               execDeps,
-              options.engineVersion ?? '2.0.3',
+              options.engineVersion ?? '2.0.4',
               releaseUrl,
               options.updateCommand,
             ),

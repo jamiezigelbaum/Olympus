@@ -218,7 +218,7 @@ export const createMcpSurfaceClient = (
 export function createMcpServer(config: McpServerConfig): OlympusMcpServer {
   const sessionId = config.sessionId ?? `mcp_${randomUUID()}`;
   const server = new Server(
-    { name: config.serverName ?? 'olympus', version: config.serverVersion ?? '2.0.3' },
+    { name: config.serverName ?? 'olympus', version: config.serverVersion ?? '2.0.4' },
     { capabilities: { tools: { listChanged: false } } },
   );
 

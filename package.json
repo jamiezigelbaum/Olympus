@@ -1,6 +1,6 @@
 {
   "name": "olympus-source-checkout",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "private": true,
   "description": "Olympus is a private second brain that lives on your computer and works with any AI. You decide what each model sees.",
   "license": "MIT",
