@@ -58,11 +58,12 @@ Ask one question at a time, in plain words, and wait for each answer before aski
 
 Pass on what Olympus answers with its citations, and say plainly what it could not find. Do not guess past it or fill gaps from memory.
 
-Use source_index_status only to check which of my sources are ready.</code></pre>
+Use olympus_manage only to check status or perform actions I ask for.</code></pre>
 
       <h2>Good to know</h2>
       <ul>
         <li>Long answers are handed off: Codex gets a job id and collects the answer when it is ready. The instructions above tell it how.</li>
+        <li>Running Codex under a separate OS user account on the same machine? Mint a revocable per-agent token from the Olympus owner account (<code>olympus token create --label codex --surface mcp --out /path/to/olympus.token</code>) and pass <code>--token-file /path/to/olympus.token</code> to <code>olympus mcp</code>.</li>
         <li>To remove it: <code>codex mcp remove olympus</code>.</li>
         <li>Using Claude Code too? <a href="/install/claude-code/">Connect Claude Code</a> the same way.</li>
       </ul>

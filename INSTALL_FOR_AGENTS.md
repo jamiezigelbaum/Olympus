@@ -33,13 +33,25 @@ Ask your operator before running any `sudo` package install command.
 
 ---
 
-## Step 2: Install Olympus 2.0
+## Step 2: Install Olympus 2.0.4
 
-### From a release tarball (`olympus-2.0.0.tgz`) or source checkout
+### Option A: One-line platform installer (recommended for macOS Apple silicon & Linux x86_64)
 
-1. Clone or unpack the `v2.0.0` release:
+```bash
+# macOS (Apple silicon, macOS 13+):
+curl -fsSL https://olympusplugin.ai/install.sh | sh
+
+# Linux (Omarchy / Ubuntu 24.04 LTS, x86_64):
+curl -fsSL https://olympusplugin.ai/install-linux.sh | sh
+```
+
+The installer verifies checksums, bundles pinned Bun `1.4.5`, installs `~/.local/bin/olympus`, migrates Olympus 1.x automatically if found (leaving 1.x data untouched), and starts the background service.
+
+### Option B: From a release tarball (`olympus-2.0.4.tgz`) or source checkout
+
+1. Clone or unpack the `v2.0.4` release:
    ```bash
-   git clone --branch v2.0.0 https://github.com/jamiezigelbaum/Olympus.git
+   git clone --branch v2.0.4 https://github.com/jamiezigelbaum/Olympus.git
    cd Olympus
    bun install --frozen-lockfile
    (cd v2 && bun install --frozen-lockfile)
@@ -48,7 +60,7 @@ Ask your operator before running any `sudo` package install command.
 2. Verify the CLI works:
    ```bash
    ./bin/olympus --version
-   # Expected: olympus 2.0.0
+   # Expected: olympus 2.0.4
    ```
    Optionally symlink `./bin/olympus` to `~/.local/bin/olympus`.
 
@@ -68,7 +80,14 @@ Choose the right mode for your operator's host:
   token (`tokens/cli.token`), starts the engine on `127.0.0.1:41900`, and verifies
   authenticated health.
 
-- **Headless / container / manual daemon:**
+- **Headless / always-on macOS (`LaunchDaemon`, nobody logged in):**
+  ```bash
+  ./bin/olympus credentials rekey --backend key-file
+  ./bin/olympus setup --system [--dashboard-url https://<studio>.<tailnet>.ts.net]
+  ```
+  *(Note: Apple Messages TCC/Full Disk Access behaves differently outside a logged-in GUI session; run `olympus doctor` after starting.)*
+
+- **Container / manual foreground daemon:**
   ```bash
   ./bin/olympus init --no-start
   ./bin/olympus engine
@@ -136,6 +155,9 @@ Tell your operator:
   claude mcp add olympus -- /absolute/path/to/olympus mcp
   # or: codex mcp add olympus -- /absolute/path/to/olympus mcp
   ```
+  For an agent running under a **separate OS user account** on the same machine,
+  mint a revocable per-agent token as the engine owner (`olympus token create --label "ai-claude" --surface mcp --out /path/for/ai/olympus.token`)
+  and launch MCP with `--token-file /path/for/ai/olympus.token` (or `OLYMPUS_TOKEN_FILE`).
 - **Remote MCP apps (ChatGPT, Claude, Grok, Cursor):**
   Start the optional outbound relay bridge (`./bin/olympus relay`), which dials
   `https://mcp.olympusplugin.ai` over WebSocket without opening inbound ports.

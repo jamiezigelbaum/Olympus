@@ -50,7 +50,19 @@ Every email, file, note, and message is judged individually on its own content a
 
 ## Quickstart
 
-Full setup instructions live in [docs/QUICKSTART.md](docs/QUICKSTART.md). Upgrading from Olympus 1.x? Follow [docs/UPGRADE_V1_TO_V2.md](docs/UPGRADE_V1_TO_V2.md).
+Full setup instructions live in [docs/QUICKSTART.md](docs/QUICKSTART.md) (or visit [olympusplugin.ai/install](https://olympusplugin.ai/install/)). Upgrading from Olympus 1.x? Follow [docs/UPGRADE_V1_TO_V2.md](docs/UPGRADE_V1_TO_V2.md).
+
+### One-line install (macOS Apple silicon / Linux x86_64)
+
+```bash
+# macOS (Apple silicon, macOS 13+):
+curl -fsSL https://olympusplugin.ai/install.sh | sh
+
+# Linux (Omarchy / Ubuntu 24.04 LTS, x86_64):
+curl -fsSL https://olympusplugin.ai/install-linux.sh | sh
+```
+
+### From source
 
 ```bash
 # 1. Install dependencies (Bun 1.4.5+) and build the OpenClaw plugin bundle
@@ -83,7 +95,7 @@ Open `http://localhost:41900` to register your dashboard passkey and connect sou
 | **Telegram** | `v2/connectors/telegram` | Local read-only capture helper |
 | **WhatsApp** | `v2/connectors/whatsapp` | Local Go bridge (`tools/whatsapp-bridge/`, built from source). **Risk note:** uses an unofficial linked-device client (`whatsmeow`); WhatsApp's terms do not allow third-party clients and accounts may be restricted or banned. |
 | **Readwise** | `v2/connectors/readwise` | API key sign-in for books & highlights |
-| **Evernote** | `v2/connectors/evernote` | API key sign-in for notebooks & notes |
+| **Evernote** | `v2/connectors/evernote` | Official Evernote MCP OAuth 2.1 + PKCE + DCR for notebooks, notes, and attachments (`full` / `names_only` / `skip` notebook modes) |
 | **Apple Messages** | `v2/connectors/apple-messages` | macOS local Messages + Contacts reader (requires Full Disk Access & Contacts permission once) |
 
 User-authored connectors are also supported via the declarative connector kit ([v2/docs/USER_CONNECTOR_KIT.md](v2/docs/USER_CONNECTOR_KIT.md)).
@@ -114,9 +126,9 @@ bun run release:artifact
 ## Command reference
 
 ```bash
-olympus setup [--no-start] [--data-dir <dir>] [--port <n>]   # Alias: olympus init
+olympus setup [--system] [--dashboard-url <url>] [--no-start] [--data-dir <dir>] [--port <n>]  # Alias: olympus init
 olympus engine                                               # Run Olympus 2.0 engine daemon
-olympus mcp                                                  # Run local stdio MCP server
+olympus mcp [--token-file <path>]                            # Run local stdio MCP server
 olympus relay                                                # Run optional remote MCP relay bridge
 olympus migrate-v1 --root <v1> --data-dir <v2> --work-dir <tmp> --backup-dir <bak> [--verify-only]
 olympus sign-in <source>                                     # Start source sign-in flow
@@ -128,6 +140,8 @@ olympus prune [--dry-run] [--junk-only|--skipped-folders-only]
 olympus backup --out <path>                                  # AES-256-GCM encrypted backup
 olympus export-all --out <path>                              # Export all non-Secret data
 olympus delete --source <id> | --all                         # Delete source or all stored data
+olympus token <list|create|revoke>                           # Manage per-agent/per-surface tokens
+olympus credentials rekey --backend <key-file|keyring|systemd-cred>  # Migrate credentials.enc key backend offline
 olympus update [--now]                                       # Check or run configured updater
 olympus tunnel <ssh-host> [--local-port <n>]                 # Print SSH dashboard tunnel plan
 ```

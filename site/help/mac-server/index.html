@@ -38,7 +38,10 @@
       <p>Create the accounts in System Settings, Users &amp; Groups. Accounts made there can unlock FileVault. Accounts made with command-line tools may not, and fixing that needs extra steps.</p>
 
       <h2>2. Keep Olympus running</h2>
-      <p>Install Olympus while logged in to the Olympus account. Olympus runs while that account is logged in, and starts by itself when it logs in. After a restart, log in to it again, over Screen Sharing if you like. Starting Olympus with no one logged in is not in Olympus 2.0 yet.</p>
+      <p>By default, Olympus installs as a per-user login item (LaunchAgent) that runs while the Olympus account is logged in. On an always-on Mac where you want Olympus to start after a reboot with nobody logged in, switch its encrypted credential store to an owner-only key file while the engine is stopped and install the system LaunchDaemon:</p>
+      <pre><code>olympus credentials rekey --backend key-file
+olympus setup --system --dashboard-url https://&lt;your-mac&gt;.&lt;your-tailnet&gt;.ts.net</code></pre>
+      <p>If you also sync Apple Messages on that Mac, note that macOS Full Disk Access permissions can behave differently outside a logged-in GUI session; run <code>olympus doctor</code> after starting to verify.</p>
 
       <h2>3. Decide about FileVault</h2>
       <p>FileVault keeps your data encrypted if the Mac is stolen, and we recommend it. The trade-off: after every restart, the disk stays locked until someone unlocks it. Olympus starts as soon as it is unlocked.</p>
@@ -58,6 +61,9 @@
       </ul>
 
       <h2>5. Connect agents</h2>
+      <p>For an AI agent running under a <strong>separate OS account on the same Mac</strong>, mint a dedicated, revocable per-agent token from the Olympus owner account so the agent never needs read access to Olympus's home folder:</p>
+      <pre><code>olympus token create --label ai-agent --surface mcp --out /path/for/agent/olympus.token</code></pre>
+      <p>Then configure the agent to launch <code>olympus mcp --token-file /path/for/agent/olympus.token</code>. Agents can never approve their own Confidential requests or change Olympus settings. You can revoke tokens at any time in <strong>Settings &rarr; Connected agents &amp; tokens</strong> or with <code>olympus token revoke</code>.</p>
       <p>For an agent on another of your machines, open an SSH tunnel from that machine to this Mac; run <code>olympus tunnel</code> here to print the exact command. The tunnel does not open Olympus to your local network or the internet.</p>
 
       <h2>If something goes wrong</h2>
